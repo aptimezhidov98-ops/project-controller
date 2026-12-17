@@ -28,7 +28,8 @@ def page_of(items, query):
 
 
 class CoverageTests(unittest.TestCase):
-    def observe(self, active_rules, checks, *, statuses=None, protection=None, suite_count=1):
+    def observe(self, active_rules, checks, *, statuses=None, protection=None,
+                suite_count=1, suite_has_next=None):
         def read(path, query=None):
             if path.endswith("/rules/branches/main"):
                 return active_rules, False
@@ -38,7 +39,8 @@ class CoverageTests(unittest.TestCase):
                 return protection if protection is not None else {"checks": []}, False
             if path.endswith(f"/commits/{SHA}/check-suites"):
                 suites = [{"id": 1}] if suite_count else []
-                return {"total_count": suite_count, "check_suites": suites}, suite_count > 1
+                has_next = suite_count > 1 if suite_has_next is None else suite_has_next
+                return {"total_count": suite_count, "check_suites": suites}, has_next
             if path.endswith(f"/commits/{SHA}/check-runs"):
                 page, has_next = page_of(checks, query)
                 return {"total_count": len(checks), "check_runs": page}, has_next
@@ -115,17 +117,26 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaises(GitHubError):
             collect_pages("statuses", read)
 
-    def test_check_runs_remain_unknown_at_the_thousand_record_boundary(self):
+    def test_complete_full_tenth_check_page_preserves_observations(self):
         checks = [check("build", 12, i) for i in range(1, 1001)]
-        report = self.observe(rules(("build", 12)), checks)
-        self.assertEqual(report["requirements"][0]["status"], "unknown")
-        self.assertIn("check_runs", report["issues"])
+        report = self.observe(rules(("build", 12), ("other", 12)), checks, suite_count=1001)
+        self.assertEqual(report["status"], "unknown")
+        self.assertEqual([row["status"] for row in report["requirements"]], ["observed", "unknown"])
+        self.assertIn("check_runs_scope", report["issues"])
 
     def test_legacy_protection_without_app_evidence_is_unknown(self):
         report = self.observe([], [check("build", 12)], protection={"contexts": ["build"]})
         self.assertEqual(report["status"], "unknown")
         self.assertEqual(report["requirements"][0]["status"], "unknown")
         self.assertIn("branch_protection_source", report["issues"])
+
+    def test_legacy_source_uncertainty_does_not_hide_ruleset_observation(self):
+        report = self.observe(rules(("build", None)), [check("build", 12)],
+                              protection={"contexts": ["build"]})
+        self.assertEqual(report["status"], "unknown")
+        by_source = {tuple(row["sources"]): row["status"] for row in report["requirements"]}
+        self.assertEqual(by_source, {("rulesets",): "observed",
+                                     ("branch_protection",): "unknown"})
 
     def test_unscoped_classic_check_with_explicit_app_id_is_known(self):
         report = self.observe([], [check("build", 12)], protection={
@@ -139,6 +150,22 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(report["status"], "unknown")
         self.assertEqual(report["requirements"][0]["status"], "unknown")
         self.assertIn("check_runs_scope", report["issues"])
+
+    def test_classic_check_without_app_id_does_not_imply_any_source(self):
+        for entry in ({"context": "build"}, {"context": "build", "app_id": None}):
+            with self.subTest(entry=entry):
+                report = self.observe([], [check("build", 12)], protection={"checks": [entry]})
+                self.assertEqual(report["status"], "unknown")
+                self.assertEqual(report["requirements"][0]["status"], "unknown")
+                self.assertIn("branch_protection_source", report["issues"])
+
+    def test_contradictory_check_suite_page_does_not_prove_absence(self):
+        for count, has_next in ((1, True), (2, False)):
+            with self.subTest(count=count, has_next=has_next):
+                report = self.observe(rules(("build", 12)), [],
+                                      suite_count=count, suite_has_next=has_next)
+                self.assertEqual(report["requirements"][0]["status"], "unknown")
+                self.assertIn("check_runs_scope", report["issues"])
 
     def test_exact_check_suite_limit_keeps_known_missing_requirement(self):
         report = self.observe(rules(("build", 12)), [], suite_count=1000)
