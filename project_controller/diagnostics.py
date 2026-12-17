@@ -1,12 +1,24 @@
 """Locate failed GitHub Actions jobs and steps for a reported attempt."""
 
-from .github import GitHubError, positive_integer, read_public_github
+from .github import GitHubError, RateLimited, positive_integer, read_public_github
 from .summary import FAILURE_CONCLUSIONS
 
 
 def diagnose_failures(report, *, read=read_public_github):
+    rate_limited = False
+
+    def read_until_rate_limited(path, query=None):
+        nonlocal rate_limited
+        if rate_limited:
+            raise GitHubError("Skipped diagnostic request after GitHub rate limit.")
+        try:
+            return read(path, query)
+        except RateLimited:
+            rate_limited = True
+            raise
+
     return [
-        diagnose_run(report["repository"], report["head_sha"], run, read)
+        diagnose_run(report["repository"], report["head_sha"], run, read_until_rate_limited)
         for run in report["workflow_runs"]
         if run["status"] == "completed" and run["conclusion"] in FAILURE_CONCLUSIONS
     ]
