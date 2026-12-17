@@ -42,6 +42,36 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(compare_and_save(self.directory, report())["status"], "first")
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["head_sha"], "a" * 40)
 
+    def test_inconsistent_snapshot_is_not_used_as_previous_baseline(self):
+        compare_and_save(self.directory, report())
+        path, = self.directory.glob("*.json")
+        original = path.read_text(encoding="utf-8")
+        for field, value in (("head_sha", "not-a-commit"), ("summary", "unknown"),
+                             ("summary", "failed"), ("version", True)):
+            with self.subTest(field=field, value=value):
+                snapshot = json.loads(original)
+                snapshot[field] = value
+                path.write_text(json.dumps(snapshot), encoding="utf-8")
+                result = compare_and_save(self.directory, report())
+                self.assertEqual(result["status"], "first")
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), json.loads(original))
+
+    def test_empty_status_in_saved_run_invalidates_snapshot(self):
+        compare_and_save(self.directory, report())
+        path, = self.directory.glob("*.json")
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        snapshot["workflow_runs"][0]["status"] = ""
+        snapshot["summary"] = "inconclusive"
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.assertEqual(compare_and_save(self.directory, report())["status"], "first")
+
+    def test_new_nonempty_workflow_status_remains_a_valid_observation(self):
+        data = dict(report(), summary="inconclusive")
+        data["workflow_runs"][0]["status"] = "future-status"
+        data["workflow_runs"][0]["conclusion"] = None
+        self.assertEqual(compare_and_save(self.directory, data)["status"], "first")
+        self.assertEqual(compare_and_save(self.directory, data)["status"], "unchanged")
+
     def test_history_isolated_by_repo_and_target(self):
         compare_and_save(self.directory, report())
         for data in (report("other/project"), report(pull_request=8), report(branch="7")):

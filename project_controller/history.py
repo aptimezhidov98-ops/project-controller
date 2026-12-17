@@ -3,9 +3,11 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import tempfile
 
 from .github import positive_integer
+from .summary import summarize_runs
 
 
 NEXT_STEPS = {
@@ -42,9 +44,10 @@ def read_snapshot(path, identity):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, RecursionError):
         return None
-    if (not isinstance(data, dict) or data.get("version") != 1
-            or data.get("identity") != identity or not isinstance(data.get("head_sha"), str)
-            or not isinstance(data.get("summary"), str)
+    if (not isinstance(data, dict) or type(data.get("version")) is not int
+            or data["version"] != 1 or data.get("identity") != identity
+            or not isinstance(data.get("head_sha"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", data["head_sha"]) is None
             or not isinstance(data.get("workflow_runs"), list)):
         return None
     runs = data["workflow_runs"]
@@ -52,12 +55,16 @@ def read_snapshot(path, identity):
         return None
     if len({run["id"] for run in runs}) != len(runs):
         return None
+    # Compare only against snapshots that agree with the shared summary rules.
+    if data.get("summary") != summarize_runs(runs):
+        return None
     return data
 
 
 def valid_saved_run(run):
     return (isinstance(run, dict) and positive_integer(run.get("id"))
-            and all(isinstance(run.get(key), str) for key in ("name", "status", "url"))
+            and all(isinstance(run.get(key), str) and run[key]
+                    for key in ("name", "status", "url"))
             and "run_attempt" in run
             and (run["run_attempt"] is None or positive_integer(run["run_attempt"]))
             and "conclusion" in run
