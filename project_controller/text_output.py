@@ -34,4 +34,29 @@ def format_text(report):
                              f"{one_line(step['conclusion'])}")
             else:
                 lines.append(f"    Step {job['step_status']}")
+
+    comparison = report.get("comparison")
+    if comparison:
+        lines.extend(format_comparison(comparison, report["head_sha"]))
     return "\n".join(lines)
+
+
+def format_comparison(comparison, head):
+    lines = [f"History: {comparison['status']}"]
+    previous_head = comparison.get("previous_head_sha")
+    if previous_head and previous_head != head:
+        lines.append(f"  Previous SHA: {one_line(previous_head)}")
+    if comparison["status"] == "changed":
+        lines.append(f"  Previous summary: {one_line(comparison['previous_summary'])}")
+        for label, key in (("Added", "added_runs"), ("Removed", "removed_runs")):
+            for run in comparison[key]:
+                lines.append(f"  {label} {one_line(run['name'])} | {one_line(run['url'])}")
+        for change in comparison["changed_runs"]:
+            run = change["run"]
+            old = one_line(change["previous_conclusion"] or change["previous_status"])
+            new = one_line(run["conclusion"] or run["status"])
+            lines.append(f"  Changed {one_line(run['name'])} | "
+                         f"attempt {change['previous_attempt']} -> {run['run_attempt']} | "
+                         f"{old} -> {new} | {one_line(run['url'])}")
+    lines.append(f"Next: {comparison['next_step']}")
+    return lines
