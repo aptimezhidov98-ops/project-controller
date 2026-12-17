@@ -20,8 +20,11 @@ def collect_pages(path, read, *, items_key=None):
         if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
             break
         records.extend(data)
+        if len(records) > 1000:
+            break
         if not has_next:
-            if len(records) < 1000 and (total is None or total == len(records)):
+            # Keep the conservative boundary for check runs even if their total matches.
+            if total is None or (total == len(records) and total < 1000):
                 return records
             break
     raise GitHubError("GitHub listing is incomplete or invalid.")
@@ -68,12 +71,28 @@ def protection_requirements(path, read):
     if not isinstance(contexts, list):
         raise GitHubError("Invalid GitHub branch protection contexts.")
     named = {context for context, _ in requirements}
+    unresolved = set()
     for context in contexts:
         if not isinstance(context, str) or not context:
             raise GitHubError("Invalid GitHub branch protection context.")
         if context not in named:
             requirements[(context, None)].add("branch_protection")
-    return requirements
+            unresolved.add(context)
+    return requirements, unresolved
+
+
+def require_complete_check_suite_scope(path, read):
+    # The check-runs endpoint's cap is measured in suites, not returned runs.
+    data, _ = read(path, {"per_page": 1})
+    count = data.get("total_count") if isinstance(data, dict) else None
+    suites = data.get("check_suites") if isinstance(data, dict) else None
+    if (type(count) is not int or count < 0 or not isinstance(suites, list)
+            or len(suites) != min(count, 1)
+            or any(not isinstance(suite, dict) or not positive_integer(suite.get("id"))
+                   for suite in suites)):
+        raise GitHubError("GitHub did not provide a valid check suite count.")
+    if count > 1000:
+        raise GitHubError("GitHub check runs cover only the most recent 1000 check suites.")
 
 
 def observed_checks(path, sha, read):
@@ -93,11 +112,16 @@ def observed_checks(path, sha, read):
 
 def observed_statuses(path, read):
     contexts = set()
+    ids = set()
     for entry in collect_pages(path, read):
         name = entry.get("context")
+        status_id = entry.get("id")
         if not isinstance(name, str) or not name:
             raise GitHubError("Invalid GitHub commit status context.")
-        contexts.add(name)
+        if not positive_integer(status_id) or status_id in ids:
+            raise GitHubError("Invalid or duplicate GitHub commit status ID.")
+        ids.add(status_id)
+        contexts.add(name.casefold())
     return contexts
 
 
@@ -109,7 +133,7 @@ def describe_requirement(name, app, sources, checks, statuses, evidence_complete
         observed_as.append("check_run")
     elif app is not None and None in apps:
         source_uncertain = True
-    if name in statuses:
+    if name.casefold() in statuses:
         if app is None:
             observed_as.append("commit_status")
         else:
@@ -142,10 +166,15 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
     except GitHubError as error:
         issues["rulesets"] = str(error)
 
+    unresolved = set()
     try:
-        protection = protection_requirements(f"{branch_path}/protection/required_status_checks", read)
+        protection, unresolved = protection_requirements(
+            f"{branch_path}/protection/required_status_checks", read)
         for key, sources in protection.items():
             requirements[key].update(sources)
+        if unresolved:
+            issues["branch_protection_source"] = (
+                "GitHub did not identify apps for some classic branch protection contexts.")
     except GitHubError as error:
         issues["branch_protection"] = str(error)
 
@@ -160,12 +189,29 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
         statuses = set()
         issues["commit_statuses"] = str(error)
 
-    require_branch_head(branch_path, branch, sha, read)
     evidence_complete = "check_runs" not in issues and "commit_statuses" not in issues
-    rows = [
-        describe_requirement(name, app, requirements[(name, app)], checks, statuses, evidence_complete)
-        for name, app in sorted(requirements, key=lambda key: (key[0], key[1] or 0))
-    ]
+    rows = []
+    for name, app in sorted(requirements, key=lambda key: (key[0], key[1] or 0)):
+        row = describe_requirement(
+            name, app, requirements[(name, app)], checks, statuses, evidence_complete)
+        if app is None and name in unresolved:
+            row["status"] = "unknown"
+        if row["status"] == "unknown" and app is not None and (
+            name.casefold() in statuses or None in checks.get(name, set())
+        ):
+            issues["app_identity"] = "The app identity of some matching observations is unknown."
+        rows.append(row)
+
+    if any(row["status"] == "missing" for row in rows):
+        try:
+            require_complete_check_suite_scope(f"{commit_path}/check-suites", read)
+        except GitHubError as error:
+            issues["check_runs_scope"] = str(error)
+            for row in rows:
+                if row["status"] == "missing":
+                    row["status"] = "unknown"
+
+    require_branch_head(branch_path, branch, sha, read)
     if issues or any(row["status"] == "unknown" for row in rows):
         status = "unknown"
     elif any(row["status"] == "missing" for row in rows):
