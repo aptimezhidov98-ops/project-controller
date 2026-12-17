@@ -7,6 +7,7 @@ import sys
 from .diagnostics import diagnose_failures
 from .github import GitHubError, branch_status, pull_request_status
 from .summary import summarize_runs
+from .text_output import format_text
 from .wait import wait_for_branch, wait_for_runs
 
 
@@ -16,6 +17,8 @@ def main():
     parser.add_argument("pull_request", type=int, metavar="PR", nargs="?")
     parser.add_argument("--branch", help="Branch to check after a push")
     parser.add_argument("--sha", help="Expected branch HEAD, full commit SHA")
+    parser.add_argument("--format", choices=("json", "text"), default="json",
+                        help="Output format (default: json)")
     parser.add_argument("--diagnose", action="store_true", help="Show failed jobs and steps")
     parser.add_argument("--wait", action="store_true", help="Wait for confirmed workflow results")
     parser.add_argument("--timeout", type=int, help="Wait limit in seconds (default 300)")
@@ -45,7 +48,10 @@ def main():
     except GitHubError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
-    print(json.dumps(result, indent=2))
+    if args.format == "text":
+        print(format_text(result))
+    else:
+        print(json.dumps(result, indent=2))
     return 0 if result.get("wait_reason", "completed") == "completed" else 3
 
 
