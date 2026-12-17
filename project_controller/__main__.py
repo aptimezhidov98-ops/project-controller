@@ -3,9 +3,11 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .diagnostics import diagnose_failures
 from .github import GitHubError, branch_status, pull_request_status
+from .history import compare_and_save
 from .summary import summarize_runs
 from .text_output import format_text
 from .wait import wait_for_branch, wait_for_runs
@@ -19,6 +21,8 @@ def main():
     parser.add_argument("--sha", help="Expected branch HEAD, full commit SHA")
     parser.add_argument("--format", choices=("json", "text"), default="json",
                         help="Output format (default: json)")
+    parser.add_argument("--history", type=Path, metavar="DIR",
+                        help="Compare and save observations in this local directory")
     parser.add_argument("--diagnose", action="store_true", help="Show failed jobs and steps")
     parser.add_argument("--wait", action="store_true", help="Wait for confirmed workflow results")
     parser.add_argument("--timeout", type=int, help="Wait limit in seconds (default 300)")
@@ -42,6 +46,8 @@ def main():
         result["summary"] = summarize_runs(result["workflow_runs"])
         if args.diagnose and result.get("wait_reason", "completed") == "completed":
             result["diagnostics"] = diagnose_failures(result)
+        if args.history is not None:
+            result["comparison"] = compare_and_save(args.history, result)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
