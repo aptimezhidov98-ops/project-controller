@@ -50,6 +50,9 @@ def read_snapshot(path, identity):
             or re.fullmatch(r"[0-9a-f]{40}", data["head_sha"]) is None
             or not isinstance(data.get("workflow_runs"), list)):
         return None
+    # Python considers True and 1.0 equal to 1, but a saved PR number is an integer.
+    if type(data["identity"][-1]) is not type(identity[-1]):
+        return None
     runs = data["workflow_runs"]
     if not all(valid_saved_run(run) for run in runs):
         return None

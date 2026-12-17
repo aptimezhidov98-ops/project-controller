@@ -56,6 +56,20 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(result["status"], "first")
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8")), json.loads(original))
 
+    def test_pr_identity_requires_an_integer_in_the_saved_snapshot(self):
+        data = report(pull_request=1)
+        compare_and_save(self.directory, data)
+        path, = self.directory.glob("*.json")
+        original = path.read_text(encoding="utf-8")
+        for value in (True, 1.0):
+            with self.subTest(value=value):
+                snapshot = json.loads(original)
+                snapshot["identity"][-1] = value
+                path.write_text(json.dumps(snapshot), encoding="utf-8")
+                self.assertEqual(compare_and_save(self.directory, data)["status"], "first")
+                repaired = json.loads(path.read_text(encoding="utf-8"))
+                self.assertIs(type(repaired["identity"][-1]), int)
+
     def test_empty_status_in_saved_run_invalidates_snapshot(self):
         compare_and_save(self.directory, report())
         path, = self.directory.glob("*.json")
