@@ -8,13 +8,46 @@ from pathlib import Path
 from .diagnostics import diagnose_failures
 from .github import GitHubError, branch_status, pull_request_status
 from .history import compare_and_save
+from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .summary import summarize_runs
 from .text_output import format_text
 from .wait import wait_for_branch, wait_for_runs
 
 
+def recommend_command(argv):
+    parser = argparse.ArgumentParser(
+        prog="project_controller recommend", description="Suggest a model from a local policy."
+    )
+    parser.add_argument("task", choices=TASK_MINIMUM)
+    parser.add_argument("--policy", type=Path, required=True, metavar="FILE")
+    parser.add_argument("--minimum-effort", choices=EFFORT_ORDER)
+    parser.add_argument("--format", choices=("json", "text"), default="json")
+    args = parser.parse_args(argv)
+    try:
+        policy = json.loads(args.policy.read_text(encoding="utf-8-sig"))
+        result = recommend(args.task, policy, args.minimum_effort)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    except (OSError, ValueError) as error:
+        print(f"project-controller: {error}", file=sys.stderr)
+        return 1
+    if args.format == "json":
+        print(json.dumps(result, indent=2))
+    elif result["status"] == "manual":
+        print(f"Manual selection (minimum effort {result['minimum_effort']}). {result['reason']}")
+    else:
+        print(f"{result['model']} / {result['effort']} (cost {result['cost']}). {result['reason']}")
+    return 0
+
+
 def main():
-    parser = argparse.ArgumentParser(description="List GitHub Actions runs for a pull request or branch revision.")
+    if sys.argv[1:2] == ["recommend"]:
+        return recommend_command(sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        description="List GitHub Actions runs for a pull request or branch revision.",
+        epilog="Use 'recommend --help' to suggest a model from a local policy.",
+    )
     parser.add_argument("repository", metavar="OWNER/REPO")
     parser.add_argument("pull_request", type=int, metavar="PR", nargs="?")
     parser.add_argument("--branch", help="Branch to check after a push")
