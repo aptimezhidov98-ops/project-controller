@@ -4,7 +4,7 @@ import json
 import re
 from http.client import HTTPException
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 
@@ -86,8 +86,7 @@ def valid_workflow_run(run):
 
 
 def pull_request_status(repository, number, read=read_public_github, *, expected_head=None):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repository):
-        raise GitHubError("Repository must have the form OWNER/REPO.")
+    validate_repository(repository)
     if number < 1:
         raise GitHubError("Pull request number must be positive.")
 
@@ -104,9 +103,7 @@ def pull_request_status(repository, number, read=read_public_github, *, expected
         raise GitHubError("Pull request changed during the check. Run the command again.")
 
     linked = [
-        {"name": run["name"], "status": run["status"],
-         "conclusion": run["conclusion"], "url": run["html_url"],
-         "id": run["id"], "run_attempt": run.get("run_attempt")}
+        workflow_report(run)
         for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True)
         if run["head_sha"] == head and run["event"] == "pull_request"
         and any(link["number"] == number and link["head"]["sha"] == head
@@ -116,15 +113,59 @@ def pull_request_status(repository, number, read=read_public_github, *, expected
             "head_sha": head, "workflow_runs": linked}
 
 
-def list_workflow_runs(repository, head, read):
+def validate_repository(repository):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repository):
+        raise GitHubError("Repository must have the form OWNER/REPO.")
+
+
+def workflow_report(run):
+    return {"name": run["name"], "status": run["status"],
+            "conclusion": run["conclusion"], "url": run["html_url"],
+            "id": run["id"], "run_attempt": run.get("run_attempt")}
+
+
+def branch_status(repository, branch, read=read_public_github, *, expected_head):
+    validate_repository(repository)
+    if any(part in ("", ".", "..") for part in branch.split("/")):
+        raise GitHubError("Invalid branch name.")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", expected_head):
+        raise GitHubError("Expected SHA must contain 40 hexadecimal digits.")
+    expected_head = expected_head.lower()
+    branch_path = f"repos/{repository}/branches/{quote(branch, safe='')}"
+    require_branch_head(branch_path, branch, expected_head, read)
+    runs = list_workflow_runs(repository, expected_head, read, branch=branch)
+    require_branch_head(branch_path, branch, expected_head, read)
+    linked = [
+        workflow_report(run)
+        for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True)
+        if run["head_sha"] == expected_head and run["event"] == "push"
+        and run.get("head_branch") == branch
+    ]
+    return {"repository": repository, "branch": branch,
+            "head_sha": expected_head, "workflow_runs": linked}
+
+
+def require_branch_head(path, branch, expected, read):
+    data, _ = read(path)
+    commit = data.get("commit") if isinstance(data, dict) else None
+    actual = commit.get("sha") if isinstance(commit, dict) else None
+    if (not isinstance(actual, str) or not re.fullmatch(r"[0-9a-f]{40}", actual)
+            or data.get("name") != branch):
+        raise GitHubError("Invalid GitHub response for branch.")
+    if actual != expected:
+        raise GitHubError(f"Branch HEAD differs. Expected {expected}, found {actual}.")
+
+
+def list_workflow_runs(repository, head, read, *, branch=None):
     path = f"repos/{repository}/actions/runs"
+    query = {"head_sha": head, "event": "pull_request", "per_page": 100}
+    if branch is not None:
+        query.update(event="push", branch=branch)
     runs = {}
     total = None
     # GitHub caps filtered workflow listings at 1,000 results.
     for page in range(1, 11):
-        data, has_next = read(path, {
-            "head_sha": head, "event": "pull_request", "per_page": 100, "page": page,
-        })
+        data, has_next = read(path, {**query, "page": page})
         if (not isinstance(data, dict) or type(data.get("total_count")) is not int
                 or data["total_count"] < 0 or not isinstance(data.get("workflow_runs"), list)):
             raise GitHubError("Invalid GitHub response for workflow listing.")
