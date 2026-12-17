@@ -2,7 +2,8 @@
 
 import json
 import re
-from urllib.error import URLError
+from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -23,8 +24,58 @@ def read_public_github(path, query=None):
         with urlopen(request, timeout=15) as response:
             has_next = 'rel="next"' in response.headers.get("Link", "")
             return json.load(response), has_next
-    except (URLError, TimeoutError, ValueError) as error:
-        raise GitHubError(f"GitHub request failed for {path}: {error}") from error
+    except HTTPError as error:
+        headers = error.headers or {}
+        if error.code == 429 or (error.code == 403 and (
+            headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
+        )):
+            raise GitHubError("GitHub rate limit reached. Try again later.") from error
+        raise GitHubError(f"GitHub request failed (HTTP {error.code}).") from error
+    except (OSError, HTTPException) as error:
+        raise GitHubError("GitHub network request failed. Try again.") from error
+    except ValueError as error:
+        raise GitHubError("Invalid JSON in GitHub response.") from error
+
+
+def head_sha(record):
+    head = record.get("head") if isinstance(record, dict) else None
+    sha = head.get("sha") if isinstance(head, dict) else None
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+        return sha
+    return None
+
+
+def read_pull_request(path, read):
+    data, _ = read(path)
+    sha = head_sha(data)
+    if sha is None or data.get("state") not in ("open", "closed"):
+        raise GitHubError("Invalid GitHub response for pull request.")
+    return data["state"], sha
+
+
+def positive_integer(value):
+    return type(value) is int and value > 0
+
+
+def valid_workflow_run(run):
+    if not isinstance(run, dict) or not positive_integer(run.get("id")):
+        return False
+    if not all(isinstance(run.get(key), str) and run[key]
+               for key in ("name", "status", "event", "head_sha", "html_url")):
+        return False
+    if re.fullmatch(r"[0-9a-f]{40}", run["head_sha"]) is None:
+        return False
+    if "conclusion" not in run or (
+        run["conclusion"] is not None and not isinstance(run["conclusion"], str)
+    ):
+        return False
+    if run.get("run_attempt") is not None and not positive_integer(run["run_attempt"]):
+        return False
+    links = run.get("pull_requests")
+    return isinstance(links, list) and all(
+        head_sha(link) is not None and positive_integer(link.get("number"))
+        for link in links
+    )
 
 
 def pull_request_status(repository, number, read=read_public_github):
@@ -34,19 +85,19 @@ def pull_request_status(repository, number, read=read_public_github):
         raise GitHubError("Pull request number must be positive.")
 
     pull_path = f"repos/{repository}/pulls/{number}"
-    pull, _ = read(pull_path)
-    if pull["state"] != "open":
+    state, head = read_pull_request(pull_path, read)
+    if state != "open":
         raise GitHubError("Pull request is not open.")
-    head = pull["head"]["sha"]
     runs = list_workflow_runs(repository, head, read)
 
-    current, _ = read(pull_path)
-    if current["state"] != "open" or current["head"]["sha"] != head:
+    current_state, current_head = read_pull_request(pull_path, read)
+    if current_state != "open" or current_head != head:
         raise GitHubError("Pull request changed during the check. Run the command again.")
 
     linked = [
         {"name": run["name"], "status": run["status"],
-         "conclusion": run["conclusion"], "url": run["html_url"]}
+         "conclusion": run["conclusion"], "url": run["html_url"],
+         "id": run["id"], "run_attempt": run.get("run_attempt")}
         for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True)
         if run["head_sha"] == head and run["event"] == "pull_request"
         and any(link["number"] == number and link["head"]["sha"] == head
@@ -65,12 +116,19 @@ def list_workflow_runs(repository, head, read):
         data, has_next = read(path, {
             "head_sha": head, "event": "pull_request", "per_page": 100, "page": page,
         })
+        if (not isinstance(data, dict) or type(data.get("total_count")) is not int
+                or data["total_count"] < 0 or not isinstance(data.get("workflow_runs"), list)):
+            raise GitHubError("Invalid GitHub response for workflow listing.")
         if total is None:
             total = data["total_count"]
         if data["total_count"] != total:
             break
         for run in data["workflow_runs"]:
-            runs[run["id"]] = run
+            if not valid_workflow_run(run):
+                raise GitHubError("Invalid GitHub response for workflow run.")
+            previous = runs.setdefault(run["id"], run)
+            if previous != run:
+                raise GitHubError("GitHub workflow listing is incomplete. Run the command again.")
         if not has_next:
             if len(runs) == total:
                 return runs
