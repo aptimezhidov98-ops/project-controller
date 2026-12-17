@@ -12,7 +12,14 @@ class GitHubError(Exception):
     """The requested GitHub data could not be verified."""
 
 
-def read_public_github(path, query=None):
+class RateLimited(GitHubError):
+    def __init__(self, headers):
+        super().__init__("GitHub rate limit reached. Try again later.")
+        self.retry_after = headers.get("Retry-After")
+        self.reset = headers.get("X-RateLimit-Reset")
+
+
+def read_public_github(path, query=None, *, timeout=15):
     url = f"https://api.github.com/{path}"
     if query:
         url += "?" + urlencode(query)
@@ -21,7 +28,7 @@ def read_public_github(path, query=None):
         "User-Agent": "project-controller",
     })
     try:
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=timeout) as response:
             has_next = 'rel="next"' in response.headers.get("Link", "")
             return json.load(response), has_next
     except HTTPError as error:
@@ -29,7 +36,7 @@ def read_public_github(path, query=None):
         if error.code == 429 or (error.code == 403 and (
             headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
         )):
-            raise GitHubError("GitHub rate limit reached. Try again later.") from error
+            raise RateLimited(headers) from error
         raise GitHubError(f"GitHub request failed (HTTP {error.code}).") from error
     except (OSError, HTTPException) as error:
         raise GitHubError("GitHub network request failed. Try again.") from error
@@ -78,7 +85,7 @@ def valid_workflow_run(run):
     )
 
 
-def pull_request_status(repository, number, read=read_public_github):
+def pull_request_status(repository, number, read=read_public_github, *, expected_head=None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repository):
         raise GitHubError("Repository must have the form OWNER/REPO.")
     if number < 1:
@@ -88,6 +95,8 @@ def pull_request_status(repository, number, read=read_public_github):
     state, head = read_pull_request(pull_path, read)
     if state != "open":
         raise GitHubError("Pull request is not open.")
+    if expected_head is not None and head != expected_head:
+        raise GitHubError("Pull request changed during the wait.")
     runs = list_workflow_runs(repository, head, read)
 
     current_state, current_head = read_pull_request(pull_path, read)

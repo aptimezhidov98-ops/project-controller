@@ -6,21 +6,32 @@ import sys
 
 from .github import GitHubError, pull_request_status
 from .summary import summarize_runs
+from .wait import wait_for_runs
 
 
 def main():
     parser = argparse.ArgumentParser(description="List GitHub Actions runs for an open pull request.")
     parser.add_argument("repository", metavar="OWNER/REPO")
     parser.add_argument("pull_request", type=int, metavar="PR")
+    parser.add_argument("--wait", action="store_true", help="Wait for confirmed workflow results")
+    parser.add_argument("--timeout", type=int, help="Wait limit in seconds (default 300)")
     args = parser.parse_args()
+    if args.timeout is not None and (not args.wait or not 1 <= args.timeout <= 86400):
+        parser.error("--timeout requires --wait and a value from 1 to 86400")
     try:
-        result = pull_request_status(args.repository, args.pull_request)
+        if args.wait:
+            result = wait_for_runs(args.repository, args.pull_request, args.timeout or 300)
+        else:
+            result = pull_request_status(args.repository, args.pull_request)
         result["summary"] = summarize_runs(result["workflow_runs"])
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
     except GitHubError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))
-    return 0
+    return 0 if result.get("wait_reason", "completed") == "completed" else 3
 
 
 if __name__ == "__main__":
