@@ -23,6 +23,7 @@ class SummaryTests(unittest.TestCase):
             ("failed", [run("startup_failure")]),
             ("inconclusive", [run("success"), run("cancelled")]),
             ("inconclusive", [run("skipped")]),
+            ("inconclusive", [run("success", status="future_status")]),
         ]
         for expected, runs in cases:
             with self.subTest(expected=expected, runs=runs):

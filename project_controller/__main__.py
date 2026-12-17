@@ -16,7 +16,7 @@ def main():
     try:
         result = pull_request_status(args.repository, args.pull_request)
         result["summary"] = summarize_runs(result["workflow_runs"])
-    except (GitHubError, KeyError, TypeError) as error:
+    except GitHubError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))
