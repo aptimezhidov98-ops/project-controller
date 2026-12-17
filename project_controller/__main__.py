@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 
+from .diagnostics import diagnose_failures
 from .github import GitHubError, pull_request_status
 from .summary import summarize_runs
 from .wait import wait_for_runs
@@ -13,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description="List GitHub Actions runs for an open pull request.")
     parser.add_argument("repository", metavar="OWNER/REPO")
     parser.add_argument("pull_request", type=int, metavar="PR")
+    parser.add_argument("--diagnose", action="store_true", help="Show failed jobs and steps")
     parser.add_argument("--wait", action="store_true", help="Wait for confirmed workflow results")
     parser.add_argument("--timeout", type=int, help="Wait limit in seconds (default 300)")
     args = parser.parse_args()
@@ -24,6 +26,8 @@ def main():
         else:
             result = pull_request_status(args.repository, args.pull_request)
         result["summary"] = summarize_runs(result["workflow_runs"])
+        if args.diagnose and result.get("wait_reason", "completed") == "completed":
+            result["diagnostics"] = diagnose_failures(result)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
