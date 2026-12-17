@@ -5,6 +5,7 @@ import json
 import sys
 
 from .github import GitHubError, pull_request_status
+from .summary import summarize_runs
 
 
 def main():
@@ -14,6 +15,7 @@ def main():
     args = parser.parse_args()
     try:
         result = pull_request_status(args.repository, args.pull_request)
+        result["summary"] = summarize_runs(result["workflow_runs"])
     except (GitHubError, KeyError, TypeError) as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
