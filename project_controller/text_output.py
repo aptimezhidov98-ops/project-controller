@@ -35,10 +35,22 @@ def format_text(report):
             else:
                 lines.append(f"    Step {job['step_status']}")
 
+    if "coverage" in report:
+        lines.extend(format_coverage(report["coverage"]))
     comparison = report.get("comparison")
     if comparison:
         lines.extend(format_comparison(comparison, report["head_sha"]))
     return "\n".join(lines)
+
+
+def format_coverage(coverage):
+    lines = [f"Required check coverage: {coverage['status']}"]
+    for source, reason in coverage["issues"].items():
+        lines.append(f"  {source} | {one_line(reason)}")
+    for item in coverage["requirements"]:
+        app = f" (app {item['app_id']})" if item["app_id"] is not None else ""
+        lines.append(f"  {one_line(item['context'])}{app} | {item['status']}")
+    return lines
 
 
 def format_comparison(comparison, head):

@@ -1,0 +1,175 @@
+"""Report whether the expected status checks are visible at a branch revision."""
+
+from collections import defaultdict
+from urllib.parse import quote
+
+from .github import GitHubError, positive_integer, read_public_github, require_branch_head
+
+
+def collect_pages(path, read, *, items_key=None):
+    records = []
+    total = None
+    for page in range(1, 11):
+        data, has_next = read(path, {"per_page": 100, "page": page})
+        if items_key:
+            count = data.get("total_count") if isinstance(data, dict) else None
+            if type(count) is not int or count < 0 or (total is not None and count != total):
+                break
+            total = count
+            data = data.get(items_key)
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            break
+        records.extend(data)
+        if not has_next:
+            if len(records) < 1000 and (total is None or total == len(records)):
+                return records
+            break
+    raise GitHubError("GitHub listing is incomplete or invalid.")
+
+
+def add_requirements(requirements, entries, app_field, source):
+    if not isinstance(entries, list):
+        raise GitHubError("Invalid required status checks in GitHub response.")
+    for entry in entries:
+        name = entry.get("context") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            raise GitHubError("Invalid required status check context.")
+        app = entry.get(app_field)
+        if app is None or (type(app) is int and app == -1):
+            app = None
+        elif not positive_integer(app):
+            raise GitHubError("Invalid required status check app ID.")
+        requirements[(name, app)].add(source)
+
+
+def ruleset_requirements(path, read):
+    requirements = defaultdict(set)
+    has_required_workflows = False
+    for rule in collect_pages(path, read):
+        rule_type = rule.get("type")
+        if not isinstance(rule_type, str):
+            raise GitHubError("Invalid GitHub branch rule.")
+        if rule_type == "workflows":
+            has_required_workflows = True
+        if rule_type == "required_status_checks":
+            parameters = rule.get("parameters")
+            entries = parameters.get("required_status_checks") if isinstance(parameters, dict) else None
+            add_requirements(requirements, entries, "integration_id", "rulesets")
+    return requirements, has_required_workflows
+
+
+def protection_requirements(path, read):
+    data, _ = read(path)
+    if not isinstance(data, dict) or not {"contexts", "checks"}.intersection(data):
+        raise GitHubError("Invalid GitHub branch protection response.")
+    requirements = defaultdict(set)
+    add_requirements(requirements, data.get("checks", []), "app_id", "branch_protection")
+    contexts = data.get("contexts", [])
+    if not isinstance(contexts, list):
+        raise GitHubError("Invalid GitHub branch protection contexts.")
+    named = {context for context, _ in requirements}
+    for context in contexts:
+        if not isinstance(context, str) or not context:
+            raise GitHubError("Invalid GitHub branch protection context.")
+        if context not in named:
+            requirements[(context, None)].add("branch_protection")
+    return requirements
+
+
+def observed_checks(path, sha, read):
+    checks = defaultdict(set)
+    ids = set()
+    for entry in collect_pages(path, read, items_key="check_runs"):
+        name, app, run_id = entry.get("name"), entry.get("app"), entry.get("id")
+        app_id = app.get("id") if isinstance(app, dict) else None
+        if (not isinstance(name, str) or not name or not positive_integer(run_id)
+                or run_id in ids or entry.get("head_sha") != sha
+                or (app_id is not None and not positive_integer(app_id))):
+            raise GitHubError("Invalid or duplicate GitHub check run.")
+        ids.add(run_id)
+        checks[name].add(app_id)
+    return checks
+
+
+def observed_statuses(path, read):
+    contexts = set()
+    for entry in collect_pages(path, read):
+        name = entry.get("context")
+        if not isinstance(name, str) or not name:
+            raise GitHubError("Invalid GitHub commit status context.")
+        contexts.add(name)
+    return contexts
+
+
+def describe_requirement(name, app, sources, checks, statuses, evidence_complete):
+    observed_as = []
+    source_uncertain = False
+    apps = checks.get(name, set())
+    if (app is None and apps) or app in apps:
+        observed_as.append("check_run")
+    elif app is not None and None in apps:
+        source_uncertain = True
+    if name in statuses:
+        if app is None:
+            observed_as.append("commit_status")
+        else:
+            source_uncertain = True
+
+    if observed_as:
+        status = "observed"
+    elif source_uncertain or not evidence_complete:
+        status = "unknown"
+    else:
+        status = "missing"
+    return {"context": name, "app_id": app, "sources": sorted(sources),
+            "status": status, "observed_as": observed_as}
+
+
+def branch_coverage(repository, branch, sha, read=read_public_github):
+    repo_path = f"repos/{repository}"
+    encoded_branch = quote(branch, safe="")
+    branch_path = f"{repo_path}/branches/{encoded_branch}"
+    commit_path = f"{repo_path}/commits/{sha}"
+    issues = {}
+    requirements = defaultdict(set)
+
+    try:
+        active, has_workflows = ruleset_requirements(f"{repo_path}/rules/branches/{encoded_branch}", read)
+        for key, sources in active.items():
+            requirements[key].update(sources)
+        if has_workflows:
+            issues["required_workflows"] = "Required workflow rules need separate verification."
+    except GitHubError as error:
+        issues["rulesets"] = str(error)
+
+    try:
+        protection = protection_requirements(f"{branch_path}/protection/required_status_checks", read)
+        for key, sources in protection.items():
+            requirements[key].update(sources)
+    except GitHubError as error:
+        issues["branch_protection"] = str(error)
+
+    try:
+        checks = observed_checks(f"{commit_path}/check-runs", sha, read)
+    except GitHubError as error:
+        checks = {}
+        issues["check_runs"] = str(error)
+    try:
+        statuses = observed_statuses(f"{commit_path}/statuses", read)
+    except GitHubError as error:
+        statuses = set()
+        issues["commit_statuses"] = str(error)
+
+    require_branch_head(branch_path, branch, sha, read)
+    evidence_complete = "check_runs" not in issues and "commit_statuses" not in issues
+    rows = [
+        describe_requirement(name, app, requirements[(name, app)], checks, statuses, evidence_complete)
+        for name, app in sorted(requirements, key=lambda key: (key[0], key[1] or 0))
+    ]
+    if issues or any(row["status"] == "unknown" for row in rows):
+        status = "unknown"
+    elif any(row["status"] == "missing" for row in rows):
+        status = "missing"
+    else:
+        status = "complete"
+    return {"status": status, "requirements": rows, "issues": issues}
