@@ -5,23 +5,34 @@ import json
 import sys
 
 from .diagnostics import diagnose_failures
-from .github import GitHubError, pull_request_status
+from .github import GitHubError, branch_status, pull_request_status
 from .summary import summarize_runs
-from .wait import wait_for_runs
+from .wait import wait_for_branch, wait_for_runs
 
 
 def main():
-    parser = argparse.ArgumentParser(description="List GitHub Actions runs for an open pull request.")
+    parser = argparse.ArgumentParser(description="List GitHub Actions runs for a pull request or branch revision.")
     parser.add_argument("repository", metavar="OWNER/REPO")
-    parser.add_argument("pull_request", type=int, metavar="PR")
+    parser.add_argument("pull_request", type=int, metavar="PR", nargs="?")
+    parser.add_argument("--branch", help="Branch to check after a push")
+    parser.add_argument("--sha", help="Expected branch HEAD, full commit SHA")
     parser.add_argument("--diagnose", action="store_true", help="Show failed jobs and steps")
     parser.add_argument("--wait", action="store_true", help="Wait for confirmed workflow results")
     parser.add_argument("--timeout", type=int, help="Wait limit in seconds (default 300)")
     args = parser.parse_args()
+    if (args.pull_request is None) == (args.branch is None):
+        parser.error("Choose either a pull request number or --branch")
+    if (args.sha is None) != (args.branch is None):
+        parser.error("--branch and --sha must be used together")
     if args.timeout is not None and (not args.wait or not 1 <= args.timeout <= 86400):
         parser.error("--timeout requires --wait and a value from 1 to 86400")
     try:
-        if args.wait:
+        if args.branch is not None:
+            if args.wait:
+                result = wait_for_branch(args.repository, args.branch, args.sha, args.timeout or 300)
+            else:
+                result = branch_status(args.repository, args.branch, expected_head=args.sha)
+        elif args.wait:
             result = wait_for_runs(args.repository, args.pull_request, args.timeout or 300)
         else:
             result = pull_request_status(args.repository, args.pull_request)

@@ -1,8 +1,9 @@
-"""Bounded polling for one pull request revision."""
+"""Bounded polling for one GitHub revision."""
 
 import time
+from functools import partial
 
-from .github import GitHubError, RateLimited, pull_request_status, read_public_github
+from .github import GitHubError, RateLimited, branch_status, pull_request_status, read_public_github
 
 
 class WaitStopped(Exception):
@@ -19,6 +20,18 @@ def retry_delay(error):
 
 def wait_for_runs(repository, number, timeout, *, read=read_public_github,
                   clock=time.monotonic, sleep=time.sleep, max_requests=45):
+    return wait_for_report(partial(pull_request_status, repository, number), timeout,
+                           read=read, clock=clock, sleep=sleep, max_requests=max_requests)
+
+
+def wait_for_branch(repository, branch, sha, timeout, *, read=read_public_github,
+                    clock=time.monotonic, sleep=time.sleep, max_requests=45):
+    return wait_for_report(partial(branch_status, repository, branch), timeout,
+                           read=read, clock=clock, sleep=sleep,
+                           max_requests=max_requests, initial_head=sha)
+
+
+def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initial_head=None):
     deadline = clock() + timeout
     remaining_requests = max_requests
     last = None
@@ -45,10 +58,7 @@ def wait_for_runs(repository, number, timeout, *, read=read_public_github,
 
     try:
         while True:
-            report = pull_request_status(
-                repository, number, bounded_read,
-                expected_head=last["head_sha"] if last else None,
-            )
+            report = status(bounded_read, expected_head=last["head_sha"] if last else initial_head)
             runs = report["workflow_runs"]
             # Compare attempts and outcomes too, even on an unchanged commit.
             if runs and all(run["status"] == "completed" for run in runs) and report == last:
