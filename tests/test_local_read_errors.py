@@ -1,0 +1,91 @@
+"""Pin the two CLI error vocabularies before sharing their local file checks."""
+
+import stat
+import unittest
+from types import SimpleNamespace
+from unittest.mock import mock_open, patch
+
+from test_plan_local import run_cli
+
+PLAN_REGULAR = "Expected a local regular plan file."
+PLAN_LIMIT = "Plan file exceeds the byte limit."
+PLAN_CHANGED = "Plan file changed while being read."
+EVIDENCE_REGULAR = "Expected a local regular evidence file."
+EVIDENCE_BOUNDED = "Expected a local regular evidence file within the byte limit."
+EVIDENCE_CHANGED = "Evidence file exceeded its limit or changed during reading."
+PIN = "a" * 64
+
+
+def observation(*, size=1, mtime=1, inode=1, mode=stat.S_IFREG):
+    return SimpleNamespace(st_mode=mode, st_dev=1, st_ino=inode, st_size=size, st_mtime_ns=mtime)
+
+
+def quality_flags(plan, policy):
+    return ("quality", "--plan", plan, "--task", "t", "--input-revision", PIN,
+            "--policy", policy, "--label", "x.py", "--original", "original",
+            "--candidate", "candidate", "--candidate-sha256", PIN)
+
+
+def invoke(command, path):
+    if command == "plan":
+        return run_cli("plan", "--file", path)
+    # Isolate the first pinned evidence file. End-to-end trust order, real hash
+    # failures and limits are exercised in test_quality_python.
+    with patch("project_controller.quality._trusted_inputs", return_value=(PIN, PIN)):
+        return run_cli(*quality_flags("plan", path))
+
+
+def error(message):
+    return 1, "", f"project-controller: {message}\n"
+
+
+class LocalReadErrorTests(unittest.TestCase):
+    def test_remote_spellings_never_reach_the_filesystem(self):
+        for path in ("https://example.invalid/path", r"\\server\share"):
+            with self.subTest(path=path), patch("os.lstat") as lstat, patch("builtins.open") as opened:
+                self.assertEqual(invoke("plan", path), error(PLAN_REGULAR))
+                self.assertEqual(invoke("quality", path), error(EVIDENCE_REGULAR))
+                # A plan rejected inside quality stays a generic quality-input error.
+                self.assertEqual(run_cli(*quality_flags(path, "policy")),
+                                 error("Invalid or unreadable local quality input."))
+                lstat.assert_not_called()
+                opened.assert_not_called()
+
+    def test_preflight_and_descriptor_must_both_allow_reading(self):
+        for command, limit, regular, too_large in (
+            ("plan", 256 * 1024, PLAN_REGULAR, PLAN_LIMIT),
+            ("quality", 16 * 1024, EVIDENCE_BOUNDED, EVIDENCE_BOUNDED),
+        ):
+            good = observation()
+            for case, before, descriptor, message in (
+                ("symlink", observation(mode=stat.S_IFLNK), None, regular),
+                ("FIFO", observation(mode=stat.S_IFIFO), None, regular),
+                ("oversized path", observation(size=limit + 1), None, too_large),
+                ("nonregular descriptor", good, observation(mode=stat.S_IFDIR), regular),
+                ("different descriptor", good, observation(inode=2), regular),
+                ("oversized descriptor", good, observation(size=limit + 1), too_large),
+            ):
+                opened = mock_open()
+                with self.subTest(command=command, case=case), patch("os.lstat", return_value=before), \
+                        patch("builtins.open", opened), patch("os.fstat", return_value=descriptor):
+                    self.assertEqual(invoke(command, "local"), error(message))
+                    self.assertEqual(opened.call_count, int(descriptor is not None))
+                    opened.return_value.read.assert_not_called()
+
+    def test_bounded_read_and_post_read_error_precedence(self):
+        for command, limit, too_large, changed in (
+            ("plan", 256 * 1024, PLAN_LIMIT, PLAN_CHANGED),
+            ("quality", 16 * 1024, EVIDENCE_CHANGED, EVIDENCE_CHANGED),
+        ):
+            before = observation()
+            for case, after, count, message in (
+                ("excess bytes alone", before, limit + 1, too_large),
+                ("size changed alone", observation(size=2), 1, changed),
+                ("mtime changed alone", observation(mtime=2), 1, changed),
+                ("excess bytes and metadata change", observation(mtime=2), limit + 1, too_large),
+            ):
+                opened = mock_open(read_data=b"x" * count)
+                with self.subTest(command=command, case=case), patch("os.lstat", return_value=before), \
+                        patch("builtins.open", opened), patch("os.fstat", side_effect=[before, after]):
+                    self.assertEqual(invoke(command, "local"), error(message))
+                    opened.return_value.read.assert_called_once_with(limit + 1)

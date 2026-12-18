@@ -4,15 +4,13 @@ import argparse
 import hashlib
 import json
 import keyword
-import os
 import re
-import stat
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import PureWindowsPath
 
 from .json_input import unambiguous_loads
+from .local_file import _LocalFileError, _read_local_bytes
 from .plan import _check_depth, _read_plan, inspect_plan
 from .python_imports import collect_imports
 
@@ -45,27 +43,20 @@ def _label(value):
             and all(_component(part) for part in value[:-3].split("/")))
 
 
+_EVIDENCE_READ_ERRORS = {
+    "unsafe_path": "Expected a local regular evidence file.",
+    "not_regular": "Expected a local regular evidence file within the byte limit.",
+    "oversize_before_read": "Expected a local regular evidence file within the byte limit.",
+    "overflow": "Evidence file exceeded its limit or changed during reading.",
+    "changed": "Evidence file exceeded its limit or changed during reading.",
+}
+
+
 def _read_pinned(path, expected, limit):
-    # Reject remote paths and non-regular objects before opening. Use the
-    # bytes read from the verified descriptor for both hashing and analysis.
-    local_path = path.replace("\\", "/")
-    if (local_path.startswith("//") or "://" in local_path
-            or (os.name == "nt" and PureWindowsPath(path).is_reserved())):
-        raise QualityError("Expected a local regular evidence file.")
-    before = os.lstat(path)
-    if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
-        raise QualityError("Expected a local regular evidence file within the byte limit.")
-    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as stream:
-        opened = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened)
-                or opened.st_size > limit):
-            raise QualityError("Expected a local regular evidence file within the byte limit.")
-        data = stream.read(limit + 1)
-        after = os.fstat(stream.fileno())
-    if (len(data) > limit
-            or (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
-        raise QualityError("Evidence file exceeded its limit or changed during reading.")
+    try:
+        data = _read_local_bytes(path, limit)
+    except _LocalFileError as error:
+        raise QualityError(_EVIDENCE_READ_ERRORS[error.reason]) from error
     if hashlib.sha256(data).hexdigest() != expected:
         raise QualityError("Evidence file does not match its SHA-256 pin.")
     return data
