@@ -3,7 +3,10 @@
 from collections import defaultdict
 from urllib.parse import quote
 
-from .github import GitHubError, positive_integer, read_public_github, require_branch_head
+from .github import (
+    GitHubError, RateLimited, StopReadsAfterRateLimit, positive_integer, read_public_github,
+    require_branch_head,
+)
 
 
 def collect_pages(path, read, *, items_key=None):
@@ -152,6 +155,7 @@ def describe_requirement(name, app, sources, checks, statuses, evidence_complete
 
 
 def branch_coverage(repository, branch, sha, read=read_public_github):
+    read = StopReadsAfterRateLimit.wrap(read)
     repo_path = f"repos/{repository}"
     encoded_branch = quote(branch, safe="")
     branch_path = f"{repo_path}/branches/{encoded_branch}"
@@ -215,7 +219,14 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
                 if row["status"] == "missing":
                     row["status"] = "unknown"
 
-    require_branch_head(branch_path, branch, sha, read)
+    try:
+        require_branch_head(branch_path, branch, sha, read)
+    except RateLimited as error:
+        # Keep SHA-bound observations, but do not claim current coverage.
+        issues["branch_head"] = str(error)
+        for row in rows:
+            if row["status"] == "missing":
+                row["status"] = "unknown"
     if issues or any(row["status"] == "unknown" for row in rows):
         status = "unknown"
     elif any(row["status"] == "missing" for row in rows):

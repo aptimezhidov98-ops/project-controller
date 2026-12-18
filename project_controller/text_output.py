@@ -12,6 +12,8 @@ def format_text(report):
     else:
         target = f"PR #{report['pull_request']}"
     lines = [f"{report['repository']} {target} | {report['head_sha']} | {report['summary']}"]
+    if "freshness" in report:
+        lines.append(f"Freshness: {report['freshness']['status']} | {report['freshness']['reason']}")
     if "wait_reason" in report:
         lines.append(f"Wait result: {report['wait_reason']}")
 
