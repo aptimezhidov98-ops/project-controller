@@ -2,7 +2,6 @@
 
 import re
 from http.client import HTTPException
-from string import whitespace as ascii_whitespace
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -222,6 +221,15 @@ def workflow_report(run):
             "id": run["id"], "run_attempt": run.get("run_attempt")}
 
 
+def _valid_literal_branch_ref(name):
+    """Check the syntax of refs/heads/<name>, without Git's shorthand expansion."""
+    if (name.endswith(".") or ".." in name or "@{" in name
+            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", name)):
+        return False
+    return all(part and not part.startswith(".") and not part.endswith(".lock")
+               for part in name.split("/"))
+
+
 def branch_status(repository, branch, read=read_public_github, *, expected_head):
     validate_repository(repository)
     if any(part in ("", ".", "..") for part in branch.split("/")):
@@ -240,7 +248,7 @@ def branch_status(repository, branch, read=read_public_github, *, expected_head)
         # An explicit null is a known non-match; a missing field is not.
         if run_branch is None and "head_branch" in run:
             continue
-        if not isinstance(run_branch, str) or not run_branch.strip(ascii_whitespace):
+        if not isinstance(run_branch, str) or not _valid_literal_branch_ref(run_branch):
             raise GitHubError("Invalid GitHub response for workflow run head_branch.")
         if run_branch == branch:
             linked.append(workflow_report(run))
