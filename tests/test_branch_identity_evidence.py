@@ -1,4 +1,4 @@
-"""Reject malformed branch identity before reporting a branch's workflow evidence."""
+"""Check branch identity and event relevance before reporting workflow evidence."""
 
 import io
 import json
@@ -207,6 +207,100 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
         self.assertEqual((report["pull_request"], report["head_sha"], report["summary"]), (7, HEAD, "passed"))
         self.assertEqual([r["id"] for r in report["workflow_runs"]], [12, 11, 10])
         self.assertEqual(calls, [(PR, None), (WORKFLOWS, "1"), (WORKFLOWS, "2"), (PR, None)])
+
+    def test_blank_event_cannot_report_passed_or_no_runs_in_either_page_order(self):
+        for target, make_run in (("branch", push), ("pr", workflow)):
+            for other, event in ((make_run(), " \t\r\n"),
+                                 (dict(make_run(), event="future_github_event"), "\u00a0\u2003")):
+                invalid = dict(make_run(20), event=event, conclusion="failure")
+                for pages in ([[other], [invalid]], [[invalid], [other]]):
+                    with self.subTest(target=target, event=event, first_id=pages[0][0]["id"]), \
+                            tempfile.TemporaryDirectory() as history:
+                        code, out, err, calls = self.invoke(
+                            (pages,), pr=target == "pr",
+                            flags=("--next-action", "--history", history),
+                        )
+                        self.assertEqual([page for path, page in calls if path == WORKFLOWS],
+                                         ["1", "2"])
+                        # Check both observable boundaries even if the old version
+                        # wrongly prints a report and writes its history.
+                        self.assertEqual((code, bool(out), list(Path(history).iterdir())), (1, False, []))
+                        self.assertIn("Invalid GitHub response", err)
+
+    def test_relevant_blank_event_preserves_failure_with_missing_or_unhelpful_branch(self):
+        for target, make_run, bad_branches in (
+            ("branch", push, (MISSING, [], "release//invalid")),
+            ("pr", workflow, (MISSING, None, "valid/other")),
+        ):
+            for bad_branch in bad_branches:
+                with self.subTest(target=target, branch=bad_branch), tempfile.TemporaryDirectory() as history:
+                    flags = ("--history", history, "--next-action")
+                    seed = dict(make_run(), conclusion="failure")
+                    code, out, err, _ = self.invoke(([[seed]],), pr=target == "pr", flags=flags)
+                    self.assertEqual((code, json.loads(out)["summary"], err), (0, "failed", ""))
+                    root = Path(history)
+                    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                    self.assertTrue(any(path.suffix == ".json" for path in before))
+
+                    good = dict(make_run(), run_attempt=2)
+                    invalid = dict(make_run(20), event=" \t ", conclusion="failure")
+                    if bad_branch is MISSING:
+                        invalid.pop("head_branch", None)
+                    else:
+                        invalid["head_branch"] = bad_branch
+                    code, out, err, _ = self.invoke(([[good], [invalid]],), pr=target == "pr", flags=flags)
+                    after = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                    self.assertEqual((code, out, after == before), (1, "", True))
+                    self.assertIn("Invalid GitHub response", err)
+
+    def test_definitely_unrelated_blank_events_and_nonblank_unknown_events_still_filter(self):
+        branch_noise = [
+            dict(push(20, branch_name="release/other"), event=" "),
+            dict(push(21, branch_name=None), event="\t"),
+            dict(push(22, sha=OTHER_HEAD, branch_name=[]), event="\n"),
+            dict(push(23, branch_name=[]), event="future_github_event"),
+            dict(push(24), event=" push\t"),
+            dict(push(25, branch_name="\u00a0\u2003"), event=" "),
+        ]
+        pr_noise = [
+            dict(workflow(20, number=8), event=" "),
+            dict(workflow(21), event="\t", pull_requests=[
+                {"number": 7, "head": {"sha": OTHER_HEAD}}, {"number": 8, "head": {"sha": HEAD}},
+            ]),
+            dict(workflow(22, head=OTHER_HEAD), event="\n",
+                 pull_requests=[{"number": 7, "head": {"sha": HEAD}}]),
+            dict(workflow(23), event=" ", pull_requests=[]),
+            dict(workflow(24), event="future_github_event"),
+            dict(workflow(25), event=" pull_request\t"),
+        ]
+        # These failures must not affect the valid requested run.
+        for target, good, noise in (("branch", push(), branch_noise), ("pr", workflow(), pr_noise)):
+            with self.subTest(target=target):
+                pages = [[dict(row, conclusion="failure") for row in noise], [good]]
+                code, out, err, calls = self.invoke((pages,), pr=target == "pr")
+                self.assertEqual((code, err), (0, ""))
+                report = json.loads(out)
+                self.assertEqual((report["summary"], [r["id"] for r in report["workflow_runs"]]),
+                                 ("passed", [10]))
+                head = PR if target == "pr" else BRANCH
+                self.assertEqual(calls, [(head, None), (WORKFLOWS, "1"), (WORKFLOWS, "2"), (head, None)])
+
+    def test_existing_globally_invalid_event_shapes_are_not_ignored_when_unrelated(self):
+        for target, make_run, head in (
+            ("branch", lambda: push(20, branch_name="release/other"), BRANCH),
+            ("pr", lambda: workflow(20, number=8), PR),
+        ):
+            for event in (MISSING, None, False, 12, [], ""):
+                with self.subTest(target=target, event=event):
+                    invalid = make_run()
+                    if event is MISSING:
+                        del invalid["event"]
+                    else:
+                        invalid["event"] = event
+                    code, out, err, calls = self.invoke(([[invalid]],), pr=target == "pr")
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertEqual(err, "project-controller: Invalid GitHub response for workflow run.\n")
+                    self.assertEqual(calls, [(head, None), (WORKFLOWS, "1")])
 
     def test_late_branch_head_change_still_prevents_report_and_optional_reads(self):
         code, out, err, calls = self.invoke(([[push()], [malformed(None)]],),

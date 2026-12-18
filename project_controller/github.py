@@ -8,6 +8,8 @@ from urllib.request import Request, urlopen
 
 from .json_input import unambiguous_loads
 
+_INVALID_RUN_EVENT = "Invalid GitHub response for workflow run event."
+
 
 class GitHubError(Exception):
     """The requested GitHub data could not be verified."""
@@ -199,13 +201,19 @@ def pull_request_status(repository, number, read=read_public_github, *, expected
     if current_state != "open" or current_head != head:
         raise GitHubError("Pull request changed during the check. Run the command again.")
 
-    linked = [
-        workflow_report(run)
-        for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True)
-        if run["head_sha"] == head and run["event"] == "pull_request"
-        and any(link["number"] == number and link["head"]["sha"] == head
-                for link in run["pull_requests"])
-    ]
+    linked = []
+    for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True):
+        if run["head_sha"] != head:
+            continue
+        event = run["event"]
+        if event != "pull_request" and not event.isspace():
+            continue
+        if not any(link["number"] == number and link["head"]["sha"] == head
+                   for link in run["pull_requests"]):
+            continue
+        if event != "pull_request":
+            raise GitHubError(_INVALID_RUN_EVENT)
+        linked.append(workflow_report(run))
     return {"repository": repository, "pull_request": number,
             "head_sha": head, "workflow_runs": linked}
 
@@ -242,16 +250,23 @@ def branch_status(repository, branch, read=read_public_github, *, expected_head)
     runs = list_workflow_runs(repository, expected_head, read, branch=branch)
     linked = []
     for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True):
-        if run["head_sha"] != expected_head or run["event"] != "push":
+        if run["head_sha"] != expected_head:
+            continue
+        event = run["event"]
+        if event != "push" and not event.isspace():
             continue
         run_branch = run.get("head_branch")
-        # An explicit null is a known non-match; a missing field is not.
+        # Only an explicit null or a valid foreign branch proves non-membership.
         if run_branch is None and "head_branch" in run:
             continue
-        if not isinstance(run_branch, str) or not _valid_literal_branch_ref(run_branch):
+        literal_branch = isinstance(run_branch, str) and _valid_literal_branch_ref(run_branch)
+        if literal_branch and run_branch != branch:
+            continue
+        if event != "push":
+            raise GitHubError(_INVALID_RUN_EVENT)
+        if not literal_branch:
             raise GitHubError("Invalid GitHub response for workflow run head_branch.")
-        if run_branch == branch:
-            linked.append(workflow_report(run))
+        linked.append(workflow_report(run))
     require_branch_head(branch_path, branch, expected_head, read)
     return {"repository": repository, "branch": branch,
             "head_sha": expected_head, "workflow_runs": linked}
