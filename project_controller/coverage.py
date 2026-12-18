@@ -105,9 +105,11 @@ def observed_checks(path, sha, read):
     ids = set()
     for entry in collect_pages(path, read, items_key="check_runs"):
         name, app, run_id = entry.get("name"), entry.get("app"), entry.get("id")
+        # Missing or null app metadata is valid; another JSON type is not.
         app_id = app.get("id") if isinstance(app, dict) else None
         if (not isinstance(name, str) or not name or not positive_integer(run_id)
                 or run_id in ids or entry.get("head_sha") != sha
+                or (app is not None and not isinstance(app, dict))
                 or (app_id is not None and not positive_integer(app_id))):
             raise GitHubError("Invalid or duplicate GitHub check run.")
         ids.add(run_id)
