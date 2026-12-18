@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -151,6 +153,38 @@ class QualityPythonTests(unittest.TestCase):
                 self.assert_error(self.invoke())
                 self.paths[source].write_bytes(payload)
 
+    def test_parser_warnings_do_not_change_evidence_or_escape_to_stderr(self):
+        needs_warning = b'text = "\\q PRIVATE parser canary"\n'
+        broken = b"def broken(\n"
+        for name, original, candidate, status, verdict, findings, issues in (
+            ("warning in candidate", ORIGINAL, needs_warning + CANDIDATE, 0, "clear", [], []),
+            ("warning in original", needs_warning + ORIGINAL, b"import pkg.ui\n", 3, "rejected",
+             [(1, False)], []),
+            ("genuinely invalid candidate", ORIGINAL, broken, 4, "unverified", [],
+             [("candidate", "unparseable_source")]),
+        ):
+            with self.subTest(case=name):
+                self.fixture(original=original, candidate=candidate)
+                flags = [str(part) for pair in self.flags.items() for part in pair]
+                env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+                env.pop("PYTHONWARNINGS", None)
+                observations = []
+                for mode in ("default", "always", "error"):
+                    warning_flags = [] if mode == "default" else ["-W", mode]
+                    completed = subprocess.run(
+                        [sys.executable, *warning_flags, "-m", "project_controller", "quality", *flags],
+                        cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True,
+                        check=False, timeout=10,
+                    )
+                    observations.append((completed.returncode, completed.stdout, completed.stderr))
+                    with self.subTest(mode=mode):
+                        self.assert_report(
+                            (completed.returncode, completed.stdout.decode(), completed.stderr.decode()),
+                            status, verdict, findings=findings, issues=issues,
+                        )
+                self.assertEqual(observations[0], observations[1])
+                self.assertEqual(observations[0], observations[2])
+
     def test_module_segment_boundaries_comments_literals_aliases_and_crlf(self):
         benign = (b"# import pkg.ui\nlabel = 'import pkg.ui'\n"
                   b"from pkg.uikit import render\n"
@@ -180,6 +214,18 @@ class QualityPythonTests(unittest.TestCase):
             with self.subTest(reason=reason, source=source[:60]):
                 self.fixture(candidate=source)
                 self.assert_report(self.invoke(), 4, "unverified", issues=[("candidate", reason)])
+
+    def test_complete_fstring_span_has_a_unicode_character_limit(self):
+        for size in (1023, 1024, 1025):
+            with self.subTest(span=size):
+                literal = 'f"' + "é" * (size - 3) + '"'
+                self.assertEqual(len(literal), size)
+                self.fixture(candidate=(literal + "\n").encode())
+                if size <= 1024:
+                    self.assert_report(self.invoke(), 0, "clear")
+                else:
+                    self.assert_report(self.invoke(), 4, "unverified",
+                                       issues=[("candidate", "source_too_complex")])
 
     def test_proven_violation_takes_priority_over_unresolved_candidate(self):
         self.fixture(candidate=b"__import__('unknown')\nimport pkg.ui\n")

@@ -5,6 +5,7 @@ import io
 import re
 import token
 import tokenize
+import warnings
 from dataclasses import dataclass
 
 MAX_TOKENS = 1024
@@ -86,9 +87,14 @@ def collect_imports(data, label):
     except UnicodeError:
         return [], {"unsupported_source"}
     try:
-        if not _within_limits(source):
-            return [], {"source_too_complex"}
-        tree = ast.parse(source, feature_version=(3, 10))
+        # Keep source-derived parser diagnostics out of stderr. Warning flags
+        # must not turn a successfully parsed input into a syntax failure.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            warnings.simplefilter("ignore", SyntaxWarning)
+            if not _within_limits(source):
+                return [], {"source_too_complex"}
+            tree = ast.parse(source, feature_version=(3, 10))
     except (SyntaxError, ValueError, tokenize.TokenError):
         return [], {"unparseable_source"}
     except (RecursionError, MemoryError):
