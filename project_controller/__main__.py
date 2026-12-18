@@ -10,6 +10,7 @@ from .diagnostics import diagnose_failures
 from .github import (
     GitHubError, StopReadsAfterRateLimit, branch_status, pull_request_status, read_public_github,
 )
+from .handoff import format_handoff
 from .history import compare_and_save
 from .next_action import next_action
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
@@ -56,7 +57,7 @@ def main():
     parser.add_argument("pull_request", type=int, metavar="PR", nargs="?")
     parser.add_argument("--branch", help="Branch to check after a push")
     parser.add_argument("--sha", help="Expected branch HEAD, full commit SHA")
-    parser.add_argument("--format", choices=("json", "text"), default="json",
+    parser.add_argument("--format", choices=("json", "text", "handoff"), default="json",
                         help="Output format (default: json)")
     parser.add_argument("--history", type=Path, metavar="DIR",
                         help="Compare and save observations in this local directory")
@@ -76,6 +77,7 @@ def main():
         parser.error("--coverage requires --branch and cannot be combined with --wait")
     if args.timeout is not None and (not args.wait or not 1 <= args.timeout <= 86400):
         parser.error("--timeout requires --wait and a value from 1 to 86400")
+    wants_action = args.next_action or args.format == "handoff"
     try:
         if args.branch is not None:
             if args.wait:
@@ -90,7 +92,7 @@ def main():
         optional_read = StopReadsAfterRateLimit(read_public_github)
         if args.diagnose and result.get("wait_reason", "completed") == "completed":
             result["diagnostics"] = diagnose_failures(
-                result, read=optional_read, strict_evidence=args.next_action)
+                result, read=optional_read, strict_evidence=wants_action)
         if args.coverage:
             result["coverage"] = branch_coverage(
                 result["repository"], result["branch"], result["head_sha"], read=optional_read)
@@ -113,13 +115,15 @@ def main():
     except GitHubError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
-    if args.next_action:
+    if wants_action:
         result["next_action"] = next_action(result)
         if "comparison" in result:
             # Keep the history facts, not a second recommendation.
             result["comparison"].pop("next_step", None)
     if args.format == "text":
         print(format_text(result))
+    elif args.format == "handoff":
+        print(format_handoff(result))
     else:
         print(json.dumps(result, indent=2))
     return 0 if not unverified and result.get("wait_reason", "completed") == "completed" else 3
