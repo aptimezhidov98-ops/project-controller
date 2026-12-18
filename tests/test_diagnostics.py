@@ -1,6 +1,7 @@
 import io
 import json
 import unittest
+from urllib.error import HTTPError
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
@@ -72,6 +73,44 @@ class DiagnosticTests(unittest.TestCase):
         result, = diagnose_failures(data, read=read)
         self.assertEqual((result["status"], result["run_id"]), ("unavailable", 10))
         self.assertEqual(data["workflow_runs"][0]["conclusion"], "failure")
+
+    def test_rate_limit_stops_later_requests_and_keeps_run_details(self):
+        data = report()
+        original = data["workflow_runs"][0]
+        data["workflow_runs"].extend(
+            dict(original, id=run_id) for run_id in (11, 12, 13)
+        )
+        test_job = job(1, "test", steps=[step(2, "failure")])
+        def response(jobs):
+            stream = io.BytesIO(json.dumps({"total_count": len(jobs), "jobs": jobs}).encode())
+            stream.headers = {}
+            return stream
+
+        limited = HTTPError("url", 429, "busy", {"Retry-After": "45"}, None)
+        responses = [response([test_job]), limited, response([]), response([])]
+        with patch("project_controller.github.urlopen", side_effect=responses) as request:
+            results = diagnose_failures(data)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual([result["run_id"] for result in results], [10, 11, 12, 13])
+        self.assertEqual([result["status"] for result in results],
+                         ["available", "unavailable", "unavailable", "unavailable"])
+        self.assertEqual(results[0]["jobs"][0]["step"]["number"], 2)
+        self.assertIn("rate limit", results[1]["reason"])
+        for result in results[2:]:
+            self.assertIn("Skipped", result["reason"])
+            self.assertNotIn("jobs", result)
+
+    def test_http_failure_does_not_skip_diagnosis_of_next_run(self):
+        data = report()
+        data["workflow_runs"].append(dict(data["workflow_runs"][0], id=11))
+        read = Mock(side_effect=[
+            GitHubError("GitHub request failed (HTTP 404)."),
+            ({"total_count": 0, "jobs": []}, False),
+        ])
+        results = diagnose_failures(data, read=read)
+        self.assertEqual([result["status"] for result in results],
+                         ["unavailable", "no_failed_jobs"])
+        self.assertEqual(read.call_count, 2)
 
     def test_success_cancelled_and_unknown_attempt_do_not_fetch_jobs(self):
         read = Mock()
