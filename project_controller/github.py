@@ -151,11 +151,15 @@ def head_sha(record):
     return None
 
 
-def read_pull_request(path, read):
+def read_pull_request(path, read, *, expected_number):
     data, _ = read(path)
     sha = head_sha(data)
     if sha is None or data.get("state") not in ("open", "closed"):
         raise GitHubError("Invalid GitHub response for pull request.")
+    if "number" in data:
+        number = data["number"]
+        if not positive_integer(number) or number != expected_number:
+            raise GitHubError("Invalid GitHub response for pull request.")
     return data["state"], sha
 
 
@@ -190,14 +194,14 @@ def pull_request_status(repository, number, read=read_public_github, *, expected
         raise GitHubError("Pull request number must be positive.")
 
     pull_path = f"repos/{repository}/pulls/{number}"
-    state, head = read_pull_request(pull_path, read)
+    state, head = read_pull_request(pull_path, read, expected_number=number)
     if state != "open":
         raise GitHubError("Pull request is not open.")
     if expected_head is not None and head != expected_head:
         raise GitHubError("Pull request changed during the wait.")
     runs = list_workflow_runs(repository, head, read)
 
-    current_state, current_head = read_pull_request(pull_path, read)
+    current_state, current_head = read_pull_request(pull_path, read, expected_number=number)
     if current_state != "open" or current_head != head:
         raise GitHubError("Pull request changed during the check. Run the command again.")
 
