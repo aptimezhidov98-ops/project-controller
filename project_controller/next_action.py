@@ -1,6 +1,7 @@
 """Choose one next action from a finished CI report, without fetching new data."""
 
 from .github import positive_integer
+from .history import ATTEMPT_REGRESSION, ATTEMPT_REGRESSION_DETAIL
 from .summary import summarize_runs
 
 
@@ -21,6 +22,9 @@ def _choose(report):
                        "reset; the snapshot is unverified.")
     if wait != "completed" or freshness not in (None, "verified"):
         return _action("recheck", "Repeat the check; the sampled result was not confirmed.")
+
+    if report.get("comparison", {}).get("reason") == ATTEMPT_REGRESSION:
+        return _action("recheck", f"Recheck this revision. {ATTEMPT_REGRESSION_DETAIL}")
 
     outcome = report["summary"]
     if outcome == "failed":

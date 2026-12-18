@@ -4,6 +4,7 @@ import re
 from collections import Counter
 
 from .github import positive_integer
+from .history import ATTEMPT_REGRESSION, ATTEMPT_REGRESSION_DETAIL
 from .summary import summarize_runs
 
 
@@ -116,6 +117,8 @@ def format_handoff(report):
     limited = (report.get("wait_reason") == "rate_limited"
                or report.get("freshness", {}).get("status") == "unverified")
     lines.append(_verification(report, limited))
+    if report.get("comparison", {}).get("reason") == ATTEMPT_REGRESSION:
+        lines.append(f"History not saved. {ATTEMPT_REGRESSION_DETAIL}")
     action = report["next_action"]
     values = {"run": action.get("run_id"), "attempt": action.get("run_attempt"),
               "job": action.get("job_id"), "step": action.get("step", {}).get("number")}
