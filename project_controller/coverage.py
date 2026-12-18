@@ -183,6 +183,26 @@ def describe_requirement(name, app, sources, checks, statuses, evidence_complete
             "status": status, "observed_as": observed_as}
 
 
+def _provisional_rows(requirements, unresolved, checks, statuses, evidence_complete):
+    """Describe requirements before verifying the scope of any apparent absences."""
+    rows = []
+    app_identity_unknown = False
+    for name, app in sorted(requirements, key=lambda key: (key[0], key[1] or 0)):
+        row = describe_requirement(
+            name, app, requirements[(name, app)], checks, statuses, evidence_complete)
+        if row["status"] == "unknown" and app is not None and (
+            name.casefold() in statuses or None in checks.get(name, set())
+        ):
+            app_identity_unknown = True
+        rows.append(row)
+    # An unresolved classic source stays separate from a known ruleset requirement.
+    for name in sorted(unresolved):
+        rows.append({"context": name, "app_id": None, "sources": ["branch_protection"],
+                     "status": "unknown", "observed_as": []})
+    rows.sort(key=lambda row: (row["context"], row["app_id"] or 0))
+    return rows, app_identity_unknown
+
+
 def branch_coverage(repository, branch, sha, read=read_public_github):
     read = StopReadsAfterRateLimit.wrap(read)
     repo_path = f"repos/{repository}"
@@ -225,19 +245,10 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
         issues["commit_statuses"] = str(error)
 
     evidence_complete = "check_runs" not in issues and "commit_statuses" not in issues
-    rows = []
-    for name, app in sorted(requirements, key=lambda key: (key[0], key[1] or 0)):
-        row = describe_requirement(
-            name, app, requirements[(name, app)], checks, statuses, evidence_complete)
-        if row["status"] == "unknown" and app is not None and (
-            name.casefold() in statuses or None in checks.get(name, set())
-        ):
-            issues["app_identity"] = "The app identity of some matching observations is unknown."
-        rows.append(row)
-    for name in sorted(unresolved):
-        rows.append({"context": name, "app_id": None, "sources": ["branch_protection"],
-                     "status": "unknown", "observed_as": []})
-    rows.sort(key=lambda row: (row["context"], row["app_id"] or 0))
+    rows, app_identity_unknown = _provisional_rows(
+        requirements, unresolved, checks, statuses, evidence_complete)
+    if app_identity_unknown:
+        issues["app_identity"] = "The app identity of some matching observations is unknown."
 
     if any(row["status"] == "missing" for row in rows):
         try:
