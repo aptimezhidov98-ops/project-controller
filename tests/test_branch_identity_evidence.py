@@ -122,11 +122,12 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
                       "release/.other", "release/other.lock/topic", "release/end.",
                       "release/a@{b", "release/a~b", "release/a^b", "release/a:b",
                       "release/a?b", "release/a*b", "release/a[b", "release/a\\b"):
-            with self.subTest(head_branch=value):
-                result = self.invoke(([[push()], [malformed(value)]],),
-                                     flags=("--coverage", "--next-action"))
-                self.assert_rejected_report(result)
-                self.assertIn("head_branch", result[2])
+            pages = [[push()], [malformed(value)]]
+            for ordered in (pages, pages[::-1]):
+                with self.subTest(head_branch=value, invalid_first=ordered is not pages):
+                    result = self.invoke((ordered,), flags=("--coverage", "--next-action"))
+                    self.assert_rejected_report(result)
+                    self.assertIn("head_branch", result[2])
 
     def test_invalid_ref_does_not_create_history(self):
         with tempfile.TemporaryDirectory() as history:
