@@ -194,7 +194,7 @@ def list_workflow_runs(repository, head, read, *, branch=None):
         query.update(event="push", branch=branch)
     runs = {}
     total = None
-    # GitHub caps filtered workflow listings at 1,000 results.
+    raw_count = 0
     for page in range(1, 11):
         data, has_next = read(path, {**query, "page": page})
         if (not isinstance(data, dict) or type(data.get("total_count")) is not int
@@ -204,7 +204,12 @@ def list_workflow_runs(repository, head, read, *, branch=None):
             total = data["total_count"]
         if data["total_count"] != total:
             break
-        for run in data["workflow_runs"]:
+        page_runs = data["workflow_runs"]
+        raw_count += len(page_runs)
+        # Enforce the filtered-listing cap before deduplication or scope checks.
+        if total > 1000 or raw_count > 1000:
+            raise GitHubError("GitHub workflow listing exceeds the supported limit of 1,000 runs.")
+        for run in page_runs:
             if not valid_workflow_run(run):
                 raise GitHubError("Invalid GitHub response for workflow run.")
             previous = runs.setdefault(run["id"], run)
