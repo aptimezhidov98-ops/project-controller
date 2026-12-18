@@ -11,6 +11,7 @@ from .github import (
     GitHubError, StopReadsAfterRateLimit, branch_status, pull_request_status, read_public_github,
 )
 from .history import compare_and_save
+from .next_action import next_action
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .summary import summarize_runs
 from .text_output import format_text
@@ -62,6 +63,8 @@ def main():
     parser.add_argument("--coverage", action="store_true",
                         help="Check visibility of required checks for a branch revision")
     parser.add_argument("--diagnose", action="store_true", help="Show failed jobs and steps")
+    parser.add_argument("--next-action", action="store_true",
+                        help="Suggest one next action from the sampled CI report")
     parser.add_argument("--wait", action="store_true", help="Wait for confirmed workflow results")
     parser.add_argument("--timeout", type=int, help="Wait limit in seconds (default 300)")
     args = parser.parse_args()
@@ -86,7 +89,8 @@ def main():
         result["summary"] = summarize_runs(result["workflow_runs"])
         optional_read = StopReadsAfterRateLimit(read_public_github)
         if args.diagnose and result.get("wait_reason", "completed") == "completed":
-            result["diagnostics"] = diagnose_failures(result, read=optional_read)
+            result["diagnostics"] = diagnose_failures(
+                result, read=optional_read, strict_evidence=args.next_action)
         if args.coverage:
             result["coverage"] = branch_coverage(
                 result["repository"], result["branch"], result["head_sha"], read=optional_read)
@@ -109,6 +113,11 @@ def main():
     except GitHubError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
+    if args.next_action:
+        result["next_action"] = next_action(result)
+        if "comparison" in result:
+            # Keep the history facts, not a second recommendation.
+            result["comparison"].pop("next_step", None)
     if args.format == "text":
         print(format_text(result))
     else:

@@ -42,7 +42,17 @@ def format_text(report):
     comparison = report.get("comparison")
     if comparison:
         lines.extend(format_comparison(comparison, report["head_sha"]))
+    if "next_action" in report:
+        lines.append(format_next_action(report["next_action"]))
     return "\n".join(lines)
+
+
+def format_next_action(action):
+    parts = [f"Next action: {one_line(action['message'])}", f"SHA {action['head_sha']}"]
+    if "run_id" in action:
+        parts.extend((f"run {action['run_id']}", f"attempt {action['run_attempt'] or 'unknown'}"))
+        parts.append(one_line(action["url"]) if "url" in action else "No verified URL")
+    return " | ".join(parts)
 
 
 def format_coverage(coverage):
@@ -72,5 +82,6 @@ def format_comparison(comparison, head):
             lines.append(f"  Changed {one_line(run['name'])} | "
                          f"attempt {change['previous_attempt']} -> {run['run_attempt']} | "
                          f"{old} -> {new} | {one_line(run['url'])}")
-    lines.append(f"Next: {comparison['next_step']}")
+    if "next_step" in comparison:
+        lines.append(f"Next: {comparison['next_step']}")
     return lines
