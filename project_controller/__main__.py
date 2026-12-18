@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
+from .draft import draft_command
 from .github import (
     GitHubError, StopReadsAfterRateLimit, branch_status, pull_request_status, read_public_github,
 )
@@ -48,11 +49,13 @@ def recommend_command(argv):
 
 
 def main():
+    if sys.argv[1:2] == ["draft"]:
+        return draft_command(sys.argv[2:])
     if sys.argv[1:2] == ["recommend"]:
         return recommend_command(sys.argv[2:])
     parser = argparse.ArgumentParser(
         description="List GitHub Actions runs for a pull request or branch revision.",
-        epilog="Use 'recommend --help' to suggest a model from a local policy.",
+        epilog="Use 'recommend --help' to suggest a model from a local policy; 'draft --help' for an offline draft.",
     )
     parser.add_argument("repository", metavar="OWNER/REPO")
     parser.add_argument("pull_request", type=int, metavar="PR", nargs="?")

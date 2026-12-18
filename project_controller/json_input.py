@@ -4,9 +4,14 @@ import json
 from typing import Any
 
 
-def unambiguous_loads(document: str | bytes | bytearray) -> Any:
+def _invalid_constant(_: str) -> Any:
+    raise ValueError("Invalid JSON: non-standard constant.")
+
+
+def unambiguous_loads(document: str | bytes | bytearray, *, reject_constants: bool = False) -> Any:
     try:
-        return json.loads(document, object_pairs_hook=_unique_members)
+        return json.loads(document, object_pairs_hook=_unique_members,
+                          parse_constant=_invalid_constant if reject_constants else None)
     except RecursionError as error:
         raise ValueError("Invalid JSON: document nesting is too deep.") from error
 
