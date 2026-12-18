@@ -12,6 +12,7 @@ from .github import (
 )
 from .handoff import format_handoff
 from .history import compare_and_save
+from .json_input import unambiguous_loads
 from .next_action import next_action
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .summary import summarize_runs
@@ -29,7 +30,7 @@ def recommend_command(argv):
     parser.add_argument("--format", choices=("json", "text"), default="json")
     args = parser.parse_args(argv)
     try:
-        policy = json.loads(args.policy.read_text(encoding="utf-8-sig"))
+        policy = unambiguous_loads(args.policy.read_text(encoding="utf-8-sig"))
         result = recommend(args.task, policy, args.minimum_effort)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)

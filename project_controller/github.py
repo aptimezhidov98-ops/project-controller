@@ -1,11 +1,12 @@
 """Read workflow runs tied to an open pull request's current head."""
 
-import json
 import re
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+from .json_input import unambiguous_loads
 
 
 class GitHubError(Exception):
@@ -57,7 +58,7 @@ def read_public_github(path, query=None, *, timeout=15):
     try:
         with urlopen(request, timeout=timeout) as response:
             has_next = 'rel="next"' in response.headers.get("Link", "")
-            return json.load(response), has_next
+            return unambiguous_loads(response.read()), has_next
     except HTTPError as error:
         headers = error.headers or {}
         if error.code == 429 or (error.code == 403 and (

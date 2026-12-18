@@ -7,6 +7,7 @@ import re
 import tempfile
 
 from .github import positive_integer
+from .json_input import unambiguous_loads
 from .summary import summarize_runs
 
 
@@ -41,7 +42,7 @@ def compare_and_save(directory, report):
 
 def read_snapshot(path, identity):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = unambiguous_loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, RecursionError):
         return None
     if (not isinstance(data, dict) or type(data.get("version")) is not int
