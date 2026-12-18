@@ -3,13 +3,11 @@
 import argparse
 import hashlib
 import json
-import os
 import re
-import stat
 import sys
-from pathlib import PureWindowsPath
 
 from .json_input import unambiguous_loads
+from .local_file import _LocalFileError, _read_local_bytes
 
 MAX_BYTES = 256 * 1024
 MAX_DEPTH = 64
@@ -48,31 +46,20 @@ def _check_depth(data):
             depth -= 1
 
 
+_PLAN_READ_ERRORS = {
+    "unsafe_path": "Expected a local regular plan file.",
+    "not_regular": "Expected a local regular plan file.",
+    "oversize_before_read": "Plan file exceeds the byte limit.",
+    "overflow": "Plan file exceeds the byte limit.",
+    "changed": "Plan file changed while being read.",
+}
+
+
 def _read_plan(path):
-    # Reject remote paths and non-regular objects before opening. Recheck the
-    # descriptor because a caller could replace the path after the type check.
-    local_path = path.replace("\\", "/")
-    if (local_path.startswith("//") or "://" in local_path
-            or (os.name == "nt" and PureWindowsPath(path).is_reserved())):
-        raise PlanError("Expected a local regular plan file.")
-    before = os.lstat(path)
-    if not stat.S_ISREG(before.st_mode):
-        raise PlanError("Expected a local regular plan file.")
-    if before.st_size > MAX_BYTES:
-        raise PlanError("Plan file exceeds the byte limit.")
-    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as stream:
-        opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
-            raise PlanError("Expected a local regular plan file.")
-        if opened.st_size > MAX_BYTES:
-            raise PlanError("Plan file exceeds the byte limit.")
-        data = stream.read(MAX_BYTES + 1)
-        after = os.fstat(stream.fileno())
-    if len(data) > MAX_BYTES:
-        raise PlanError("Plan file exceeds the byte limit.")
-    if (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise PlanError("Plan file changed while being read.")
+    try:
+        data = _read_local_bytes(path, MAX_BYTES)
+    except _LocalFileError as error:
+        raise PlanError(_PLAN_READ_ERRORS[error.reason]) from error
     _check_depth(data)
     return unambiguous_loads(data.decode("utf-8-sig"), reject_constants=True)
 
