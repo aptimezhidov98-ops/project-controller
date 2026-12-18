@@ -1,0 +1,288 @@
+"""Public acceptance of the single-file offline gate and its evidence boundaries."""
+
+import builtins
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+from test_quality_python import FILE, POLICY, TASK, raw, run_cli, sha
+
+TREE = "b" * 40
+ORIGINAL = b"import pkg.domain\n"
+FORBIDDEN = b"from pkg.ui import render\n"
+CLEAR = b"from pkg.domain import render\n"
+
+
+class GateLocalTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.paths = {key: self.directory / f"PRIVATE-{key}" for key in
+                      ("plan", "policy", "original", "candidate")}
+
+    def write_plan(self):
+        snapshot = raw(self.plan)
+        self.paths["plan"].write_bytes(snapshot)
+        return sha(snapshot)
+
+    def fixture(self, candidate=CLEAR, *, scope=None):
+        for name, value in (("original", ORIGINAL), ("policy", raw(POLICY)), ("candidate", candidate)):
+            self.paths[name].write_bytes(value)
+        self.task = {"id": TASK, "scope": [FILE] if scope is None else scope,
+                     "role": "engineer", "assignment_id": "job", "goal": "PRIVATE task goal",
+                     "criteria": ["PRIVATE criterion"], "constraints": [], "depends_on": [],
+                     "inputs": {"quality_policy": sha(raw(POLICY)), "quality_original": sha(ORIGINAL),
+                                "reported_tests": "passed"}}
+        self.plan = {"schema_version": 1, "project": "demo", "tasks": [self.task]}
+        self.write_plan()
+        code, out, err = run_cli("plan", "--file", self.paths["plan"])
+        self.assertEqual((code, err), (0, ""))
+        row, = json.loads(out)["tasks"]
+        bindings = {"assignment_id": "job", "tree": TREE, "input_revision": row["input_revision"],
+                    "artifact_sha256": sha(candidate)}
+        self.task["result"] = {**bindings, "definition_revision": row["definition_revision"],
+                               "author": "PRIVATE-engineer", "reference": "PRIVATE reference"}
+        self.task["review"] = {**bindings, "reviewer": "PRIVATE-reviewer", "decision": "accepted"}
+        self.flags = {**{"--" + key: path for key, path in self.paths.items()},
+                      "--label": FILE, "--task": TASK, "--input-revision": row["input_revision"],
+                      "--candidate-sha256": sha(candidate), "--tree": TREE,
+                      "--reviewed-plan-sha256": self.write_plan()}
+
+    def invoke(self, *, extra=(), **override):
+        flags = {**self.flags, **{"--" + k.replace("_", "-"): v for k, v in override.items()}}
+        obs = run_cli("gate", *(v for pair in flags.items() for v in pair), *extra)
+        return obs
+
+    def assert_report(self, obs, code, verdict, review, quality):
+        actual, out, err = obs
+        self.assertEqual(actual, code, err)
+        self.assertEqual(err, "")
+        self.assertNotIn("PRIVATE", out)
+        report = json.loads(out)
+        quality_report = report.pop("quality")
+        self.assertEqual(report, {
+            "schema_version": 1, "task": TASK, "input_revision": self.flags["--input-revision"],
+            "file": self.flags["--label"], "tree": self.flags["--tree"],
+            "reviewed_plan_sha256": self.flags["--reviewed-plan-sha256"],
+            "review_status": review, "verdict": verdict, "acceptance": "not_evaluated",
+        })
+        self.assertEqual(quality_report["verdict"], quality)
+        # Reuse the public quality contract as a compatibility check, not as the gate oracle.
+        quality_flags = {k: v for k, v in self.flags.items() if k not in ("--reviewed-plan-sha256", "--tree")}
+        _, quality_out, quality_err = run_cli("quality", *(v for pair in quality_flags.items() for v in pair))
+        self.assertEqual(quality_err, "")
+        self.assertEqual(quality_report, json.loads(quality_out))
+
+    def assert_invalid(self, obs, code=1):
+        actual, out, err = obs
+        self.assertEqual((actual, out), (code, ""))
+        self.assertTrue(err)
+        self.assertNotIn("PRIVATE", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_green_functional_test_and_exact_acceptance_do_not_override_forbidden_import(self):
+        self.fixture(FORBIDDEN)
+        # This QA-owned demonstration runs separately from the gate. The code
+        # works; the architectural rule still forbids its dependency.
+        package = self.directory / "pkg"
+        package.mkdir()
+        (package / "__init__.py").write_bytes(b"")
+        (package / "ui.py").write_bytes(b"def render(): return 'ok'\n")
+        (package / "logic.py").write_bytes(FORBIDDEN)
+        (self.directory / "test_demo.py").write_bytes(
+            b"import unittest\nfrom pkg.logic import render\n"
+            b"class Demo(unittest.TestCase):\n"
+            b"    def test_result(self): self.assertEqual(render(), 'ok')\n"
+        )
+        suite = subprocess.run([sys.executable, "-B", "-m", "unittest", "-q", "test_demo"],
+                               cwd=self.directory, capture_output=True, timeout=10, check=False)
+        self.assertEqual(suite.returncode, 0, suite.stderr)
+        self.assertIn(b"Ran 1 test", suite.stderr)
+        self.assert_report(self.invoke(), 3, "blocked", "accepted", "rejected")
+
+    def test_correction_needs_new_bytes_pin_and_new_review_of_the_actual_bytes(self):
+        self.fixture(FORBIDDEN)
+        self.paths["candidate"].write_bytes(CLEAR)
+        self.assert_invalid(self.invoke())
+        self.flags["--candidate-sha256"] = sha(CLEAR)
+        self.assert_report(self.invoke(), 4, "unverified", "unverified", "clear")
+        self.task["result"]["artifact_sha256"] = sha(CLEAR)
+        self.flags["--reviewed-plan-sha256"] = self.write_plan()
+        self.assert_report(self.invoke(), 4, "unverified", "unverified", "clear")
+        self.task["review"]["artifact_sha256"] = sha(CLEAR)
+        fresh_pin = self.write_plan()
+        self.assert_invalid(self.invoke())  # Caller still trusts the previous snapshot.
+        self.flags["--reviewed-plan-sha256"] = fresh_pin
+        before = {p: p.read_bytes() for p in self.directory.iterdir()}
+        report = self.invoke()
+        self.assert_report(report, 0, "verified_for_scope", "accepted", "clear")
+        self.assertEqual(self.invoke(), report)
+        self.assertEqual({p: p.read_bytes() for p in self.directory.iterdir()}, before)
+
+    def test_quality_and_review_evidence_have_independent_precedence(self):
+        for candidate, quality in ((CLEAR, "clear"), (FORBIDDEN, "rejected"),
+                                   (b"from pkg import *\n", "unverified")):
+            for decision, expected in {
+                "accepted": {"clear": (0, "verified_for_scope"), "unverified": (4, "unverified")},
+                "changes_requested": {"clear": (3, "blocked"), "unverified": (3, "blocked")},
+                "reviewed": {"clear": (4, "unverified"), "unverified": (4, "unverified")},
+                None: {"clear": (4, "unverified"), "unverified": (4, "unverified")},
+            }.items():
+                with self.subTest(quality=quality, decision=decision):
+                    self.fixture(candidate)
+                    if decision is None:
+                        del self.task["review"]
+                    else:
+                        self.task["review"]["decision"] = decision
+                    self.flags["--reviewed-plan-sha256"] = self.write_plan()
+                    code, verdict = (3, "blocked") if quality == "rejected" else expected[quality]
+                    self.assert_report(self.invoke(), code, verdict, decision or "unverified", quality)
+
+    def test_mismatched_review_does_not_authorize_or_block_clear_bytes(self):
+        cases = (
+            ("review", "reviewer", "PRIVATE-engineer"),
+            ("review", "artifact_sha256", "d" * 64), ("review", "input_revision", "e" * 64),
+            ("review", "tree", "f" * 40), ("review", "assignment_id", "other"),
+            ("result", "definition_revision", "e" * 64), ("result", "input_revision", "e" * 64),
+            ("result", "assignment_id", "other"),
+        )
+        for record, field, altered in cases:
+            for decision in ("accepted", "changes_requested"):
+                with self.subTest(record=record, field=field, decision=decision):
+                    self.fixture()
+                    self.task["review"]["decision"] = decision
+                    self.task[record][field] = altered
+                    self.flags["--reviewed-plan-sha256"] = self.write_plan()
+                    self.assert_report(self.invoke(), 4, "unverified", "unverified", "clear")
+        for field, altered in (("tree", "d" * 40), ("artifact_sha256", "e" * 64)):
+            with self.subTest(both_records_agree_but_caller_differs=field):
+                self.fixture()
+                self.task["result"][field] = self.task["review"][field] = altered
+                self.flags["--reviewed-plan-sha256"] = self.write_plan()
+                self.assert_report(self.invoke(), 4, "unverified", "unverified", "clear")
+        self.fixture()
+        del self.task["result"], self.task["review"]
+        self.flags["--reviewed-plan-sha256"] = self.write_plan()
+        self.assert_report(self.invoke(), 4, "unverified", "unverified", "clear")
+
+    def test_same_bytes_have_no_path_binding_in_a_multi_label_review(self):
+        other = "other/logic.py"
+        self.fixture(b"from . import ui\n", scope=[FILE, other])
+        self.assert_report(self.invoke(), 3, "blocked", "unverified", "rejected")
+        self.flags["--label"] = other
+        self.assert_report(self.invoke(), 4, "unverified", "unverified", "clear")
+
+    def guarded(self, expected, **override):
+        # Observe both high- and low-level opens without replacing their reads.
+        # A wrapper plus a descriptor opener can emit both for one logical read.
+        permitted = [str(self.paths[key]) for key in expected]
+        high, low = [], []
+
+        def checked_reader(original):
+            def read(path, mode="r", *args, **kwargs):
+                self.assertIn(os.fsdecode(path), permitted)
+                self.assertIn(mode, ("r", "rt", "rb"))
+                high.append(os.fsdecode(path))
+                return original(path, mode, *args, **kwargs)
+            return read
+
+        os_open = os.open
+
+        def checked_open(path, flags, *args, **kwargs):
+            self.assertIn(os.fsdecode(path), permitted)
+            self.assertFalse(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC))
+            low.append(os.fsdecode(path))
+            return os_open(path, flags, *args, **kwargs)
+
+        with ExitStack() as stack:
+            for name in ("socket.socket", "socket.getaddrinfo", "urllib.request.urlopen",
+                         "project_controller.github.urlopen", "subprocess.Popen", "os.system",
+                         "os.mkdir", "os.unlink", "os.rename", "os.replace"):
+                stack.enter_context(patch(name, side_effect=AssertionError("unexpected side effect")))
+            for name, reader in (("builtins.open", checked_reader(builtins.open)),
+                                 ("io.open", checked_reader(io.open)), ("os.open", checked_open)):
+                stack.enter_context(patch(name, reader))
+            result = self.invoke(**override)
+        self.assertIn(permitted, (high, low))
+        for layer in (high, low):
+            self.assertEqual(layer, [p for p in permitted if p in layer], "reopened or reordered input")
+        return result
+
+    def test_read_only_trust_chain_stops_at_first_failed_binding(self):
+        paths = ["plan", "policy", "original", "candidate"]
+        self.fixture(b"raise RuntimeError('PRIVATE unexecuted source')\n")
+        self.assert_report(self.guarded(paths), 0, "verified_for_scope", "accepted", "clear")
+        for override in ({"tree": "short"}, {"reviewed_plan_sha256": "A" * 64}):
+            with self.subTest(override=list(override)):
+                self.assert_invalid(self.guarded([], **override))
+        for override in ({"task": "missing"}, {"input_revision": "a" * 64}, {"label": "elsewhere.py"}):
+            with self.subTest(override=list(override)):
+                self.assert_invalid(self.guarded(["plan"], **override))
+        for i, key in enumerate(paths):
+            with self.subTest(untrusted=key):
+                data = self.paths[key].read_bytes()
+                self.paths[key].write_bytes(data + b"\n")
+                self.assert_invalid(self.guarded(paths[:i + 1]))
+                self.paths[key].write_bytes(data)
+
+    def test_even_an_independently_pinned_plan_must_be_valid_bounded_data(self):
+        self.fixture()
+        plan = self.paths["plan"].read_bytes()
+        for value in (plan.replace(b'"schema_version": 1', b'"schema_version": 1,"schema_version": 1'),
+                      b'{"PRIVATE":broken}', b"[" * 65 + b"0" + b"]" * 65,
+                      plan.ljust(256 * 1024 + 1, b" ")):
+            with self.subTest(size=len(value)):
+                self.paths["plan"].write_bytes(value)
+                self.assert_invalid(self.guarded(["plan"] if len(value) <= 256 * 1024 else [],
+                                                 reviewed_plan_sha256=sha(value)))
+        limit = plan.ljust(256 * 1024, b" ")
+        self.paths["plan"].write_bytes(limit)
+        self.flags["--reviewed-plan-sha256"] = sha(limit)
+        self.assert_report(self.invoke(), 0, "verified_for_scope", "accepted", "clear")
+        value = b"#" * (64 * 1024 + 1)
+        self.fixture(value)
+        self.assert_invalid(self.invoke())
+
+    def test_missing_evidence_and_unavailable_current_input_are_not_scoped_reports(self):
+        self.fixture()
+        for key in self.paths:
+            with self.subTest(missing=key):
+                self.assert_invalid(self.invoke(**{key: self.directory / "PRIVATE-absent"}))
+        self.task["inputs"]["unavailable"] = None
+        self.flags["--reviewed-plan-sha256"] = self.write_plan()
+        self.assert_invalid(self.guarded(["plan"]))
+
+    def test_duplicate_missing_or_unknown_arguments_never_supply_authority(self):
+        self.fixture()
+        for key, value in tuple(self.flags.items()):
+            with self.subTest(duplicate=key):
+                self.assert_invalid(self.invoke(extra=(key, value)), code=2)
+            with self.subTest(missing=key):
+                self.flags.pop(key)
+                self.assert_invalid(self.invoke(), code=2)
+                self.flags[key] = value
+        for spelling in ("--reviewed-plan", "--quality-report", "--execute"):
+            with self.subTest(unknown=spelling):
+                self.assert_invalid(self.invoke(extra=(spelling, "PRIVATE")), code=2)
+
+    def test_untrusted_raw_plan_is_not_decoded_and_remote_names_never_reach_disk(self):
+        self.fixture()
+        self.paths["plan"].write_bytes(b'{"PRIVATE":broken}')
+        with patch("json.loads", side_effect=AssertionError("decoded before authenticating the bytes")):
+            self.assert_invalid(self.guarded(["plan"]))
+        for remote in ("https://example.invalid/PRIVATE", "//server/PRIVATE"):
+            with self.subTest(remote=remote), patch("os.lstat", side_effect=AssertionError("non-local path")):
+                self.assert_invalid(self.guarded([], plan=remote))
+
+    def test_interrupt_returns_130_with_no_partial_report(self):
+        self.fixture()
+        with patch("os.lstat", side_effect=KeyboardInterrupt):
+            self.assert_invalid(self.invoke(), code=130)
