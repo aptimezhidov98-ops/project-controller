@@ -33,10 +33,25 @@ def wait_for_branch(repository, branch, sha, timeout, *, read=read_public_github
                            max_requests=max_requests, initial_head=sha)
 
 
+def _observe_attempts(runs, highest):
+    """Record each run's evidence; admit the whole poll only if none fell behind."""
+    admissible = True
+    for run in runs:
+        run_id, attempt = run["id"], run["run_attempt"]
+        if run_id in highest and (attempt is None or attempt < highest[run_id]):
+            admissible = False
+        elif attempt is not None:
+            # Even in a rejected poll, another run can establish a new lower bound.
+            highest[run_id] = attempt
+    return admissible
+
+
 def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initial_head=None):
     deadline = clock() + timeout
     remaining_requests = max_requests
     last = None
+    highest_attempts = {}
+    previous_admissible = False
     rate_limited = False
 
     def bounded_read(path, query=None):
@@ -72,12 +87,15 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
     try:
         while True:
             report = status(bounded_read, expected_head=last["head_sha"] if last else initial_head)
-            rate_limited = False  # A full new snapshot supersedes the interrupted one.
             runs = report["workflow_runs"]
-            # Compare attempts and outcomes too, even on an unchanged commit.
-            if runs and all(run["status"] == "completed" for run in runs) and report == last:
-                return {**report, "wait_reason": "completed"}
-            last = report
+            admissible = _observe_attempts(runs, highest_attempts)
+            if admissible:
+                rate_limited = False  # Only an accepted poll supersedes an interrupted one.
+                if (previous_admissible and report == last and runs
+                        and all(run["status"] == "completed" for run in runs)):
+                    return {**report, "wait_reason": "completed"}
+                last = report
+            previous_admissible = admissible
             if remaining_requests < 3:
                 raise WaitStopped("request_limit")
             sleep(min(20, max(0, deadline - clock())))
