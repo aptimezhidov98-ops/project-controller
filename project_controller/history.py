@@ -83,7 +83,7 @@ def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED):
             if baseline != _snapshot_token(contents):
                 if not _dominates(current, previous):
                     return {"status": "not_saved", "next_step": _CONFLICT_STEP}
-            elif _dominates(previous, current):
+            elif _has_attempt_regression(current, previous):
                 return {"status": "not_saved", "next_step": _CONFLICT_STEP}
             result = compare_snapshots(previous, current)
             if result["status"] != "unchanged":
@@ -149,10 +149,34 @@ def _comparable_runs(snapshot):
     return by_id if len(by_id) == len(runs) else None
 
 
+def _same_revision(candidate, other):
+    return (candidate is not None and other is not None
+            and candidate["identity"] == other["identity"]
+            and candidate["head_sha"] == other["head_sha"])
+
+
+def _known_attempts(snapshot):
+    attempts = {}
+    for run in snapshot["workflow_runs"]:
+        run_id = run["id"]
+        if positive_integer(run_id):
+            # A duplicate ID cannot identify one attempt unambiguously.
+            attempts[run_id] = None if run_id in attempts else run["run_attempt"]
+    return {key: value for key, value in attempts.items() if positive_integer(value)}
+
+
+def _has_attempt_regression(candidate, previous):
+    """One matched run can prove a rollback even when its peers have progressed."""
+    if not _same_revision(candidate, previous):
+        return False
+    before = _known_attempts(previous)
+    return any(key in before and attempt < before[key]
+               for key, attempt in _known_attempts(candidate).items())
+
+
 def _dominates(candidate, other):
     """Prove newer attempts, not newer wall-clock time, SHA, or workflow IDs."""
-    if (candidate is None or other is None or candidate["identity"] != other["identity"]
-            or candidate["head_sha"] != other["head_sha"]):
+    if not _same_revision(candidate, other):
         return False
     newer, older = _comparable_runs(candidate), _comparable_runs(other)
     if not newer or not older or newer.keys() != older.keys():
