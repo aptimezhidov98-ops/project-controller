@@ -111,7 +111,7 @@ def protection_requirements(path, read):
     return requirements, unresolved
 
 
-def require_complete_check_suite_scope(path, read):
+def require_complete_check_suite_scope(path, read, *, has_check_runs):
     # The check-runs endpoint's cap is measured in suites, not returned runs.
     data, has_next = read(path, {"per_page": 1})
     count = data.get("total_count") if isinstance(data, dict) else None
@@ -121,6 +121,8 @@ def require_complete_check_suite_scope(path, read):
             or any(not isinstance(suite, dict) or not positive_integer(suite.get("id"))
                    for suite in suites)):
         raise GitHubError("GitHub did not provide a valid check suite count.")
+    if count == 0 and has_check_runs:
+        raise GitHubError("GitHub reported check runs but no check suites for the same commit.")
     if count > 1000:
         raise GitHubError("GitHub check runs cover only the most recent 1000 check suites.")
 
@@ -239,7 +241,8 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
 
     if any(row["status"] == "missing" for row in rows):
         try:
-            require_complete_check_suite_scope(f"{commit_path}/check-suites", read)
+            require_complete_check_suite_scope(
+                f"{commit_path}/check-suites", read, has_check_runs=bool(checks))
         except GitHubError as error:
             issues["check_runs_scope"] = str(error)
             for row in rows:
