@@ -36,10 +36,15 @@ _COVERAGE = {
 }
 
 
+def looks_sensitive(value):
+    """Best-effort screening for operator labels rendered in copyable text."""
+    return bool(_PROVIDER_MARKER.search(value) or _CREDENTIAL_LABEL.search(value))
+
+
 def _safe_target(value, pattern):
     # Only the operator's requested identities may survive, never API labels.
     if (len(value) <= 128 and pattern.fullmatch(value)
-            and not _PROVIDER_MARKER.search(value) and not _CREDENTIAL_LABEL.search(value)):
+            and not looks_sensitive(value)):
         return value
     return None
 
