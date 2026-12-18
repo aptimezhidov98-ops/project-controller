@@ -3,13 +3,17 @@
 import json
 import re
 from http.client import HTTPException
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 
 class GitHubError(Exception):
     """The requested GitHub data could not be verified."""
+
+
+class GitHubTimeout(GitHubError):
+    """A single transport operation timed out, not necessarily the overall wait."""
 
 
 class RateLimited(GitHubError):
@@ -62,7 +66,10 @@ def read_public_github(path, query=None, *, timeout=15):
             raise RateLimited(headers) from error
         raise GitHubError(f"GitHub request failed (HTTP {error.code}).") from error
     except (OSError, HTTPException) as error:
-        raise GitHubError("GitHub network request failed. Try again.") from error
+        # urllib can wrap a connection timeout but expose a body-read timeout directly.
+        cause = error.reason if isinstance(error, URLError) else error
+        error_type = GitHubTimeout if isinstance(cause, TimeoutError) else GitHubError
+        raise error_type("GitHub network request failed. Try again.") from error
     except ValueError as error:
         raise GitHubError("Invalid JSON in GitHub response.") from error
 

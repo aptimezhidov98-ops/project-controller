@@ -3,7 +3,9 @@
 import time
 from functools import partial
 
-from .github import GitHubError, RateLimited, branch_status, pull_request_status, read_public_github
+from .github import (
+    GitHubError, GitHubTimeout, RateLimited, branch_status, pull_request_status, read_public_github,
+)
 
 
 class WaitStopped(Exception):
@@ -48,6 +50,10 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
             remaining_requests -= 1
             try:
                 response = read(path, query, timeout=min(15, remaining))
+            except GitHubTimeout as error:
+                if clock() >= deadline:
+                    raise WaitStopped("timeout") from error
+                raise
             except RateLimited as error:
                 rate_limited = True
                 if remaining_requests <= 0:
