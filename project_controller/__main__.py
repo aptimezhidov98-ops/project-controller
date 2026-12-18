@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 
+from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
 from .github import GitHubError, branch_status, pull_request_status
 from .history import compare_and_save
@@ -56,6 +57,8 @@ def main():
                         help="Output format (default: json)")
     parser.add_argument("--history", type=Path, metavar="DIR",
                         help="Compare and save observations in this local directory")
+    parser.add_argument("--coverage", action="store_true",
+                        help="Check visibility of required checks for a branch revision")
     parser.add_argument("--diagnose", action="store_true", help="Show failed jobs and steps")
     parser.add_argument("--wait", action="store_true", help="Wait for confirmed workflow results")
     parser.add_argument("--timeout", type=int, help="Wait limit in seconds (default 300)")
@@ -64,6 +67,8 @@ def main():
         parser.error("Choose either a pull request number or --branch")
     if (args.sha is None) != (args.branch is None):
         parser.error("--branch and --sha must be used together")
+    if args.coverage and (args.branch is None or args.wait):
+        parser.error("--coverage requires --branch and cannot be combined with --wait")
     if args.timeout is not None and (not args.wait or not 1 <= args.timeout <= 86400):
         parser.error("--timeout requires --wait and a value from 1 to 86400")
     try:
@@ -79,6 +84,8 @@ def main():
         result["summary"] = summarize_runs(result["workflow_runs"])
         if args.diagnose and result.get("wait_reason", "completed") == "completed":
             result["diagnostics"] = diagnose_failures(result)
+        if args.coverage:
+            result["coverage"] = branch_coverage(result["repository"], result["branch"], result["head_sha"])
         if args.history is not None:
             result["comparison"] = compare_and_save(args.history, result)
     except KeyboardInterrupt:
