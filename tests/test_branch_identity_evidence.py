@@ -106,7 +106,8 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
 
     def test_scoped_malformed_branch_identity_cannot_fabricate_passing_branch_report(self):
         for label, value in (("array", []), ("object", {}), ("true", True), ("false", False),
-                             ("int", 7), ("float", 7.0), ("absent", MISSING)):
+                             ("int", 7), ("float", 7.0), ("absent", MISSING),
+                             ("empty", ""), ("space", " "), ("mixed whitespace", "\t \r\n")):
             with self.subTest(head_branch=label):
                 self.assert_rejected_report(
                     self.invoke(([[push()], [malformed(value)]],),
@@ -118,26 +119,27 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
             return {file.relative_to(directory): file.read_bytes()
                     for file in directory.rglob("*") if file.is_file()}
 
-        with tempfile.TemporaryDirectory() as history:
-            root = Path(history)
-            history_flags = ("--history", history)
-            code, out, err, _ = self.invoke(([[dict(push(), conclusion="failure")]],),
-                                            flags=history_flags)
-            self.assertEqual((code, err, json.loads(out)["summary"]), (0, "", "failed"))
-            before = contents(root)
-            self.assertTrue(any(path.suffix == ".json" for path in before))
-            good = [[push()]]
-            bad = [[push()], [malformed([])]]
-            first_poll_calls = [(BRANCH, None), (WORKFLOWS, "1"), (BRANCH, None)]
-            for wait, polls, earlier, optional in (
-                (False, (bad,), (), ("--coverage",)),
-                (True, (good, bad), first_poll_calls, ("--diagnose",)),
-            ):
-                with self.subTest(wait=wait):
-                    result = self.invoke(polls, wait=wait, flags=(*history_flags, *optional,
-                                                                  "--next-action"))
-                    self.assertEqual(contents(root), before, "invalid observation wrote history")
-                    self.assert_rejected_report(result, earlier_calls=earlier)
+        first_poll_calls = [(BRANCH, None), (WORKFLOWS, "1"), (BRANCH, None)]
+        for wait, value, earlier, optional in (
+            (False, [], (), ("--coverage",)),
+            (True, [], first_poll_calls, ("--diagnose",)),
+            (False, "", (), ("--coverage",)),
+            (True, "\t ", first_poll_calls, ("--diagnose",)),
+        ):
+            with self.subTest(wait=wait, head_branch=value), tempfile.TemporaryDirectory() as history:
+                root = Path(history)
+                history_flags = ("--history", history)
+                code, out, err, _ = self.invoke(([[dict(push(), conclusion="failure")]],),
+                                                flags=history_flags)
+                self.assertEqual((code, err, json.loads(out)["summary"]), (0, "", "failed"))
+                before = contents(root)
+                self.assertTrue(any(path.suffix == ".json" for path in before))
+                bad = [[push()], [malformed(value)]]
+                polls = ([[push()]], bad) if wait else (bad,)
+                result = self.invoke(polls, wait=wait, flags=(*history_flags, *optional,
+                                                              "--next-action"))
+                self.assertEqual(contents(root), before, "invalid observation wrote history")
+                self.assert_rejected_report(result, earlier_calls=earlier)
 
     def test_null_branch_is_a_valid_record_but_never_a_match(self):
         for first, expected_summary, expected_ids in (([], "no_runs", []),
@@ -155,6 +157,10 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
             dict(push(20, branch_name="release/one-other"), conclusion="failure"),
             dict(malformed(MISSING), id=21, event="workflow_dispatch"),
             dict(malformed({"unexpected": "branch"}, sha=OTHER_HEAD), id=22),
+            dict(malformed(""), id=23, event="pull_request"),
+            dict(malformed(" ", sha=OTHER_HEAD), id=24),
+            # Unicode spacing characters can be valid Git ref names.
+            dict(push(25, branch_name="\u00a0\u2003"), conclusion="failure"),
         ]
         code, out, err, calls = self.invoke(([[push()], noise],))
         self.assertEqual((code, err), (0, ""))

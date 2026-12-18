@@ -2,6 +2,7 @@
 
 import re
 from http.client import HTTPException
+from string import whitespace as ascii_whitespace
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -236,8 +237,10 @@ def branch_status(repository, branch, read=read_public_github, *, expected_head)
         if run["head_sha"] != expected_head or run["event"] != "push":
             continue
         run_branch = run.get("head_branch")
-        # A nullable field is not optional when it determines whether evidence is in scope.
-        if "head_branch" not in run or (run_branch is not None and not isinstance(run_branch, str)):
+        # An explicit null is a known non-match; a missing field is not.
+        if run_branch is None and "head_branch" in run:
+            continue
+        if not isinstance(run_branch, str) or not run_branch.strip(ascii_whitespace):
             raise GitHubError("Invalid GitHub response for workflow run head_branch.")
         if run_branch == branch:
             linked.append(workflow_report(run))
