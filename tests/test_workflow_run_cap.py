@@ -86,7 +86,7 @@ class WorkflowRunCapTests(unittest.TestCase):
             self.assertEqual((report["head_sha"], report["summary"]), (HEAD, "passed"))
             self.assertEqual([run["id"] for run in report["workflow_runs"]], expected_ids)
             self.assertEqual(report["next_action"]["kind"], "continue_review")
-            snapshot, = list(Path(history).iterdir())
+            snapshot, = Path(history).glob("*.json")
             self.assertEqual(json.loads(snapshot.read_text(encoding="utf-8"))["head_sha"], HEAD)
 
     def test_one_page_with_1001_distinct_runs_cannot_certify_a_pass(self):

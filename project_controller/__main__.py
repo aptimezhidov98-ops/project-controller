@@ -11,7 +11,7 @@ from .github import (
     GitHubError, StopReadsAfterRateLimit, branch_status, pull_request_status, read_public_github,
 )
 from .handoff import format_handoff
-from .history import compare_and_save
+from .history import capture_baseline, compare_and_save
 from .json_input import unambiguous_loads
 from .next_action import next_action
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
@@ -80,6 +80,10 @@ def main():
         parser.error("--timeout requires --wait and a value from 1 to 86400")
     wants_action = args.next_action or args.format == "handoff"
     try:
+        history_baseline = (
+            capture_baseline(args.history, args.repository, args.pull_request, branch=args.branch)
+            if args.history is not None else None
+        )
         if args.branch is not None:
             if args.wait:
                 result = wait_for_branch(args.repository, args.branch, args.sha, args.timeout or 300)
@@ -108,7 +112,7 @@ def main():
         if args.history is not None:
             result["comparison"] = (
                 {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
-                if unverified else compare_and_save(args.history, result)
+                if unverified else compare_and_save(args.history, result, baseline=history_baseline)
             )
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)

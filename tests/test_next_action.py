@@ -299,7 +299,7 @@ class NextActionTests(unittest.TestCase):
             reads = pr_reads(failed)
             plain, _ = self.cli(["7", "--history", old], reads)
             opted, _ = self.cli(["7", "--history", new, "--next-action"], reads)
-            snapshot, = Path(old).iterdir()
+            snapshot, = Path(old).glob("*.json")
             self.assertEqual(snapshot.read_bytes(), (Path(new) / snapshot.name).read_bytes())
         before, after = json.loads(plain), json.loads(opted)
         self.assertEqual(before["comparison"]["status"], "changed")
@@ -317,7 +317,7 @@ class NextActionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
             before, _ = self.cli([*flags, old], reads)
             after, _ = self.cli([*flags, new, "--next-action"], reads)
-            snapshot, = Path(old).iterdir()
+            snapshot, = Path(old).glob("*.json")
             self.assertEqual(snapshot.read_bytes(), (Path(new) / snapshot.name).read_bytes())
         self.assertIn("Next: Inspect the failed run or request --diagnose.", before)
         self.assertNotIn("Next action:", before)
