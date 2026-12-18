@@ -114,6 +114,29 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
                                 flags=("--coverage", "--next-action"))
                 )
 
+    def test_git_impossible_ref_cannot_hide_a_same_revision_push_failure(self):
+        # Literal refs/heads names, independently checked with git check-ref-format.
+        # Keep the CLI test independent of a Git executable.
+        for value in ("release/one ", "release/a\tb", "release/a\x01b", "release/a\x7fb",
+                      "release..two", "release//two", "/release/start", "release/end/",
+                      "release/.other", "release/other.lock/topic", "release/end.",
+                      "release/a@{b", "release/a~b", "release/a^b", "release/a:b",
+                      "release/a?b", "release/a*b", "release/a[b", "release/a\\b"):
+            pages = [[push()], [malformed(value)]]
+            for ordered in (pages, pages[::-1]):
+                with self.subTest(head_branch=value, invalid_first=ordered is not pages):
+                    result = self.invoke((ordered,), flags=("--coverage", "--next-action"))
+                    self.assert_rejected_report(result)
+                    self.assertIn("head_branch", result[2])
+
+    def test_invalid_ref_does_not_create_history(self):
+        with tempfile.TemporaryDirectory() as history:
+            root = Path(history)
+            result = self.invoke(([[push()], [malformed("release//two")]],),
+                                 flags=("--history", history, "--next-action"))
+            self.assertEqual(list(root.iterdir()), [])
+            self.assert_rejected_report(result)
+
     def test_rejected_late_wait_poll_and_one_shot_do_not_change_real_saved_history(self):
         def contents(directory):
             return {file.relative_to(directory): file.read_bytes()
@@ -125,6 +148,7 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
             (True, [], first_poll_calls, ("--diagnose",)),
             (False, "", (), ("--coverage",)),
             (True, "\t ", first_poll_calls, ("--diagnose",)),
+            (True, "release/one ", first_poll_calls, ("--diagnose",)),
         ):
             with self.subTest(wait=wait, head_branch=value), tempfile.TemporaryDirectory() as history:
                 root = Path(history)
@@ -161,6 +185,10 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
             dict(malformed(" ", sha=OTHER_HEAD), id=24),
             # Unicode spacing characters can be valid Git ref names.
             dict(push(25, branch_name="\u00a0\u2003"), conclusion="failure"),
+            dict(malformed("release//bad"), id=26, event="pull_request"),
+            dict(malformed("release/one ", sha=OTHER_HEAD), id=27),
+            dict(push(28, branch_name="release/mid./名"), conclusion="failure"),
+            dict(push(29, branch_name="-topic/qa+%3F"), conclusion="failure"),
         ]
         code, out, err, calls = self.invoke(([[push()], noise],))
         self.assertEqual((code, err), (0, ""))
@@ -171,12 +199,13 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
 
     def test_pull_request_uses_pr_links_and_head_without_branch_identity(self):
         code, out, err, calls = self.invoke(
-            ([[workflow()], [dict(workflow(11), head_branch={}), malformed([])]],), pr=True
+            ([[workflow()], [dict(workflow(11), head_branch={}),
+                              dict(workflow(12), head_branch="release//bad"), malformed([])]],), pr=True
         )
         self.assertEqual((code, err), (0, ""))
         report = json.loads(out)
         self.assertEqual((report["pull_request"], report["head_sha"], report["summary"]), (7, HEAD, "passed"))
-        self.assertEqual([r["id"] for r in report["workflow_runs"]], [11, 10])
+        self.assertEqual([r["id"] for r in report["workflow_runs"]], [12, 11, 10])
         self.assertEqual(calls, [(PR, None), (WORKFLOWS, "1"), (WORKFLOWS, "2"), (PR, None)])
 
     def test_late_branch_head_change_still_prevents_report_and_optional_reads(self):
