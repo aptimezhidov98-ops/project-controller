@@ -1,0 +1,64 @@
+"""Combine one local import check with a pinned review of the same file."""
+
+import json
+import sys
+
+from .plan import _TREE, PlanError, _read_plan
+from .quality import (
+    _SHA256,
+    QualityError,
+    _check_files,
+    _parse_file_args,
+    _quality_pins,
+    _trusted_task,
+    _validate_file_args,
+)
+
+
+def _review_status(task, row, args):
+    # Plan v1 does not name a reviewed file. Only a singleton scope binds the
+    # result to an unambiguous logical file, not just to matching bytes.
+    if task["scope"] != [args.label] or row["stage"] not in ("accepted", "changes_requested", "reviewed"):
+        return "unverified"
+    result = task["result"]
+    if result["artifact_sha256"] != args.candidate_sha256 or result["tree"] != args.tree:
+        return "unverified"
+    return row["stage"]
+
+
+def _gate_report(args):
+    _validate_file_args(args)
+    if not _SHA256.fullmatch(args.reviewed_plan_sha256) or not _TREE.fullmatch(args.tree):
+        raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
+    plan = _read_plan(args.plan, expected_sha256=args.reviewed_plan_sha256)
+    task, row = _trusted_task(plan, args.task, args.input_revision, args.label)
+    quality = _check_files(args, *_quality_pins(task))
+    review = _review_status(task, row, args)
+    if quality["verdict"] == "rejected" or review == "changes_requested":
+        verdict = "blocked"
+    elif quality["verdict"] == "clear" and review == "accepted":
+        verdict = "verified_for_scope"
+    else:
+        verdict = "unverified"
+    return {"schema_version": 1, "task": args.task, "input_revision": args.input_revision,
+            "file": args.label, "tree": args.tree, "reviewed_plan_sha256": args.reviewed_plan_sha256,
+            "quality": quality, "review_status": review, "verdict": verdict,
+            "acceptance": "not_evaluated"}
+
+
+def gate_command(argv):
+    args = _parse_file_args(argv, "gate", "Check one pinned Python file and its exact local review.",
+                            ("reviewed-plan-sha256", "tree"))
+    try:
+        report = _gate_report(args)
+    except (PlanError, QualityError) as error:
+        print(f"project-controller: {error}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        print("project-controller: Invalid or unreadable local gate input.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(json.dumps(report, indent=2))
+    return {"verified_for_scope": 0, "blocked": 3, "unverified": 4}[report["verdict"]]

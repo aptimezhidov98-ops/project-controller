@@ -8,6 +8,7 @@ from pathlib import Path
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
 from .draft import draft_command
+from .gate import gate_command
 from .github import (
     GitHubError, StopReadsAfterRateLimit, branch_status, pull_request_status, read_public_github,
 )
@@ -83,6 +84,8 @@ def _parse_ci_arguments():
 
 
 def main():
+    if sys.argv[1:2] == ["gate"]:
+        return gate_command(sys.argv[2:])
     if sys.argv[1:2] == ["quality"]:
         return quality_command(sys.argv[2:])
     if sys.argv[1:2] == ["plan"]:

@@ -55,11 +55,13 @@ _PLAN_READ_ERRORS = {
 }
 
 
-def _read_plan(path):
+def _read_plan(path, *, expected_sha256=None):
     try:
         data = _read_local_bytes(path, MAX_BYTES)
     except _LocalFileError as error:
         raise PlanError(_PLAN_READ_ERRORS[error.reason]) from error
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise PlanError("Plan file does not match its SHA-256 pin.")
     _check_depth(data)
     return unambiguous_loads(data.decode("utf-8-sig"), reject_constants=True)
 

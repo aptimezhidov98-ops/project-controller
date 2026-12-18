@@ -78,8 +78,7 @@ def _read_rule(path, expected):
     return Rule(rule["id"], rule["module"])
 
 
-def _trusted_inputs(plan_path, task_id, expected_revision, label):
-    plan = _read_plan(plan_path)
+def _trusted_task(plan, task_id, expected_revision, label):
     report = inspect_plan(plan)
     row = next((row for row in report["tasks"] if row["id"] == task_id), None)
     if row is None or row["input_revision"] != expected_revision:
@@ -87,11 +86,20 @@ def _trusted_inputs(plan_path, task_id, expected_revision, label):
     task = next(item for item in plan["tasks"] if item["id"] == task_id)
     if label not in task["scope"]:
         raise QualityError("File label is not an exact member of the task scope.")
+    return task, row
+
+
+def _quality_pins(task):
     policy = task["inputs"].get("quality_policy")
     original = task["inputs"].get("quality_original")
     if not all(isinstance(pin, str) and _SHA256.fullmatch(pin) for pin in (policy, original)):
         raise QualityError("Task does not pin the policy and original file.")
     return policy, original
+
+
+def _trusted_inputs(plan_path, task_id, expected_revision, label):
+    task, _ = _trusted_task(_read_plan(plan_path), task_id, expected_revision, label)
+    return _quality_pins(task)
 
 
 def _within_module(target, prefix):
@@ -134,30 +142,47 @@ def _report(rule, args, policy_sha, original_sha, original, candidate):
             "verdict": verdict, "findings": findings, "issues": issues, "acceptance": "not_evaluated"}
 
 
-class _QualityParser(argparse.ArgumentParser):
+class _FileEvidenceParser(argparse.ArgumentParser):
+    def __init__(self, command, description):
+        super().__init__(prog=f"project_controller {command}", allow_abbrev=False,
+                         description=description)
+        self.command = command
+
     def error(self, message):
-        super().error("Invalid quality arguments; see quality --help.")
+        super().error(f"Invalid {self.command} arguments; see {self.command} --help.")
 
 
-def quality_command(argv):
-    parser = _QualityParser(prog="project_controller quality", allow_abbrev=False,
-                            description="Check one pinned Python import rule without executing source.")
-    for name in _OPTIONS:
+def _parse_file_args(argv, command, description, extra_options=()):
+    parser = _FileEvidenceParser(command, description)
+    for name in _OPTIONS + extra_options:
         parser.add_argument("--" + name, required=True, action="append")
     args = parser.parse_args(argv)
     for name, values in vars(args).items():
         if len(values) != 1:
             parser.error("ambiguous argument")
         setattr(args, name, values[0])
+    return args
+
+
+def _validate_file_args(args):
+    if (not _ID.fullmatch(args.task) or not _SHA256.fullmatch(args.input_revision)
+            or not _SHA256.fullmatch(args.candidate_sha256) or not _label(args.label)):
+        raise QualityError("Invalid task identity, file label or SHA-256 pin.")
+
+
+def _check_files(args, policy_sha, original_sha):
+    rule = _read_rule(args.policy, policy_sha)
+    original = _read_pinned(args.original, original_sha, MAX_SOURCE_BYTES)
+    candidate = _read_pinned(args.candidate, args.candidate_sha256, MAX_SOURCE_BYTES)
+    return _report(rule, args, policy_sha, original_sha, original, candidate)
+
+
+def quality_command(argv):
+    args = _parse_file_args(argv, "quality", "Check one pinned Python import rule without executing source.")
     try:
-        if (not _ID.fullmatch(args.task) or not _SHA256.fullmatch(args.input_revision)
-                or not _SHA256.fullmatch(args.candidate_sha256) or not _label(args.label)):
-            raise QualityError("Invalid task identity, file label or SHA-256 pin.")
-        policy_sha, original_sha = _trusted_inputs(args.plan, args.task, args.input_revision, args.label)
-        rule = _read_rule(args.policy, policy_sha)
-        original = _read_pinned(args.original, original_sha, MAX_SOURCE_BYTES)
-        candidate = _read_pinned(args.candidate, args.candidate_sha256, MAX_SOURCE_BYTES)
-        result = _report(rule, args, policy_sha, original_sha, original, candidate)
+        _validate_file_args(args)
+        pins = _trusted_inputs(args.plan, args.task, args.input_revision, args.label)
+        result = _check_files(args, *pins)
     except QualityError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
