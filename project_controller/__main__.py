@@ -16,6 +16,7 @@ from .history import capture_baseline, compare_and_save
 from .json_input import unambiguous_loads
 from .next_action import next_action
 from .plan import plan_command
+from .quality import quality_command
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .summary import summarize_runs
 from .text_output import format_text
@@ -50,6 +51,8 @@ def recommend_command(argv):
 
 
 def main():
+    if sys.argv[1:2] == ["quality"]:
+        return quality_command(sys.argv[2:])
     if sys.argv[1:2] == ["plan"]:
         return plan_command(sys.argv[2:])
     if sys.argv[1:2] == ["draft"]:
