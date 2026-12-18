@@ -50,15 +50,7 @@ def recommend_command(argv):
     return 0
 
 
-def main():
-    if sys.argv[1:2] == ["quality"]:
-        return quality_command(sys.argv[2:])
-    if sys.argv[1:2] == ["plan"]:
-        return plan_command(sys.argv[2:])
-    if sys.argv[1:2] == ["draft"]:
-        return draft_command(sys.argv[2:])
-    if sys.argv[1:2] == ["recommend"]:
-        return recommend_command(sys.argv[2:])
+def _parse_ci_arguments():
     parser = argparse.ArgumentParser(
         description="List GitHub Actions runs for a pull request or branch revision.",
         epilog="Use 'recommend --help' to suggest a model from a local policy; 'draft --help' for an offline draft.",
@@ -87,6 +79,19 @@ def main():
         parser.error("--coverage requires --branch and cannot be combined with --wait")
     if args.timeout is not None and (not args.wait or not 1 <= args.timeout <= 86400):
         parser.error("--timeout requires --wait and a value from 1 to 86400")
+    return args
+
+
+def main():
+    if sys.argv[1:2] == ["quality"]:
+        return quality_command(sys.argv[2:])
+    if sys.argv[1:2] == ["plan"]:
+        return plan_command(sys.argv[2:])
+    if sys.argv[1:2] == ["draft"]:
+        return draft_command(sys.argv[2:])
+    if sys.argv[1:2] == ["recommend"]:
+        return recommend_command(sys.argv[2:])
+    args = _parse_ci_arguments()
     wants_action = args.next_action or args.format == "handoff"
     try:
         history_baseline = (
