@@ -1,16 +1,22 @@
 """Report whether the expected status checks are visible at a branch revision."""
 
+import json
 from collections import defaultdict
 from urllib.parse import quote
 
 from .github import (
-    GitHubError, RateLimited, StopReadsAfterRateLimit, positive_integer, read_public_github,
+    GitHubError,
+    RateLimited,
+    StopReadsAfterRateLimit,
+    positive_integer,
+    read_public_github,
     require_branch_head,
 )
 
 
-def collect_pages(path, read, *, items_key=None):
+def collect_pages(path, read, *, items_key=None, overlap_key=None):
     records = []
+    seen = set()
     total = None
     for page in range(1, 11):
         data, has_next = read(path, {"per_page": 100, "page": page})
@@ -22,14 +28,33 @@ def collect_pages(path, read, *, items_key=None):
             data = data.get(items_key)
         if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
             break
-        records.extend(data)
-        if len(records) > 1000:
+        if len(records) + len(data) > 1000:
             break
+        if overlap_key is not None:
+            page_keys = {key for item in data if (key := overlap_key(item)) is not None}
+            if seen & page_keys:
+                raise GitHubError("GitHub listing overlaps between pages.")
+            seen.update(page_keys)
+        records.extend(data)
         if not has_next:
             if total is None or total == len(records):
                 return records
             break
     raise GitHubError("GitHub listing is incomplete or invalid.")
+
+
+def _rule_overlap_key(rule):
+    # GitHub exposes ruleset provenance, not rule IDs. Do not equate rules
+    # solely by ruleset, type, or the check names they require.
+    if not positive_integer(rule.get("ruleset_id")) or not all(
+        isinstance(rule.get(field), str) and rule[field]
+        for field in ("ruleset_source_type", "ruleset_source", "type")
+    ):
+        return None
+    try:
+        return json.dumps(rule, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError) as error:
+        raise GitHubError("Invalid GitHub branch rule.") from error
 
 
 def add_requirements(requirements, entries, app_field, source):
@@ -50,7 +75,7 @@ def add_requirements(requirements, entries, app_field, source):
 def ruleset_requirements(path, read):
     requirements = defaultdict(set)
     has_required_workflows = False
-    for rule in collect_pages(path, read):
+    for rule in collect_pages(path, read, overlap_key=_rule_overlap_key):
         rule_type = rule.get("type")
         if not isinstance(rule_type, str):
             raise GitHubError("Invalid GitHub branch rule.")
