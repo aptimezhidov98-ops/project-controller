@@ -1,5 +1,7 @@
 """Render a compact report for interactive CLI use."""
 
+from .history import ATTEMPT_REGRESSION, ATTEMPT_REGRESSION_DETAIL
+
 
 def one_line(value):
     # GitHub names can contain terminal control characters.
@@ -67,6 +69,8 @@ def format_coverage(coverage):
 
 def format_comparison(comparison, head):
     lines = [f"History: {comparison['status']}"]
+    if comparison.get("reason") == ATTEMPT_REGRESSION:
+        lines.append(f"  {ATTEMPT_REGRESSION_DETAIL}")
     previous_head = comparison.get("previous_head_sha")
     if previous_head and previous_head != head:
         lines.append(f"  Previous SHA: {one_line(previous_head)}")

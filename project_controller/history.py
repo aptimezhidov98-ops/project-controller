@@ -24,6 +24,10 @@ NEXT_STEPS = {
 
 _UNREADABLE = object()
 _NOT_CAPTURED = object()
+ATTEMPT_REGRESSION = "attempt_regression"
+ATTEMPT_REGRESSION_DETAIL = (
+    "The observation contains an older attempt than local history records for the same run."
+)
 _CONFLICT_STEP = "Recheck the target before updating history."
 _MAX_GENERATION = (1 << 63) - 1
 
@@ -80,10 +84,11 @@ def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED):
         with history_lock(path):
             contents = _read_bytes(path)
             previous, generation = _decode_snapshot(contents, identity)
-            if baseline != _snapshot_token(contents):
-                if not _dominates(current, previous):
-                    return {"status": "not_saved", "next_step": _CONFLICT_STEP}
-            elif _has_attempt_regression(current, previous):
+            # Classify a proven rollback even if another writer changed the baseline.
+            if _has_attempt_regression(current, previous):
+                return {"status": "not_saved", "reason": ATTEMPT_REGRESSION,
+                        "next_step": _CONFLICT_STEP}
+            if baseline != _snapshot_token(contents) and not _dominates(current, previous):
                 return {"status": "not_saved", "next_step": _CONFLICT_STEP}
             result = compare_snapshots(previous, current)
             if result["status"] != "unchanged":
