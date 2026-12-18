@@ -2,6 +2,9 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
+from typing import Literal, TypedDict
 from urllib.parse import quote
 
 from .github import (
@@ -12,6 +15,17 @@ from .github import (
     read_public_github,
     require_branch_head,
 )
+
+_RequirementStatus = Literal["observed", "unknown", "missing"]
+_ObservationKind = Literal["check_run", "commit_status"]
+
+
+class _CoverageRequirement(TypedDict):
+    context: str
+    app_id: int | None
+    sources: list[str]
+    status: _RequirementStatus
+    observed_as: list[_ObservationKind]
 
 
 def collect_pages(path, read, *, items_key=None, overlap_key=None):
@@ -159,8 +173,15 @@ def observed_statuses(path, read):
     return contexts
 
 
-def describe_requirement(name, app, sources, checks, statuses, evidence_complete):
-    observed_as = []
+def describe_requirement(
+    name: str,
+    app: int | None,
+    sources: AbstractSet[str],
+    checks: Mapping[str, AbstractSet[int | None]],
+    statuses: AbstractSet[str],
+    evidence_complete: bool,
+) -> _CoverageRequirement:
+    observed_as: list[_ObservationKind] = []
     source_uncertain = False
     apps = checks.get(name, set())
     if (app is None and apps) or app in apps:
@@ -173,6 +194,7 @@ def describe_requirement(name, app, sources, checks, statuses, evidence_complete
         else:
             source_uncertain = True
 
+    status: _RequirementStatus
     if observed_as:
         status = "observed"
     elif source_uncertain or not evidence_complete:
@@ -183,9 +205,15 @@ def describe_requirement(name, app, sources, checks, statuses, evidence_complete
             "status": status, "observed_as": observed_as}
 
 
-def _provisional_rows(requirements, unresolved, checks, statuses, evidence_complete):
+def _provisional_rows(
+    requirements: Mapping[tuple[str, int | None], AbstractSet[str]],
+    unresolved: AbstractSet[str],
+    checks: Mapping[str, AbstractSet[int | None]],
+    statuses: AbstractSet[str],
+    evidence_complete: bool,
+) -> tuple[list[_CoverageRequirement], bool]:
     """Describe requirements before verifying the scope of any apparent absences."""
-    rows = []
+    rows: list[_CoverageRequirement] = []
     app_identity_unknown = False
     for name, app in sorted(requirements, key=lambda key: (key[0], key[1] or 0)):
         row = describe_requirement(
