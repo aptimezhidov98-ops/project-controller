@@ -47,6 +47,64 @@ class StopReadsAfterRateLimit:
             raise
 
 
+# RFC 8288 §3: delimiters inside <targets> and quoted parameters are data.
+_URI_CHAR = r"(?:[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]|%[0-9a-fA-F]{2})"
+_TARGET = re.compile(rf"<{_URI_CHAR}*>[ \t]*")
+_TOKEN = r"[!#$%&'*+.^_`|~0-9a-zA-Z-]+"
+_QUOTED = r'"(?:[^"\\\x00-\x08\x0a-\x1f\x7f]|\\[\t\x20-\x7e\x80-\xff])*"'
+_PARAM = re.compile(rf";[ \t]*({_TOKEN})[ \t]*(?:=[ \t]*({_TOKEN}|{_QUOTED}))?[ \t]*")
+_RELATION = re.compile(rf"[A-Za-z][A-Za-z0-9.-]*|[A-Za-z][A-Za-z0-9.+-]*:{_URI_CHAR}*")
+_LIST_SPACE = re.compile(r"[ \t,]*")
+
+
+def _next_page_in_link(field, current_url):
+    """Return whether this field confirms a next page or has unresolved context."""
+    invalid = "Invalid GitHub pagination Link header."
+    has_next = False
+    unresolved_next = False
+    pos = 0
+    while True:
+        # HTTP lists can contain empty members, including at the ends.
+        pos = _LIST_SPACE.match(field, pos).end()
+        if pos == len(field):
+            return has_next, unresolved_next
+        target = _TARGET.match(field, pos)
+        if not target:
+            raise GitHubError(invalid)
+        pos = target.end()
+        relations = None
+        anchor = None
+        while param := _PARAM.match(field, pos):
+            name, value = param.groups()
+            pos = param.end()
+            name = name.lower()
+            if name not in ("rel", "anchor"):
+                continue
+            if value is None:
+                raise GitHubError(invalid)
+            if value.startswith('"'):
+                value = re.sub(r"\\(.)", r"\1", value[1:-1])
+            if name == "anchor":
+                # Its context is not necessarily the page being read (§3.2).
+                if anchor is not None or not re.fullmatch(rf"{_URI_CHAR}*", value):
+                    raise GitHubError(invalid)
+                anchor = value
+            else:
+                if relations is not None:
+                    raise GitHubError(invalid)
+                relations = re.split(" +", value)
+                if not all(_RELATION.fullmatch(rel) for rel in relations):
+                    raise GitHubError(invalid)
+        if relations is None or (pos < len(field) and field[pos] != ","):
+            raise GitHubError(invalid)
+        if any(rel.lower() == "next" for rel in relations):
+            # An empty reference or a literal match identifies the current context.
+            if anchor in (None, "", current_url):
+                has_next = True
+            else:
+                unresolved_next = True
+
+
 def read_public_github(path, query=None, *, timeout=15):
     url = f"https://api.github.com/{path}"
     if query:
@@ -57,7 +115,15 @@ def read_public_github(path, query=None, *, timeout=15):
     })
     try:
         with urlopen(request, timeout=timeout) as response:
-            has_next = 'rel="next"' in response.headers.get("Link", "")
+            has_next = False
+            unresolved_next = False
+            for name, value in response.headers.items():  # Includes repeated HTTP fields.
+                if name.lower() == "link":
+                    field_next, field_unresolved = _next_page_in_link(value, request.full_url)
+                    has_next |= field_next
+                    unresolved_next |= field_unresolved
+            if unresolved_next and not has_next:
+                raise GitHubError("GitHub pagination Link context could not be verified.")
             return unambiguous_loads(response.read()), has_next
     except HTTPError as error:
         headers = error.headers or {}
