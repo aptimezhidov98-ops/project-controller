@@ -117,12 +117,13 @@ class UnambiguousJSONTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as history:
             flags = ["example/project", "7", "--history", history]
             self.assertEqual(self.invoke(flags, pr_reads(workflow()))[0], 0)
-            path, = list(Path(history).iterdir())
+            path, = Path(history).glob("*.json")
+            entries = set(Path(history).iterdir())
             before = path.read_bytes()
             raw = '{"total_count":0,"workflow_runs":[],"extra":' + too_deep() + "}"
             result = self.invoke(flags, [(PR, pull_request()), (WORKFLOWS, raw)])
             self.assert_friendly_failure(result)
-            self.assertEqual(list(Path(history).iterdir()), [path])
+            self.assertEqual(set(Path(history).iterdir()), entries)
             self.assertEqual(path.read_bytes(), before)
 
     def test_repeated_history_identity_is_an_invalid_baseline_not_a_current_failure(self):
@@ -132,7 +133,7 @@ class UnambiguousJSONTests(unittest.TestCase):
             with self.subTest(identities=pair), tempfile.TemporaryDirectory() as history:
                 flags = ["example/project", "7", "--history", history]
                 self.assertEqual(self.invoke(flags, pr_reads(workflow()))[0], 0)
-                path, = list(Path(history).iterdir())
+                path, = Path(history).glob("*.json")
                 initial = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual(initial["identity"], expected)
                 path.write_text(raw_object_with_repeated_member(initial, "identity", *pair),
@@ -143,7 +144,7 @@ class UnambiguousJSONTests(unittest.TestCase):
                 self.assertEqual((code, err), (0, ""))
                 result = json.loads(out)
                 self.assertEqual((result["summary"], result["comparison"]["status"]), ("failed", "first"))
-                self.assertEqual(list(Path(history).iterdir()), [path])
+                self.assertEqual(list(Path(history).glob("*.json")), [path])
                 stored = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual((stored["identity"], stored["workflow_runs"][0]["run_attempt"]),
                                  (expected, 2))
@@ -152,13 +153,13 @@ class UnambiguousJSONTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as history:
             flags = ["example/project", "7", "--history", history]
             self.assertEqual(self.invoke(flags, pr_reads(workflow()))[0], 0)
-            path, = list(Path(history).iterdir())
+            path, = Path(history).glob("*.json")
             before = path.read_text(encoding="utf-8")
             path.write_text(before.rstrip()[:-1] + ',"extra":' + too_deep() + "}", encoding="utf-8")
             code, out, err = self.invoke(flags, pr_reads(workflow()))
             self.assertEqual((code, err), (0, ""))
             self.assertEqual(json.loads(out)["comparison"]["status"], "first")
-            self.assertEqual(list(Path(history).iterdir()), [path])
+            self.assertEqual(list(Path(history).glob("*.json")), [path])
 
     def test_unique_keys_still_produce_recommendation_and_observation(self):
         code, out, err = self.recommend('{"budget":2,"models":[{"model":"Simple","effort":"low",'

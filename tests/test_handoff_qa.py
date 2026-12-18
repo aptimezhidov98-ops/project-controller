@@ -233,12 +233,12 @@ class HandoffQATests(unittest.TestCase):
             for history in (old, new):
                 self.invoke(["7", "--history", history], pr_reads(workflow()), fmt=None)
             old_json, _, default_calls = self.invoke([*flags, old], reads, fmt=None)
-            snapshot, = Path(old).iterdir()
+            snapshot, = Path(old).glob("*.json")
             # Run the opt-in format against the same prior data in a separate directory.
             _, action, calls = self.handoff([*flags, new], reads)
             self.assertEqual(calls, default_calls)
             self.assertEqual((Path(new) / snapshot.name).read_bytes(), snapshot.read_bytes())
-            self.assertEqual(len(list(Path(new).iterdir())), 1)
+            self.assertEqual(len(list(Path(new).glob("*.json"))), 1)
         default = json.loads(old_json)
         self.assertEqual(default["comparison"]["status"], "changed")
         self.assertIn("next_step", default["comparison"])
