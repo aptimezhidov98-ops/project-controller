@@ -231,13 +231,17 @@ def branch_status(repository, branch, read=read_public_github, *, expected_head)
     branch_path = f"repos/{repository}/branches/{quote(branch, safe='')}"
     require_branch_head(branch_path, branch, expected_head, read)
     runs = list_workflow_runs(repository, expected_head, read, branch=branch)
+    linked = []
+    for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True):
+        if run["head_sha"] != expected_head or run["event"] != "push":
+            continue
+        run_branch = run.get("head_branch")
+        # A nullable field is not optional when it determines whether evidence is in scope.
+        if "head_branch" not in run or (run_branch is not None and not isinstance(run_branch, str)):
+            raise GitHubError("Invalid GitHub response for workflow run head_branch.")
+        if run_branch == branch:
+            linked.append(workflow_report(run))
     require_branch_head(branch_path, branch, expected_head, read)
-    linked = [
-        workflow_report(run)
-        for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True)
-        if run["head_sha"] == expected_head and run["event"] == "push"
-        and run.get("head_branch") == branch
-    ]
     return {"repository": repository, "branch": branch,
             "head_sha": expected_head, "workflow_runs": linked}
 
