@@ -12,7 +12,7 @@
 
 ## Фактическое состояние на 18 декабря 2026 года
 
-В [`main` на `38c7257`](https://github.com/aptimezhidov98-ops/project-controller/commit/38c7257b2c54613816759326e62fc6761cf1fe58) уже доступны:
+В [`main` на `cb190f3`](https://github.com/aptimezhidov98-ops/project-controller/commit/cb190f3465143209b5e6a21b137f4e676096d0a3) уже доступны:
 
 - [#8](https://github.com/aptimezhidov98-ops/project-controller/pull/8): текстовый отчёт, инструкции запуска без установки и CI на Linux и Windows.
 - [#9](https://github.com/aptimezhidov98-ops/project-controller/pull/9): локальная история и сравнение отчётов CI по цели.
@@ -21,6 +21,7 @@
 - [#12](https://github.com/aptimezhidov98-ops/project-controller/pull/12): остановка запросов диагностики при исчерпании лимита GitHub.
 - [#13](https://github.com/aptimezhidov98-ops/project-controller/pull/13): несогласованная запись локальной истории не используется для сравнения.
 - [#14](https://github.com/aptimezhidov98-ops/project-controller/pull/14): при исчерпании лимита GitHub дополнительные запросы прекращаются. Если снимок уже есть, он остаётся в отчёте с пометкой о неподтверждённой актуальности; локальная история не перезаписывается.
+- [#17](https://github.com/aptimezhidov98-ops/project-controller/pull/17): по флагу `--next-action` отчёт предлагает одно действие на основе уже собранных данных, без дополнительных запросов GitHub.
 
 **Практическая приёмка.** Из чистой копии на Linux проверен реальный `push` в `main`:
 
@@ -28,9 +29,17 @@
 python3 -B -m project_controller aptimezhidov98-ops/project-controller --branch main --sha 38c7257b2c54613816759326e62fc6761cf1fe58 --diagnose
 ```
 
-CLI вернул `summary=passed` и код `0`. SHA, ссылка, ID и результат совпали с ответом API GitHub для [Tests №50251296719](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50251296719): попытка 1, `completed/success`. В этом CI прошли тесты на Linux (Python 3.10/3.12) и Windows (Python 3.12). Живую команду на Windows не запускали; для этой среды подтверждены только проверка запуска CLI и модульные тесты через CI.
+CLI вернул `summary=passed` и код `0`. SHA, ссылка, ID и результат совпали с ответом API GitHub для [Tests №50251296719](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50251296719): попытка 1, `completed/success`. В этом CI прошли тесты на Linux (Python 3.10/3.12) и Windows (Python 3.12).
 
-Отдельно на обезличенных фикстурах подменили только HTTP и вызвали точку входа CLI с диагностикой. Отчёт вернул `summary=failed` и попытку 2; из упавших шагов 8 и 2 для задания `test (Linux)` выбрал шаг 2. Код `0` означает, что отчёт сформирован. Это офлайн-проверка, не реальный упавший запуск. Живую сверку отчёта PR нужно провести на следующем рабочем PR: на момент проверки открытых PR не было.
+На Linux анонимно проверен открытый [PR #17](https://github.com/aptimezhidov98-ops/project-controller/pull/17):
+
+```sh
+python -B -m project_controller aptimezhidov98-ops/project-controller 17 --diagnose --next-action
+```
+
+До и после команды GitHub показывал один и тот же HEAD: `0394110e191d60995f5950921fc83e3ee9b9f63a`. CLI вернул этот SHA, код `0`, `summary=passed` и `next_action.kind=continue_review`, не делая вывода о готовности к слиянию. Наблюдаемый запуск [Tests №50291969763](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50291969763) завершился успешно с первой попытки. Все три задания CI прошли: Ubuntu с Python 3.10 и 3.12, Windows с Python 3.12.
+
+Сбой проверили отдельно на обезличенных фикстурах: подменили только HTTP и вызвали точку входа CLI с диагностикой. Отчёт вернул `summary=failed` и попытку 2; из упавших шагов 8 и 2 для задания `test (Linux)` выбрал шаг 2. Код `0` означает, что отчёт сформирован. Реальный PR с упавшим CI и ручной запуск CLI на Windows с обращением к GitHub пока не проверялись.
 
 ## Что входит в первую рабочую версию
 
