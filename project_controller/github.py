@@ -13,10 +13,33 @@ class GitHubError(Exception):
 
 
 class RateLimited(GitHubError):
-    def __init__(self, headers):
-        super().__init__("GitHub rate limit reached. Try again later.")
+    def __init__(self, headers, *, skipped=False):
+        super().__init__(
+            "Skipped GitHub request after rate limit." if skipped
+            else "GitHub rate limit reached. Try again later.")
         self.retry_after = headers.get("Retry-After")
         self.reset = headers.get("X-RateLimit-Reset")
+
+
+class StopReadsAfterRateLimit:
+    """Share one optional-read limit across all sections of a CLI report."""
+
+    def __init__(self, read):
+        self._read = read
+        self.limited = False
+
+    @classmethod
+    def wrap(cls, read):
+        return read if isinstance(read, cls) else cls(read)
+
+    def __call__(self, path, query=None):
+        if self.limited:
+            raise RateLimited({}, skipped=True)
+        try:
+            return self._read(path, query)
+        except RateLimited:
+            self.limited = True
+            raise
 
 
 def read_public_github(path, query=None, *, timeout=15):

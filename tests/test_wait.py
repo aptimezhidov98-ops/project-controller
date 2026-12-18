@@ -6,7 +6,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from project_controller.__main__ import main
-from project_controller.github import GitHubError
+from project_controller.github import GitHubError, RateLimited
 from project_controller.wait import wait_for_runs
 from test_github import OTHER_HEAD, pull_request, workflow
 
@@ -73,6 +73,69 @@ class WaitTests(unittest.TestCase):
              redirect_stdout(output):
             self.assertEqual(main(), 3)
         self.assertEqual(json.loads(output.getvalue())["summary"], "no_runs")
+
+    def test_rate_limit_without_retry_hint_keeps_last_snapshot(self):
+        requests = iter([
+            (pull_request(), False),
+            ({"total_count": 1, "workflow_runs": [workflow()]}, False),
+            (pull_request(), False),
+        ])
+
+        def read(path, query=None, *, timeout):
+            self.calls += 1
+            if self.calls == 4:
+                raise RateLimited({})
+            return next(requests)
+
+        report = wait_for_runs("example/project", 7, 30, read=read,
+                               clock=lambda: self.now, sleep=self.sleep)
+        self.assertEqual(self.calls, 4)
+        self.assertEqual(report["wait_reason"], "rate_limited")
+        self.assertEqual(report["workflow_runs"][0]["id"], 10)
+
+    def test_hinted_rate_limit_at_deadline_preserves_snapshot(self):
+        def read(path, query=None, *, timeout):
+            self.calls += 1
+            if self.calls == 4:
+                raise RateLimited({"Retry-After": "45"})
+            if query is None:
+                return pull_request(), False
+            return {"total_count": 1, "workflow_runs": [workflow()]}, False
+
+        report = wait_for_runs("example/project", 7, 30, read=read,
+                               clock=lambda: self.now, sleep=self.sleep)
+        self.assertEqual((self.calls, self.now), (4, 30))
+        self.assertEqual(report["wait_reason"], "rate_limited")
+
+    def test_rate_limit_context_survives_retry_that_returns_at_deadline(self):
+        def read(path, query=None, *, timeout):
+            self.calls += 1
+            if self.calls == 4:
+                raise RateLimited({"Retry-After": "2"})
+            if self.calls == 5:
+                self.now = 30
+            if query is None:
+                return pull_request(), False
+            return {"total_count": 1, "workflow_runs": [workflow()]}, False
+
+        report = wait_for_runs("example/project", 7, 30, read=read,
+                               clock=lambda: self.now, sleep=self.sleep)
+        self.assertEqual(self.calls, 5)
+        self.assertEqual(report["wait_reason"], "rate_limited")
+
+    def test_hinted_retry_that_recovers_can_confirm_normally(self):
+        def read(path, query=None, *, timeout):
+            self.calls += 1
+            if self.calls == 4:
+                raise RateLimited({"Retry-After": "2"})
+            if query is None:
+                return pull_request(), False
+            return {"total_count": 1, "workflow_runs": [workflow()]}, False
+
+        report = wait_for_runs("example/project", 7, 30, read=read,
+                               clock=lambda: self.now, sleep=self.sleep)
+        self.assertEqual((self.calls, self.now), (7, 22))
+        self.assertEqual(report["wait_reason"], "completed")
 
     def test_server_delay_cannot_exceed_budget(self):
         error = HTTPError("url", 429, "busy", {"Retry-After": "45"}, None)

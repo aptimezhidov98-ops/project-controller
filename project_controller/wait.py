@@ -15,7 +15,7 @@ def retry_delay(error):
     for value, offset in ((error.retry_after, 0), (error.reset, time.time())):
         if value and value.isdecimal() and len(value) <= 12:
             return max(1, int(value) - offset)
-    raise error
+    return None
 
 
 def wait_for_runs(repository, number, timeout, *, read=read_public_github,
@@ -35,9 +35,10 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
     deadline = clock() + timeout
     remaining_requests = max_requests
     last = None
+    rate_limited = False
 
     def bounded_read(path, query=None):
-        nonlocal remaining_requests
+        nonlocal remaining_requests, rate_limited
         while True:
             remaining = deadline - clock()
             if remaining <= 0:
@@ -48,9 +49,15 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
             try:
                 response = read(path, query, timeout=min(15, remaining))
             except RateLimited as error:
+                rate_limited = True
                 if remaining_requests <= 0:
-                    raise WaitStopped("request_limit") from error
-                sleep(min(retry_delay(error), max(0, deadline - clock())))
+                    raise WaitStopped("rate_limited") from error
+                delay = retry_delay(error)
+                if delay is None:
+                    raise WaitStopped("rate_limited") from error
+                sleep(min(delay, max(0, deadline - clock())))
+                if clock() >= deadline:
+                    raise WaitStopped("rate_limited" if last else "timeout") from error
                 continue
             if clock() >= deadline:
                 raise WaitStopped("timeout")
@@ -59,6 +66,7 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
     try:
         while True:
             report = status(bounded_read, expected_head=last["head_sha"] if last else initial_head)
+            rate_limited = False  # A full new snapshot supersedes the interrupted one.
             runs = report["workflow_runs"]
             # Compare attempts and outcomes too, even on an unchanged commit.
             if runs and all(run["status"] == "completed" for run in runs) and report == last:
@@ -70,4 +78,4 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
     except WaitStopped as stop:
         if last is None:
             raise GitHubError(f"Wait stopped before first report ({stop}).") from stop
-        return {**last, "wait_reason": str(stop)}
+        return {**last, "wait_reason": "rate_limited" if rate_limited else str(stop)}

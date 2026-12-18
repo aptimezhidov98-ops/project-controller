@@ -7,7 +7,9 @@ from pathlib import Path
 
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
-from .github import GitHubError, branch_status, pull_request_status
+from .github import (
+    GitHubError, StopReadsAfterRateLimit, branch_status, pull_request_status, read_public_github,
+)
 from .history import compare_and_save
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .summary import summarize_runs
@@ -82,12 +84,25 @@ def main():
         else:
             result = pull_request_status(args.repository, args.pull_request)
         result["summary"] = summarize_runs(result["workflow_runs"])
+        optional_read = StopReadsAfterRateLimit(read_public_github)
         if args.diagnose and result.get("wait_reason", "completed") == "completed":
-            result["diagnostics"] = diagnose_failures(result)
+            result["diagnostics"] = diagnose_failures(result, read=optional_read)
         if args.coverage:
-            result["coverage"] = branch_coverage(result["repository"], result["branch"], result["head_sha"])
+            result["coverage"] = branch_coverage(
+                result["repository"], result["branch"], result["head_sha"], read=optional_read)
+        unverified = optional_read.limited or result.get("wait_reason") == "rate_limited"
+        if unverified:
+            result["freshness"] = {
+                "status": "unverified",
+                "reason": "GitHub rate limit prevented final verification. Observations apply to the reported SHA.",
+            }
+            if result["summary"] == "passed":
+                result["summary"] = "inconclusive"
         if args.history is not None:
-            result["comparison"] = compare_and_save(args.history, result)
+            result["comparison"] = (
+                {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
+                if unverified else compare_and_save(args.history, result)
+            )
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
@@ -98,7 +113,7 @@ def main():
         print(format_text(result))
     else:
         print(json.dumps(result, indent=2))
-    return 0 if result.get("wait_reason", "completed") == "completed" else 3
+    return 0 if not unverified and result.get("wait_reason", "completed") == "completed" else 3
 
 
 if __name__ == "__main__":
