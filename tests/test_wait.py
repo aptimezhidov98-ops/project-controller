@@ -1,9 +1,10 @@
 import io
 import json
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from project_controller.__main__ import main
 from project_controller.github import GitHubError, RateLimited
@@ -73,6 +74,25 @@ class WaitTests(unittest.TestCase):
              redirect_stdout(output):
             self.assertEqual(main(), 3)
         self.assertEqual(json.loads(output.getvalue())["summary"], "no_runs")
+
+    def test_cli_transport_timeout_before_first_snapshot(self):
+        for error in (TimeoutError(), URLError(TimeoutError())):
+            with self.subTest(error=type(error)):
+                self.now = 0
+
+                def expire(request, *, timeout):
+                    self.sleep(timeout)
+                    raise error
+
+                output, err = io.StringIO(), io.StringIO()
+                wait = partial(wait_for_runs, clock=lambda: self.now, sleep=self.sleep)
+                with patch("sys.argv", ["pc", "example/project", "7", "--wait", "--timeout", "3"]), \
+                     patch("project_controller.__main__.wait_for_runs", wait), \
+                     patch("project_controller.github.urlopen", side_effect=expire) as request, \
+                     redirect_stdout(output), redirect_stderr(err):
+                    code = main()
+                self.assertEqual((code, output.getvalue(), request.call_count), (1, "", 1))
+                self.assertIn("before first report (timeout)", err.getvalue())
 
     def test_rate_limit_without_retry_hint_keeps_last_snapshot(self):
         requests = iter([
