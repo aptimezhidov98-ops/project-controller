@@ -65,7 +65,8 @@ def list_attempt_jobs(repository, head, run_id, attempt, read, *, strict_evidenc
                     or "conclusion" not in job
                     or (job["conclusion"] is not None and not isinstance(job["conclusion"], str))):
                 raise GitHubError("Invalid GitHub response for a workflow job.")
-            if jobs.setdefault(job["id"], job) != job:
+            previous = jobs.setdefault(job["id"], job)
+            if previous is not job and not same_job_record(previous, job):
                 raise GitHubError("GitHub workflow job listing changed during pagination.")
         if not has_next:
             if len(jobs) == total:
@@ -74,6 +75,17 @@ def list_attempt_jobs(repository, head, run_id, attempt, read, *, strict_evidenc
                 return jobs
             break
     raise GitHubError("GitHub workflow job listing is incomplete.")
+
+
+def same_job_record(previous, current):
+    if previous != current:
+        return False
+    steps = previous.get("steps")
+    if not isinstance(steps, list):
+        return True
+    # Equal JSON objects have matching step rows, but Python treats 1, True and 1.0 as equal.
+    return all(type(old.get("number")) is type(new.get("number"))
+               for old, new in zip(steps, current["steps"]) if isinstance(old, dict))
 
 
 def describe_job(job, *, require_unambiguous_steps=False):
