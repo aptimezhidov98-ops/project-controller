@@ -134,6 +134,32 @@ class ClaimCLITests(unittest.TestCase):
         self.assertEqual(set(self.directory.iterdir()), paths)
         self.claim("reserved", task="B")
 
+    def test_reservation_survives_exit_after_publish_before_confirmation(self):
+        stop_after_publish = """
+import os
+from unittest.mock import patch
+from project_controller.__main__ import main
+
+replace = os.replace
+
+def publish_then_stop(source, destination):
+    replace(source, destination)
+    os._exit(73)
+
+with patch("project_controller.claim.os.replace", side_effect=publish_then_stop):
+    main()
+"""
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", stop_after_publish, *args(self.directory)],
+            cwd=ROOT, capture_output=True, timeout=10,
+        )
+        self.assertEqual((child.returncode, child.stdout, child.stderr), (73, b"", b""))
+        saved = self.snapshot()
+        self.claim("active", inspect=True)
+        self.claim("conflict", attempt="different")
+        self.claim("already_reserved")
+        self.assertEqual(self.snapshot(), saved)
+
     def test_concurrent_competing_attempts_have_one_winner_and_replay_after_restart(self):
         observed = []
         with start_claim(self.directory, attempt="first") as first, \
