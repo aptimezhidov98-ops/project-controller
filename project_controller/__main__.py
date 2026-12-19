@@ -16,6 +16,7 @@ from .github import (
 )
 from .handoff import format_handoff
 from .history import capture_baseline, compare_and_save
+from .journal import journal_command
 from .json_input import unambiguous_loads
 from .next_action import next_action
 from .plan import plan_command
@@ -126,6 +127,8 @@ def _collect_ci_report(args, *, strict_evidence):
 
 
 def main():
+    if sys.argv[1:2] == ["journal"]:
+        return journal_command(sys.argv[2:])
     if sys.argv[1:2] == ["dispatch"]:
         return dispatch_command(sys.argv[2:])
     if sys.argv[1:2] == ["activity"]:

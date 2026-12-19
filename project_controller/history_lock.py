@@ -41,9 +41,9 @@ def _acquire(fd, timeout):
 
 
 @contextmanager
-def history_lock(snapshot_path, *, timeout=0.25):
+def history_lock(snapshot_path, *, timeout=0.25, create_parents=True):
     locks = snapshot_path.parent / ".locks"
-    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    locks.mkdir(mode=0o700, parents=create_parents, exist_ok=True)
     lock_path = locks / f"{snapshot_path.stem}.lock"
     if locks.is_symlink() or lock_path.is_symlink():
         raise OSError("Invalid history lock path.")

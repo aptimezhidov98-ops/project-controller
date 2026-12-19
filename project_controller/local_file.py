@@ -14,11 +14,15 @@ class _LocalFileError(ValueError):
         self.reason = reason
 
 
-def _read_local_bytes(path: str, limit: int) -> bytes:
+def _validate_local_path(path: str) -> None:
     local_path = path.replace("\\", "/")
     if (local_path.startswith("//") or "://" in local_path
             or (os.name == "nt" and PureWindowsPath(path).is_reserved())):
         raise _LocalFileError("unsafe_path")
+
+
+def _read_local_bytes(path: str, limit: int) -> bytes:
+    _validate_local_path(path)
     before = os.lstat(path)
     if not stat.S_ISREG(before.st_mode):
         raise _LocalFileError("not_regular")
