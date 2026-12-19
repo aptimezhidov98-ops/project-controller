@@ -3,10 +3,11 @@
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from test_plan_local import run_cli
+from test_plan_local import run_cli, task
 
 
 def seen(task_id, **changes):
@@ -58,6 +59,53 @@ class ResumeTests(unittest.TestCase):
     def test_same_sha_new_attempt_requires_recheck(self):
         actual = self.report(envelope(saved("A")), envelope(seen("A", run_attempt=2)))
         self.assertEqual(actual, envelope(row("A", "stale", "evidence_changed", "recheck")))
+
+    def test_plan_changed_accepted_output_invalidates_only_dependent_resume_evidence(self):
+        a, b, d = task("A"), task("B", "A"), task("D")
+        a["assignment_id"] = "run-A"
+        plan = envelope(a, b, d)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+
+            def plan_rows(document):
+                path.write_bytes(encoded(document))
+                code, out, err = run_cli("plan", "--file", path)
+                self.assertEqual((code, err), (0, ""))
+                return {item["id"]: item for item in json.loads(out)["tasks"]}
+
+            def observations(rows):
+                return envelope(*(seen(key, input_revision=rows[key]["input_revision"])
+                                  for key in ("A", "B", "D")))
+
+            original_a = plan_rows(plan)["A"]
+            pins = {"assignment_id": a["assignment_id"], "input_revision": original_a["input_revision"],
+                    "artifact_sha256": "a" * 64, "tree": "b" * 40}
+            a["result"] = {**pins, "definition_revision": original_a["definition_revision"],
+                           "author": "builder"}
+            a["review"] = {**pins, "reviewer": "reviewer", "decision": "accepted"}
+            before = plan_rows(plan)
+            self.assertEqual(before["A"]["stage"], "accepted")
+            checkpoint = envelope(*(dict(item, completed=item["id"] == "A", depends_on=source["depends_on"])
+                                    for item, source in zip(observations(before)["tasks"], plan["tasks"])))
+            completed = row("A", "matched", None, "completed")
+            independent = row("D", "matched", None, "ready")
+            self.assertEqual(self.report(checkpoint, observations(before)),
+                             envelope(completed, row("B", "matched", None, "ready"), independent))
+
+            for field, value in (("artifact_sha256", "d" * 64), ("tree", "e" * 40)):
+                with self.subTest(field=field):
+                    changed = deepcopy(plan)
+                    for part in ("result", "review"):
+                        changed["tasks"][0][part][field] = value
+                    after = plan_rows(changed)
+                    self.assertEqual(self.report(checkpoint, observations(after)),
+                                     envelope(completed, row("B", "stale", "evidence_changed", "recheck"),
+                                              independent))
+                    self.assertEqual(after["A"], before["A"])
+                    self.assertEqual(after["B"]["definition_revision"], before["B"]["definition_revision"])
+                    self.assertNotEqual(after["B"]["input_revision"], before["B"]["input_revision"])
+                    self.assertEqual(after["D"], before["D"])
 
     def test_completed_history_survives_stale_missing_or_wrong_target(self):
         for observation, evidence, reason in (
