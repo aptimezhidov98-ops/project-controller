@@ -36,7 +36,7 @@ def recommend_command(argv):
     parser.add_argument("--format", choices=("json", "text"), default="json")
     args = parser.parse_args(argv)
     try:
-        policy = unambiguous_loads(args.policy.read_text(encoding="utf-8-sig"))
+        policy = unambiguous_loads(args.policy.read_text(encoding="utf-8-sig"), reject_constants=True)
         result = recommend(args.task, policy, args.minimum_effort)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
