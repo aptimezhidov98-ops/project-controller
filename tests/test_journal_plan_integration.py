@@ -13,9 +13,9 @@ from test_plan_local import run_cli, task
 
 class JournalPlanIntegrationTests(unittest.TestCase):
     def test_combined_read_only_check_uses_applicable_independent_review_for_plan_readiness(self):
-        a, b, d = task("A"), task("B", "A"), task("D")
+        a, b, c, d = task("A"), task("B", "A"), task("C", "B"), task("D")
         a["assignment_id"] = "assignment-1"
-        document = {"schema_version": 1, "project": "demo", "tasks": [a, b, d]}
+        document = {"schema_version": 1, "project": "demo", "tasks": [a, b, c, d]}
 
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.json"
@@ -38,7 +38,7 @@ class JournalPlanIntegrationTests(unittest.TestCase):
             journal_content = journal.read_bytes(), journal.stat().st_mtime_ns
             files = set(Path(directory).iterdir())
 
-            def check(a_stage, b_stage):
+            def check(a_stage, b_stage, c_stage="blocked", *, alignment="match", reason=None):
                 plan.write_text(json.dumps(document), encoding="utf-8")
                 original_plan = plan.read_bytes(), plan.stat().st_mtime_ns
                 official_plan = run_cli("plan", "--file", plan)
@@ -48,10 +48,10 @@ class JournalPlanIntegrationTests(unittest.TestCase):
                 self.assertEqual((code, err), (0, ""))
                 report = json.loads(out)
                 self.assertEqual(report["journal"], simulated)
-                self.assertEqual(report["alignment"], {"status": "match", "reason": None})
+                self.assertEqual(report["alignment"], {"status": alignment, "reason": reason})
                 self.assertEqual(report["plan"], json.loads(official_plan[1]))
                 self.assertEqual([(row["id"], row["stage"]) for row in report["plan"]["tasks"]],
-                                 [("A", a_stage), ("B", b_stage), ("D", "ready")])
+                                 [("A", a_stage), ("B", b_stage), ("C", c_stage), ("D", "ready")])
                 self.assertEqual(report["preparation_candidates"], ["D"])
                 self.assertEqual(run_cli("journal", "--file", journal), legacy)
                 self.assertEqual(run_cli("plan", "--file", plan), official_plan)
@@ -66,6 +66,21 @@ class JournalPlanIntegrationTests(unittest.TestCase):
             check("produced", "blocked")
             a["review"]["reviewer"] = "independent"
             check("accepted", "ready")
+            b["assignment_id"] = "downstream-1"
+            plan.write_text(json.dumps(document), encoding="utf-8")
+            code, out, err = run_cli("plan", "--file", plan)
+            self.assertEqual((code, err), (0, ""))
+            fresh_b = next(row for row in json.loads(out)["tasks"] if row["id"] == "B")
+            b_pins = {"assignment_id": b["assignment_id"], "input_revision": fresh_b["input_revision"],
+                      "artifact_sha256": "c" * 64, "tree": "d" * 40}
+            b["result"] = {**b_pins, "author": "builder", "definition_revision": fresh_b["definition_revision"]}
+            b["review"] = {**b_pins, "reviewer": "independent", "decision": "accepted"}
+            check("accepted", "accepted", "ready")
+
+            # Old accepted records and the saved simulated receipt cannot carry
+            # downstream readiness over to a different upstream assignment.
+            a["assignment_id"] = "assignment-2"
+            check("assigned", "blocked", alignment="stale", reason="input_revision_mismatch")
 
     def test_combined_check_rejects_malformed_either_file_without_partial_or_private_output(self):
         with tempfile.TemporaryDirectory() as directory:
