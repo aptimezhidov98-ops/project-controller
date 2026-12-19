@@ -1,10 +1,11 @@
 """Combine one local import check with a pinned review of the same file."""
 
+import argparse
 import json
 import sys
 from collections import defaultdict
 
-from .plan import _TREE, PlanError, _read_plan
+from .plan import _TREE, PlanError, _coordination, _read_plan
 from .quality import (
     _SHA256,
     QualityError,
@@ -46,7 +47,7 @@ def _gate_report(args):
     if not _SHA256.fullmatch(args.reviewed_plan_sha256) or not _TREE.fullmatch(args.tree):
         raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
     plan = _read_plan(args.plan, expected_sha256=args.reviewed_plan_sha256)
-    task, row = _trusted_task(plan, args.task, args.input_revision, args.label)
+    task, row, plan_report = _trusted_task(plan, args.task, args.input_revision, args.label)
     quality = _check_files(args, *_quality_pins(task))
     review = _review_status(task, row, args)
     if quality["verdict"] == "rejected" or review == "changes_requested":
@@ -59,12 +60,24 @@ def _gate_report(args):
               "file": args.label, "tree": args.tree, "reviewed_plan_sha256": args.reviewed_plan_sha256,
               "quality": quality, "review_status": review, "verdict": verdict,
               "acceptance": "not_evaluated"}
-    if args.with_dependents:
+    if args.with_dependents or args.with_coordination:
         status = {"blocked": "stop", "unverified": "recheck", "verified_for_scope": "no_local_veto"}[verdict]
-        report["dependency_impact"] = {
-            "scope": "evaluated_task_only", "status": status,
-            "affected_task_ids": _dependent_tasks(plan, args.task) if status != "no_local_veto" else [],
-        }
+        scope = "evaluated_task_only"
+        dependents = []
+        if status != "no_local_veto" or args.with_coordination:
+            dependents = _dependent_tasks(plan, args.task)
+        if args.with_dependents:
+            report["dependency_impact"] = {
+                "scope": scope, "status": status,
+                "affected_task_ids": dependents if status != "no_local_veto" else [],
+            }
+        if args.with_coordination:
+            impact_ids = {args.task, *dependents}
+            report["coordination"] = {"scope": scope, "tasks": [
+                {"id": plan_row["id"], **_coordination(plan_row),
+                 "quality_impact": status if plan_row["id"] in impact_ids else "not_evaluated"}
+                for plan_row in plan_report["tasks"]
+            ]}
     return report
 
 
@@ -72,7 +85,8 @@ def gate_command(argv):
     args = _parse_file_args(
         argv, "gate", "Check one pinned Python file and its exact local review.",
         ("reviewed-plan-sha256", "tree"),
-        flags=(("with-dependents", "show downstream impact for this evaluated task only"),),
+        flags=(("with-dependents", "show downstream impact for this evaluated task only"),
+               ("with-coordination", argparse.SUPPRESS)),
     )
     try:
         report = _gate_report(args)
