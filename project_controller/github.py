@@ -19,6 +19,10 @@ class GitHubTimeout(GitHubError):
     """A single transport operation timed out, not necessarily the overall wait."""
 
 
+class SignInExpired(GitHubError):
+    """User must reconnect explicitly; never retry anonymously."""
+
+
 class RateLimited(GitHubError):
     def __init__(self, headers, *, skipped=False):
         super().__init__(
@@ -108,15 +112,22 @@ def _next_page_in_link(field, current_url):
 
 
 def read_public_github(path, query=None, *, timeout=15):
+    return _read_github_api(path, query, opener=urlopen, timeout=timeout)
+
+
+def _read_github_api(path, query, *, opener, timeout, token=None):
     url = f"https://api.github.com/{path}"
     if query:
         url += "?" + urlencode(query)
-    request = Request(url, headers={
+    headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "project-controller",
-    })
+    }
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, headers=headers)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with opener(request, timeout=timeout) as response:
             has_next = False
             unresolved_next = False
             for name, value in response.headers.items():  # Includes repeated HTTP fields.

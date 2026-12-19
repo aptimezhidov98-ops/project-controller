@@ -1,10 +1,15 @@
 """One read-only GitHub check per click, with a responsive Tk screen."""
 
+import os
 import sys
+import webbrowser
 from queue import Empty, Queue
 from threading import Thread
 
+from .beginner_auth_read import authenticated_check
 from .beginner_check import CheckView, check, parse_public_link
+from .beginner_signin import SignInRequest
+from .device_signin import DeviceSignIn
 
 _PRODUCT = "Project Controller"
 _WINDOWS_V_KEY = 0x56
@@ -51,20 +56,20 @@ class ScreenRequest:
         self.running = False
         self._discard = False
 
-    def start(self, link):
+    def start(self, link, *, checker=None):
         if self.running:
             return False
         self.running = True
         self._discard = False
         try:
-            Thread(target=self._run, args=(link,), daemon=True).start()
+            Thread(target=self._run, args=(link, checker if checker is not None else self._checker), daemon=True).start()
         except RuntimeError:
             self._results.put(_UNCONFIRMED)
         return True
 
-    def _run(self, link):
+    def _run(self, link, checker):
         try:
-            view = self._checker(link)
+            view = checker(link)
         except Exception:  # noqa: BLE001 - a worker failure must release the screen, not look like success.
             view = _UNCONFIRMED
         self._results.put(view)
@@ -83,7 +88,7 @@ class ScreenRequest:
         return None if self._discard else view
 
 
-def _show_window(tk, ttk):
+def _show_window(tk, ttk, *, client_id=None):
     root = tk.Tk()
     root.title(_PRODUCT)
     root.minsize(430, 340)
@@ -132,6 +137,18 @@ def _show_window(tk, ttk):
     details_button.grid_remove()
 
     request = ScreenRequest()
+    token = None
+    signing_in = None
+    sign_in_status = tk.StringVar(value="Проверка без входа")
+    connect_button = None
+    if client_id:
+        sign_in_row = ttk.Frame(frame)
+        sign_in_row.grid(row=9, column=0, sticky="ew", pady=(8, 0))
+        connect_button = ttk.Button(sign_in_row, text="Подключить GitHub")
+        connect_button.grid(row=0, column=0, sticky="w")
+        ttk.Label(sign_in_row, textvariable=sign_in_status, wraplength=320).grid(
+            row=0, column=1, sticky="w", padx=(8, 0),
+        )
 
     def hide_details():
         details.grid_remove()
@@ -158,7 +175,10 @@ def _show_window(tk, ttk):
             details_button.grid_remove()
 
     def refresh_button():
-        button.configure(state="normal" if link.get().strip() and not request.running else "disabled")
+        can_check = link.get().strip() and not request.running and signing_in is None
+        button.configure(state="normal" if can_check else "disabled")
+        if connect_button is not None:
+            connect_button.configure(state="disabled" if request.running else "normal")
 
     def paste(_event=None):
         try:
@@ -184,22 +204,91 @@ def _show_window(tk, ttk):
         refresh_button()
 
     def poll():
+        nonlocal token
         view = request.result()
         if request.running:
             root.after(100, poll)
             return
         if view is not None:
+            if view.reconnect:
+                token = None
+                sign_in_status.set("Подключение истекло")
+                connect_button.configure(text="Подключить GitHub")
             show(view)
         else:
             show(CheckView("Готово к проверке", "Проверьте новую ссылку, нажав кнопку.", ""))
         refresh_button()
 
     def start(_event=None):
-        if link.get().strip() and request.start(link.get()):
+        session_token = token
+        checker = None
+        if session_token is not None:
+            checker = lambda url: authenticated_check(url, session_token)
+        if signing_in is None and link.get().strip() and request.start(link.get(), checker=checker):
             show(CheckView("Проверяю сборку", "Жду ответ GitHub. Окно можно закрыть.", ""))
             refresh_button()
             root.after(100, poll)
 
+    def clear_connection():
+        nonlocal signing_in, token
+        if signing_in is not None:
+            signing_in.cancel()
+            signing_in = None
+        token = None
+        sign_in_status.set("Проверка без входа")
+        connect_button.configure(text="Подключить GitHub")
+        refresh_button()
+
+    def poll_sign_in(current):
+        nonlocal signing_in, token
+        if signing_in is not current:
+            return
+        try:
+            event, value = current.events.get_nowait()
+        except Empty:
+            root.after(100, poll_sign_in, current)
+            return
+        if event == "code":
+            code, page = value
+            sign_in_status.set(f"Введи код {code} на github.com/login/device")
+            try:
+                webbrowser.open(page)
+            except (OSError, webbrowser.Error):
+                pass  # The displayed official address can also be opened manually.
+            root.after(100, poll_sign_in, current)
+        elif event == "connected":
+            signing_in = None
+            token = value
+            sign_in_status.set("GitHub подключён · только чтение")
+            connect_button.configure(text="Отключить GitHub")
+            refresh_button()
+        else:
+            clear_connection()
+            sign_in_status.set("Не удалось подключиться. Попробуй снова или проверь без входа.")
+
+    def connect():
+        nonlocal signing_in
+        if request.running:
+            return
+        if signing_in is not None or token is not None:
+            clear_connection()
+            return
+        current = SignInRequest(lambda: DeviceSignIn(client_id))
+        signing_in = current
+        sign_in_status.set("Запрашиваю код на GitHub")
+        connect_button.configure(text="Отменить вход")
+        current.start()
+        refresh_button()
+        root.after(100, poll_sign_in, current)
+
+    def close():
+        if connect_button is not None:
+            clear_connection()
+        root.destroy()
+
+    if connect_button is not None:
+        connect_button.configure(command=connect)
+    root.protocol("WM_DELETE_WINDOW", close)
     link.trace_add("write", input_changed)
     details_button.configure(command=toggle_details)
     paste_button.configure(command=paste)
@@ -228,7 +317,7 @@ def main():
         _startup_error()
         return 1
     try:
-        _show_window(tk, ttk)
+        _show_window(tk, ttk, client_id=os.environ.get("PROJECT_CONTROLLER_GITHUB_CLIENT_ID"))
     except tk.TclError:
         _startup_error()
         return 1
