@@ -74,7 +74,12 @@ def inspect_activity(document, as_of):
             raise ValueError("Duplicate activity task ID.")
         status, reason = _status(task, as_of)
         rows[key] = {"id": key, "status": status, "reason": reason}
-    return {"schema_version": 1, "tasks": [rows[key] for key in sorted(rows)]}
+    return {
+        "schema_version": 1,
+        "as_of": as_of,
+        "evidence_source": "caller_supplied",
+        "tasks": [rows[key] for key in sorted(rows)],
+    }
 
 
 class _ActivityParser(argparse.ArgumentParser):

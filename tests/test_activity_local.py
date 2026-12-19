@@ -51,7 +51,21 @@ class ActivityLocalTests(unittest.TestCase):
         code, out, err = self.invoke(source, as_of=as_of)
         self.assertEqual((code, err), (0, ""))
         rows = [{"id": key, "status": state, "reason": reason} for key, state, reason in expected]
-        self.assertEqual(json.loads(out), {"schema_version": 1, "tasks": rows})
+        report = json.loads(out)
+        self.assertEqual(report, {"schema_version": 1, "as_of": as_of,
+                                  "evidence_source": "caller_supplied", "tasks": rows})
+        self.assertIs(type(report["as_of"]), int)
+        return report
+
+    def test_equal_status_reports_keep_distinct_reference_times_and_caller_provenance(self):
+        source = snapshot(task("A", observation("active", 1000)), task("B"))
+        expected = [("A", "active", None), ("B", "unknown", "no_status_evidence")]
+        first = self.assertReport(source, expected, as_of=1000)
+        later = self.assertReport(source, expected, as_of=1300)
+        self.assertEqual(first["tasks"], later["tasks"])
+        self.assertEqual((first["as_of"], later["as_of"]), (1000, 1300))
+        self.assertEqual((first["evidence_source"], later["evidence_source"]),
+                         ("caller_supplied", "caller_supplied"))
 
     def test_assignment_is_not_observed_work_and_other_task_remains_active(self):
         source = snapshot(task("B", observation("assigned", 1000), observation("scheduled", 1001)),
