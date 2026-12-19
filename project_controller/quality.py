@@ -84,7 +84,7 @@ def _trusted_task(plan, task_id, expected_revision, label):
     task = next(item for item in plan["tasks"] if item["id"] == task_id)
     if label not in task["scope"]:
         raise QualityError("File label is not an exact member of the task scope.")
-    return task, row
+    return task, row, report
 
 
 def _quality_pins(task):
@@ -96,7 +96,7 @@ def _quality_pins(task):
 
 
 def _trusted_inputs(plan_path, task_id, expected_revision, label):
-    task, _ = _trusted_task(_read_plan(plan_path), task_id, expected_revision, label)
+    task, _, _ = _trusted_task(_read_plan(plan_path), task_id, expected_revision, label)
     return _quality_pins(task)
 
 
