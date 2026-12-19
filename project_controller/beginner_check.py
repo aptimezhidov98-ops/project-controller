@@ -71,10 +71,18 @@ def _branch_report(repository, branch, read):
     return branch_status(repository, branch, read, expected_head=sha)
 
 
+def parse_public_link(text: str):
+    """Recognize the same public links for clipboard input and for checks."""
+    target = _URL.fullmatch(text.strip())
+    if target is None or target["repository"].split("/")[1] in (".", ".."):
+        return None
+    return target
+
+
 def check(url: str, *, read=read_public_github) -> CheckView:
     """Check only a supported public target; never send the pasted URL as a request."""
-    target = _URL.fullmatch(url.strip())
-    if target is None or target["repository"].split("/")[1] in (".", ".."):
+    target = parse_public_link(url)
+    if target is None:
         return CheckView("Неподходящая ссылка", "Вставьте ссылку на публичный репозиторий GitHub или его pull request.",
                          "Формат: https://github.com/owner/repo или https://github.com/owner/repo/pull/7")
     repository = target["repository"]
