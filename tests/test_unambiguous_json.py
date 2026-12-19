@@ -90,6 +90,26 @@ class UnambiguousJSONTests(unittest.TestCase):
         )
         self.assert_friendly_failure(self.recommend('{"budget":5,"models":[' + nested + "]}"))
 
+    def test_policy_rejects_non_json_constants_even_in_unused_metadata(self):
+        model = '"model":"Simple","effort":"low","cost":2,"available":true'
+        locations = (
+            '{"budget":2,"models":[{' + model + '}],"extra":TOKEN}',
+            '{"budget":2,"models":[{' + model + ',"metadata":{"values":[0,TOKEN]}}]}',
+        )
+        for token in ("NaN", "Infinity", "-Infinity"):
+            for index, template in enumerate(locations):
+                with self.subTest(token=token, location=index):
+                    self.assert_friendly_failure(self.recommend(template.replace("TOKEN", token)))
+
+    def test_policy_still_accepts_valid_unused_metadata(self):
+        raw = ('{"budget":2,"models":[{"model":"Simple","effort":"low","cost":2,'
+               '"available":true,"metadata":{"values":["NaN","Infinity","-Infinity",null,1.25]}}],'
+               '"extra":null}')
+        code, out, err = self.recommend(raw)
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual((result["status"], result["model"]), ("suggested", "Simple"))
+
     def test_api_rejects_repeated_workflow_conclusion_before_further_requests_or_history(self):
         for pair in (("failure", "success"), ("success", "failure"), ("success", "success")):
             with self.subTest(conclusion=pair), tempfile.TemporaryDirectory() as history:
