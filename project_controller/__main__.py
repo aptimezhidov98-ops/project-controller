@@ -84,6 +84,45 @@ def _parse_ci_arguments():
     return args
 
 
+def _collect_ci_report(args, *, strict_evidence):
+    """Collect one CI report and indicate whether rate limiting blocked verification."""
+    history_baseline = (
+        capture_baseline(args.history, args.repository, args.pull_request, branch=args.branch)
+        if args.history is not None else None
+    )
+    if args.branch is not None:
+        if args.wait:
+            result = wait_for_branch(args.repository, args.branch, args.sha, args.timeout or 300)
+        else:
+            result = branch_status(args.repository, args.branch, expected_head=args.sha)
+    elif args.wait:
+        result = wait_for_runs(args.repository, args.pull_request, args.timeout or 300)
+    else:
+        result = pull_request_status(args.repository, args.pull_request)
+    result["summary"] = summarize_runs(result["workflow_runs"])
+    optional_read = StopReadsAfterRateLimit(read_public_github)
+    if args.diagnose and result.get("wait_reason", "completed") == "completed":
+        result["diagnostics"] = diagnose_failures(
+            result, read=optional_read, strict_evidence=strict_evidence)
+    if args.coverage:
+        result["coverage"] = branch_coverage(
+            result["repository"], result["branch"], result["head_sha"], read=optional_read)
+    unverified = optional_read.limited or result.get("wait_reason") == "rate_limited"
+    if unverified:
+        result["freshness"] = {
+            "status": "unverified",
+            "reason": "GitHub rate limit prevented final verification. Observations apply to the reported SHA.",
+        }
+        if result["summary"] == "passed":
+            result["summary"] = "inconclusive"
+    if args.history is not None:
+        result["comparison"] = (
+            {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
+            if unverified else compare_and_save(args.history, result, baseline=history_baseline)
+        )
+    return result, unverified
+
+
 def main():
     if sys.argv[1:2] == ["resume"]:
         return resume_command(sys.argv[2:])
@@ -100,40 +139,7 @@ def main():
     args = _parse_ci_arguments()
     wants_action = args.next_action or args.format == "handoff"
     try:
-        history_baseline = (
-            capture_baseline(args.history, args.repository, args.pull_request, branch=args.branch)
-            if args.history is not None else None
-        )
-        if args.branch is not None:
-            if args.wait:
-                result = wait_for_branch(args.repository, args.branch, args.sha, args.timeout or 300)
-            else:
-                result = branch_status(args.repository, args.branch, expected_head=args.sha)
-        elif args.wait:
-            result = wait_for_runs(args.repository, args.pull_request, args.timeout or 300)
-        else:
-            result = pull_request_status(args.repository, args.pull_request)
-        result["summary"] = summarize_runs(result["workflow_runs"])
-        optional_read = StopReadsAfterRateLimit(read_public_github)
-        if args.diagnose and result.get("wait_reason", "completed") == "completed":
-            result["diagnostics"] = diagnose_failures(
-                result, read=optional_read, strict_evidence=wants_action)
-        if args.coverage:
-            result["coverage"] = branch_coverage(
-                result["repository"], result["branch"], result["head_sha"], read=optional_read)
-        unverified = optional_read.limited or result.get("wait_reason") == "rate_limited"
-        if unverified:
-            result["freshness"] = {
-                "status": "unverified",
-                "reason": "GitHub rate limit prevented final verification. Observations apply to the reported SHA.",
-            }
-            if result["summary"] == "passed":
-                result["summary"] = "inconclusive"
-        if args.history is not None:
-            result["comparison"] = (
-                {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
-                if unverified else compare_and_save(args.history, result, baseline=history_baseline)
-            )
+        result, unverified = _collect_ci_report(args, strict_evidence=wants_action)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
