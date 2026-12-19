@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 
+from .activity import activity_command
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
 from .draft import draft_command
@@ -124,6 +125,8 @@ def _collect_ci_report(args, *, strict_evidence):
 
 
 def main():
+    if sys.argv[1:2] == ["activity"]:
+        return activity_command(sys.argv[2:])
     if sys.argv[1:2] == ["resume"]:
         return resume_command(sys.argv[2:])
     if sys.argv[1:2] == ["gate"]:
