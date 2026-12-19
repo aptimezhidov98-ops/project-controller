@@ -1,7 +1,10 @@
 """Pin the two CLI error vocabularies before sharing their local file checks."""
 
+import os
 import stat
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import mock_open, patch
 
@@ -50,6 +53,44 @@ class LocalReadErrorTests(unittest.TestCase):
                                  error("Invalid or unreadable local quality input."))
                 lstat.assert_not_called()
                 opened.assert_not_called()
+
+    def test_offline_coordination_commands_reject_remote_paths_before_file_access(self):
+        for remote in ("https://example.invalid/snapshot", r"\\server\share"):
+            for name, args in (
+                ("activity", ("--file", remote, "--as-of", 1000)),
+                ("dispatch", ("--file", remote)),
+                ("resume", ("--checkpoint", remote, "--observation", "unused.json")),
+            ):
+                with self.subTest(name=name, remote=remote), \
+                        patch("os.lstat") as preflight, patch("builtins.open") as opened:
+                    self.assertEqual(run_cli(name, *args),
+                                     error(f"Invalid or unreadable local {name} input."))
+                    preflight.assert_not_called()
+                    opened.assert_not_called()
+
+    def test_resume_rejects_remote_observation_after_reading_local_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "checkpoint.json"
+            contents = b'{"schema_version":1,"project":"demo","tasks":[]}'
+            checkpoint.write_bytes(contents)
+
+            def only_checkpoint(function):
+                def checked(path, *args, **kwargs):
+                    self.assertEqual(path, str(checkpoint))
+                    return function(path, *args, **kwargs)
+
+                return checked
+
+            for remote in ("https://example.invalid/snapshot", r"\\server\share"):
+                with self.subTest(remote=remote), \
+                        patch("os.lstat", side_effect=only_checkpoint(os.lstat)) as preflight, \
+                        patch("builtins.open", side_effect=only_checkpoint(open)) as opened:
+                    self.assertEqual(run_cli("resume", "--checkpoint", checkpoint, "--observation", remote),
+                                     error("Invalid or unreadable local resume input."))
+                    preflight.assert_called_once_with(str(checkpoint))
+                    self.assertEqual(opened.call_count, 1)
+                    self.assertEqual(opened.call_args.args[0], str(checkpoint))
+                self.assertEqual(checkpoint.read_bytes(), contents)
 
     def test_preflight_and_descriptor_must_both_allow_reading(self):
         for command, limit, regular, too_large in (
