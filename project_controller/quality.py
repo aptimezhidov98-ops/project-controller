@@ -150,15 +150,23 @@ class _FileEvidenceParser(argparse.ArgumentParser):
         super().error(f"Invalid {self.command} arguments; see {self.command} --help.")
 
 
-def _parse_file_args(argv, command, description, extra_options=()):
+def _parse_file_args(argv, command, description, extra_options=(), *, flags=()):
     parser = _FileEvidenceParser(command, description)
     for name in _OPTIONS + extra_options:
         parser.add_argument("--" + name, required=True, action="append")
+    for name, text in flags:
+        parser.add_argument("--" + name, action="count", default=0, help=text)
+    flag_names = {name.replace("-", "_") for name, _ in flags}
     args = parser.parse_args(argv)
-    for name, values in vars(args).items():
-        if len(values) != 1:
-            parser.error("ambiguous argument")
-        setattr(args, name, values[0])
+    for name, value in vars(args).items():
+        if name in flag_names:
+            if value > 1:
+                parser.error("ambiguous flag")
+            setattr(args, name, bool(value))
+        else:
+            if len(value) != 1:
+                parser.error("ambiguous argument")
+            setattr(args, name, value[0])
     return args
 
 

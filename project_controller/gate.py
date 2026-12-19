@@ -2,6 +2,7 @@
 
 import json
 import sys
+from collections import defaultdict
 
 from .plan import _TREE, PlanError, _read_plan
 from .quality import (
@@ -26,6 +27,20 @@ def _review_status(task, row, args):
     return row["stage"]
 
 
+def _dependent_tasks(plan, task_id):
+    dependents = defaultdict(list)
+    for task in plan["tasks"]:
+        for dependency in task["depends_on"]:
+            dependents[dependency].append(task["id"])
+    found, pending = {task_id}, [task_id]
+    while pending:
+        for dependent in dependents[pending.pop()]:
+            if dependent not in found:
+                found.add(dependent)
+                pending.append(dependent)
+    return sorted(found - {task_id})
+
+
 def _gate_report(args):
     _validate_file_args(args)
     if not _SHA256.fullmatch(args.reviewed_plan_sha256) or not _TREE.fullmatch(args.tree):
@@ -40,15 +55,25 @@ def _gate_report(args):
         verdict = "verified_for_scope"
     else:
         verdict = "unverified"
-    return {"schema_version": 1, "task": args.task, "input_revision": args.input_revision,
-            "file": args.label, "tree": args.tree, "reviewed_plan_sha256": args.reviewed_plan_sha256,
-            "quality": quality, "review_status": review, "verdict": verdict,
-            "acceptance": "not_evaluated"}
+    report = {"schema_version": 1, "task": args.task, "input_revision": args.input_revision,
+              "file": args.label, "tree": args.tree, "reviewed_plan_sha256": args.reviewed_plan_sha256,
+              "quality": quality, "review_status": review, "verdict": verdict,
+              "acceptance": "not_evaluated"}
+    if args.with_dependents:
+        status = {"blocked": "stop", "unverified": "recheck", "verified_for_scope": "no_local_veto"}[verdict]
+        report["dependency_impact"] = {
+            "scope": "evaluated_task_only", "status": status,
+            "affected_task_ids": _dependent_tasks(plan, args.task) if status != "no_local_veto" else [],
+        }
+    return report
 
 
 def gate_command(argv):
-    args = _parse_file_args(argv, "gate", "Check one pinned Python file and its exact local review.",
-                            ("reviewed-plan-sha256", "tree"))
+    args = _parse_file_args(
+        argv, "gate", "Check one pinned Python file and its exact local review.",
+        ("reviewed-plan-sha256", "tree"),
+        flags=(("with-dependents", "show downstream impact for this evaluated task only"),),
+    )
     try:
         report = _gate_report(args)
     except (PlanError, QualityError) as error:
