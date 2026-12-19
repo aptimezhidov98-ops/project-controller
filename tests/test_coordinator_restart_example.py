@@ -39,6 +39,34 @@ class RestartCoordinatorTests(unittest.TestCase):
         with closing(sqlite3.connect(self.directory / "fake.sqlite3")) as connection, connection:
             connection.execute(statement, params)
 
+    def test_interrupted_plan_publication_requires_manual_reconciliation(self):
+        self.invoke(0, "submit", "A")
+        self.invoke(0, "complete", "A")
+        plan = self.directory / "plan.json"
+        document = json.loads(plan.read_bytes())
+        document["tasks"][0]["assignment_id"] = "A-2"
+        # Publish only the new bytes, as if the process stopped before updating the pin.
+        proposed = self.directory / "proposed.json"
+        proposed.write_text(json.dumps(document), encoding="utf-8")
+        proposed.replace(plan)
+        paths = (plan, self.directory / "coordinator.sqlite3", self.directory / "fake.sqlite3",
+                 self.directory / "claims" / "claims-v1.json")
+        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+        for operation, task in (("submit", "B"), ("reassign", "A"), ("inspect", "A")):
+            with self.subTest(operation=operation):
+                result = self.invoke(4, operation, task)
+                self.assertEqual((result["status"], result["reason"], result["next_action"]),
+                                 ("unknown", "plan_pin_mismatch", "reconcile_plan_manually"))
+        self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
+
+    def test_malformed_expected_plan_pin_is_invalid_evidence(self):
+        ledger = self.directory / "coordinator.sqlite3"
+        with closing(sqlite3.connect(ledger)) as connection, connection:
+            connection.execute("UPDATE pin SET sha = ?", ("not-a-pin",))
+        result = self.invoke(1, "inspect", "A")
+        self.assertEqual((result["status"], result["reason"]),
+                         ("invalid", "unavailable_or_invalid_fixture"))
+
     def test_interruption_after_persisted_fake_accept_and_competing_restart(self):
         self.invoke(75, "submit", "A", "--interrupt-after-accept")
         with closing(sqlite3.connect(self.directory / "fake.sqlite3")) as fake:
