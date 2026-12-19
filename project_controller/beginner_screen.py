@@ -4,7 +4,7 @@ import sys
 from queue import Empty, Queue
 from threading import Thread
 
-from .beginner_check import CheckView, check
+from .beginner_check import CheckView, check, parse_public_link
 
 _PRODUCT = "Project Controller"
 _UNCONFIRMED = CheckView(
@@ -12,6 +12,12 @@ _UNCONFIRMED = CheckView(
     "Проверка не завершилась. Попробуйте снова. Это не означает, что сборка сломана.",
     "",
 )
+
+
+def link_from_clipboard(read_text):
+    """Read once on explicit paste, then use the same local link validation."""
+    text = read_text()
+    return text.strip() if isinstance(text, str) and parse_public_link(text) is not None else None
 
 
 class ScreenRequest:
@@ -75,13 +81,18 @@ def _show_window(tk, ttk):
     ttk.Label(frame, text="Проверка сборки GitHub", style="Heading.TLabel").grid(
         row=0, column=0, sticky="w", pady=(0, 7),
     )
-    ttk.Label(frame, text="Вставьте ссылку на публичный проект или на изменение (Pull Request).",
+    ttk.Label(frame, text="Скопируйте ссылку с GitHub и нажмите «Вставить ссылку».",
               wraplength=480).grid(row=1, column=0, sticky="w", pady=(0, 15))
     ttk.Label(frame, text="Ссылка на GitHub").grid(row=2, column=0, sticky="w", pady=(0, 4))
 
     link = tk.StringVar()
-    entry = ttk.Entry(frame, textvariable=link, width=48)
-    entry.grid(row=3, column=0, sticky="ew")
+    link_row = ttk.Frame(frame)
+    link_row.grid(row=3, column=0, sticky="ew")
+    link_row.columnconfigure(0, weight=1)
+    entry = ttk.Entry(link_row, textvariable=link, width=30)
+    entry.grid(row=0, column=0, sticky="ew")
+    paste_button = ttk.Button(link_row, text="Вставить ссылку")
+    paste_button.grid(row=0, column=1, padx=(8, 0), sticky="e")
     button = ttk.Button(frame, text="Проверить сборку", state="disabled")
     button.grid(row=4, column=0, sticky="w", pady=(12, 16))
 
@@ -128,6 +139,21 @@ def _show_window(tk, ttk):
     def refresh_button():
         button.configure(state="normal" if link.get().strip() and not request.running else "disabled")
 
+    def paste(_event=None):
+        try:
+            copied_link = link_from_clipboard(root.clipboard_get)
+        except tk.TclError:
+            copied_link = None
+        if copied_link is None:
+            if not request.running:
+                show(CheckView("В буфере нет подходящей ссылки",
+                               "Скопируйте адрес публичного проекта или изменения на GitHub и попробуйте снова.", ""))
+        else:
+            link.set(copied_link)
+            entry.icursor("end")
+        entry.focus_set()
+        return "break"
+
     def input_changed(*_args):
         request.invalidate()
         if request.running:
@@ -155,7 +181,10 @@ def _show_window(tk, ttk):
 
     link.trace_add("write", input_changed)
     details_button.configure(command=toggle_details)
+    paste_button.configure(command=paste)
     button.configure(command=start)
+    entry.bind("<<Paste>>", paste)
+    entry.bind("<Control-v>", paste)
     entry.bind("<Return>", start)
     entry.focus_set()
     root.mainloop()

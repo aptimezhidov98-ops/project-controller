@@ -9,10 +9,27 @@ import unittest
 from pathlib import Path
 
 from project_controller.beginner_check import CheckView
-from project_controller.beginner_screen import ScreenRequest
+from project_controller.beginner_screen import ScreenRequest, link_from_clipboard
 
 
 class BeginnerScreenTests(unittest.TestCase):
+    def test_paste_reads_only_once_and_only_returns_supported_links(self):
+        calls = []
+
+        def clipboard():
+            calls.append("read")
+            return " https://github.com/owner/repo/pull/42\r\n"
+
+        self.assertEqual(link_from_clipboard(clipboard), "https://github.com/owner/repo/pull/42")
+        self.assertEqual(calls, ["read"])
+
+    def test_empty_or_other_clipboard_text_does_not_replace_link(self):
+        for value in ("", "private text", "https://github.com/owner/repo?secret=value",
+                      "https://github.com.example/owner/repo", "https://github.com/owner/..",
+                      "https://github.com/a/b\nhttps://github.com/c/d"):
+            with self.subTest(value=value):
+                self.assertIsNone(link_from_clipboard(lambda value=value: value))
+
     def test_windows_launcher_imports_without_writing_to_the_project(self):
         project = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
