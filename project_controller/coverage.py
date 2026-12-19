@@ -1,6 +1,7 @@
 """Report whether the expected status checks are visible at a branch revision."""
 
 import json
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
@@ -125,7 +126,7 @@ def protection_requirements(path, read):
     return requirements, unresolved
 
 
-def require_complete_check_suite_scope(path, read, *, has_check_runs):
+def require_complete_check_suite_scope(path, sha, read, *, has_check_runs, run_suite_ids):
     # The check-runs endpoint's cap is measured in suites, not returned runs.
     data, has_next = read(path, {"per_page": 1})
     count = data.get("total_count") if isinstance(data, dict) else None
@@ -139,11 +140,21 @@ def require_complete_check_suite_scope(path, read, *, has_check_runs):
         raise GitHubError("GitHub reported check runs but no check suites for the same commit.")
     if count > 1000:
         raise GitHubError("GitHub check runs cover only the most recent 1000 check suites.")
+    for suite in suites:
+        suite_sha = suite.get("head_sha")
+        if (isinstance(suite_sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", suite_sha)
+                and suite_sha.lower() != sha.lower()):
+            raise GitHubError("GitHub reported a check suite for a different commit.")
+    # The first page may omit a run's suite, but the distinct known IDs
+    # (including the sampled suite) cannot exceed the claimed total.
+    if len(run_suite_ids | {suite["id"] for suite in suites}) > count:
+        raise GitHubError("GitHub check suite IDs contradict the reported count.")
 
 
 def observed_checks(path, sha, read):
     checks = defaultdict(set)
     ids = set()
+    suite_ids = set()
     for entry in collect_pages(path, read, items_key="check_runs"):
         name, app, run_id = entry.get("name"), entry.get("app"), entry.get("id")
         # Missing or null app metadata is valid; another JSON type is not.
@@ -155,7 +166,10 @@ def observed_checks(path, sha, read):
             raise GitHubError("Invalid or duplicate GitHub check run.")
         ids.add(run_id)
         checks[name].add(app_id)
-    return checks
+        suite = entry.get("check_suite")
+        if isinstance(suite, dict) and positive_integer(suite.get("id")):
+            suite_ids.add(suite["id"])
+    return checks, suite_ids
 
 
 def observed_statuses(path, read):
@@ -262,9 +276,9 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
         issues["branch_protection"] = str(error)
 
     try:
-        checks = observed_checks(f"{commit_path}/check-runs", sha, read)
+        checks, run_suite_ids = observed_checks(f"{commit_path}/check-runs", sha, read)
     except GitHubError as error:
-        checks = {}
+        checks, run_suite_ids = {}, set()
         issues["check_runs"] = str(error)
     try:
         statuses = observed_statuses(f"{commit_path}/statuses", read)
@@ -281,7 +295,8 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
     if any(row["status"] == "missing" for row in rows):
         try:
             require_complete_check_suite_scope(
-                f"{commit_path}/check-suites", read, has_check_runs=bool(checks))
+                f"{commit_path}/check-suites", sha, read,
+                has_check_runs=bool(checks), run_suite_ids=run_suite_ids)
         except GitHubError as error:
             issues["check_runs_scope"] = str(error)
             for row in rows:
