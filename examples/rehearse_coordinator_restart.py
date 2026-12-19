@@ -1,0 +1,317 @@
+"""Restart rehearsal for a single private local fixture, not a provider adapter."""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import tempfile
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from rehearse_offline_coordinator import _FILE, _TREE, Ticket, _local, _sha, _task
+
+_TASKS = ("A", "B", "C", "D")
+_DEPS = {"B": ("A",), "C": ("A", "B")}
+_PHASES = ("sent", "accepted", "result_received")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_UNKNOWN, _BLOCKED, _INTERRUPTED = 4, 3, 75
+
+
+@contextmanager
+def _db(path, *, create=False):
+    mode = "rwc" if create else "rw"
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=5)) as connection, connection:
+        yield connection
+
+
+class Fixture:
+    """One trusted, manually edited plan; only the submit/read processes compete."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.plan = directory / "plan.json"
+        self.state = directory / "claims"
+        self.policy = directory / "policy.json"
+        self.original = directory / "original.py"
+        self.ledger = directory / "coordinator.sqlite3"
+        self.fake = directory / "fake.sqlite3"
+
+    def candidate(self, task):
+        return self.directory / f"candidate-{task}.py"
+
+    def initialize(self):
+        if any(self.directory.iterdir()):
+            raise ValueError("Initialize only an empty, private, local directory.")
+        self.state.mkdir()
+        self.original.write_bytes(b"import math\n")
+        self.policy.write_text(json.dumps({"schema_version": 1, "rule": {
+            "id": "no-ui", "kind": "python_forbidden_import", "module": "pkg.ui",
+        }}), encoding="utf-8")
+        tasks = []
+        for name in _TASKS:
+            dependencies = {"B": ("A",), "C": ("B",)}.get(name, ())
+            self.candidate(name).write_bytes(f"import decimal  # fixture {name}\n".encode("ascii"))
+            tasks.append({**_task(name, *dependencies), "scope": [_FILE], "assignment_id": f"{name}-1",
+                          "inputs": {"quality_policy": _sha(self.policy.read_bytes()),
+                                     "quality_original": _sha(self.original.read_bytes())}})
+        with _db(self.ledger, create=True) as db:
+            db.executescript("""
+                CREATE TABLE pin (id INTEGER PRIMARY KEY CHECK(id=1), sha TEXT NOT NULL);
+                CREATE TABLE facts (
+                    task TEXT, revision TEXT, attempt TEXT, event TEXT, source TEXT, digest TEXT,
+                    PRIMARY KEY (task, revision, attempt, event)
+                );
+            """)
+        with _db(self.fake, create=True) as db:
+            db.executescript("""
+                CREATE TABLE submissions (task TEXT, revision TEXT, attempt TEXT);
+                CREATE TABLE receipts (id TEXT, task TEXT, revision TEXT, attempt TEXT, phase TEXT, digest TEXT);
+            """)
+        self.publish({"schema_version": 1, "project": "restart-rehearsal", "tasks": tasks})
+
+    @staticmethod
+    def plan_bytes(document):
+        return json.dumps(document, sort_keys=True).encode("utf-8")
+
+    def publish(self, document):
+        data = self.plan_bytes(document)
+        # A crash between publishing the fixture plan and recording its trusted
+        # hash can only invalidate the pin. This is not a two-file transaction.
+        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(data)
+                stream.close()
+                os.replace(temporary, self.plan)
+            finally:
+                temporary.unlink(missing_ok=True)
+        with _db(self.ledger) as db:
+            db.execute("INSERT OR REPLACE INTO pin VALUES (1, ?)", (_sha(data),))
+
+    def trusted_plan(self):
+        data = self.plan.read_bytes()
+        with _db(self.ledger) as db:
+            row = db.execute("SELECT sha FROM pin WHERE id=1").fetchone()
+        if row != (_sha(data),):
+            raise ValueError("Untrusted or changed fixture plan.")
+        return json.loads(data), row[0]
+
+    def rows(self):
+        return {row["id"]: row for row in _local("plan", "--file", self.plan)["tasks"]}
+
+    def claim(self, ticket, *flags):
+        return _local("claim", "--state-dir", self.state, "--task-id", ticket.task,
+                      "--input-revision", ticket.revision, "--attempt-id", ticket.attempt,
+                      *flags, expected=(0, 3))["status"]
+
+    def fact(self, ticket, event, source, digest=None):
+        with _db(self.ledger) as db:
+            db.execute("INSERT OR IGNORE INTO facts VALUES (?, ?, ?, ?, ?, ?)",
+                       (*ticket, event, source, digest))
+            observed = db.execute(
+                "SELECT source, digest FROM facts WHERE task=? AND revision=? AND attempt=? AND event=?",
+                (*ticket, event),
+            ).fetchone()
+            if observed != (source, digest):
+                raise ValueError("Contradictory coordinator fact.")
+
+    def submit_fake(self, ticket):
+        # The independent fake commits its count and two observations together.
+        with _db(self.fake) as db:
+            db.execute("INSERT INTO submissions VALUES (?, ?, ?)", ticket)
+            db.executemany("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
+                           [(phase, *ticket, phase, None) for phase in _PHASES[:2]])
+
+    def fake_evidence(self, ticket):
+        with _db(self.fake) as db:
+            rows = db.execute("SELECT id, revision, phase, digest FROM receipts WHERE task=? AND attempt=? "
+                              "ORDER BY rowid", (ticket.task, ticket.attempt)).fetchall()
+            count = db.execute("SELECT count(*) FROM submissions WHERE task=? AND revision=? AND attempt=?",
+                               ticket).fetchone()[0]
+        if not rows:
+            return {}, "receipt_missing"
+        evidence = {}
+        for event_id, revision, phase, digest in rows:
+            if (count != 1 or revision != ticket.revision or phase not in _PHASES or event_id != phase
+                    or (phase == "result_received" and (digest is None or not _SHA256.fullmatch(digest)))
+                    or (phase != "result_received" and digest is not None)):
+                return {}, "contradictory_receipts"
+            if phase in evidence:
+                if evidence[phase] != digest:
+                    return {}, "contradictory_receipts"
+                continue  # Exact event replay cannot create a new state or submission.
+            if _PHASES[len(evidence)] != phase:
+                return {}, "contradictory_receipts"
+            evidence[phase] = digest
+        if "accepted" not in evidence:
+            return {}, "receipt_missing"
+        return evidence, "receipt_confirmed"
+
+    def preview_review(self, document, ticket, digest):
+        data = self.plan_bytes(document)
+        with tempfile.TemporaryDirectory(dir=self.directory) as directory:
+            preview = Path(directory) / "proposed-plan.json"
+            preview.write_bytes(data)
+            return self.gate(ticket, digest, _sha(data), plan=preview)
+
+    def gate(self, ticket, digest, pin, *, plan=None):
+        return _local("gate", "--plan", plan if plan is not None else self.plan,
+                      "--task", ticket.task, "--input-revision", ticket.revision,
+                      "--policy", self.policy, "--label", _FILE, "--original", self.original,
+                      "--candidate", self.candidate(ticket.task), "--candidate-sha256", digest,
+                      "--reviewed-plan-sha256", pin, "--tree", _TREE, "--with-coordination",
+                      expected=(0, 1, 3, 4))
+
+    def report(self, ticket, status, reason, action):
+        submissions = ignored = 0
+        facts = {}
+        if ticket is not None:
+            with _db(self.fake) as db:
+                submissions = db.execute("SELECT count(*) FROM submissions WHERE task=?",
+                                         (ticket.task,)).fetchone()[0]
+                ignored = db.execute("SELECT count(*) FROM receipts WHERE task=? AND attempt<>?",
+                                     (ticket.task, ticket.attempt)).fetchone()[0]
+            if ticket.revision is not None:
+                with _db(self.ledger) as db:
+                    facts = dict(db.execute("SELECT event, source FROM facts WHERE task=? AND revision=? AND attempt=? "
+                                            "ORDER BY event", ticket))
+        return {"status": status, "reason": reason, "next_action": action, "authorization": "not_evaluated",
+                "task": ticket.task if ticket else None, "revision": ticket.revision if ticket else None,
+                "attempt": ticket.attempt if ticket else None, "submissions": submissions,
+                "ignored_other_attempt_receipts": ignored, "observed_facts": facts}
+
+
+def _ticket(tasks, rows, task):
+    return Ticket(task, rows[task]["input_revision"], tasks[task]["assignment_id"])
+
+
+def _reconcile(fixture, ticket):
+    evidence, reason = fixture.fake_evidence(ticket)
+    for phase, digest in evidence.items():
+        fixture.fact(ticket, phase, "fake_receipt", digest)
+    return evidence, reason
+
+
+def _verified(fixture, ticket, plan_pin):
+    if ticket.revision is None or fixture.claim(ticket, "--inspect") != "active":
+        return False
+    evidence, _ = _reconcile(fixture, ticket)
+    digest = evidence.get("result_received")
+    report = fixture.gate(ticket, digest, plan_pin) if digest is not None else None
+    if report is None or report["verdict"] != "verified_for_scope":
+        return False
+    fixture.fact(ticket, "verified", "scoped_gate_and_review", digest)
+    return True
+
+
+def _run(fixture, args):
+    if args.command == "init":
+        fixture.initialize()
+        return 0, fixture.report(None, "initialized", "empty_fixture_created", "submit")
+    document, pin = fixture.trusted_plan()
+    tasks = {item["id"]: item for item in document["tasks"]}
+    rows = fixture.rows()
+    ticket = _ticket(tasks, rows, args.task)
+
+    def done(code, status, reason, action):
+        return code, fixture.report(ticket, status, reason, action)
+
+    if ticket.revision is None:
+        return done(_BLOCKED, "blocked", "plan_not_ready", "verify_predecessor")
+    if args.command == "submit":
+        if not all(_verified(fixture, _ticket(tasks, rows, task), pin) for task in _DEPS.get(ticket.task, ())):
+            return done(_BLOCKED, "blocked", "predecessor_not_verified", "verify_predecessor")
+        fixture.fact(ticket, "prepared", "plan")
+        claimed = fixture.claim(ticket)
+        if claimed == "conflict":
+            return done(_BLOCKED, "blocked", "claim_conflict", "inspect_claim")
+        fixture.fact(ticket, "reserved", "claim")
+        if claimed == "reserved":
+            if args.interrupt_before_fake:
+                os._exit(_INTERRUPTED)
+            fixture.submit_fake(ticket)
+            if args.interrupt_after_accept:
+                os._exit(_INTERRUPTED)
+            if args.lose_reply:
+                return done(_UNKNOWN, "unknown", "reply_lost", "reconcile")
+        # No submission path for an already active claim, including when receipt lookup is empty.
+    else:
+        claimed = fixture.claim(ticket, "--inspect")
+        if claimed != "active":
+            return done(_BLOCKED, "blocked", "claim_not_active", "inspect_claim")
+
+    evidence, reason = _reconcile(fixture, ticket)
+    if not evidence:
+        return done(_UNKNOWN, "unknown", reason, "reconcile")
+    digest = evidence.get("result_received")
+    if args.command == "complete":
+        if digest is None:
+            digest = _sha(fixture.candidate(ticket.task).read_bytes())
+            with _db(fixture.fake) as db:
+                db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
+                           ("result_received", *ticket, "result_received", digest))
+            evidence, reason = _reconcile(fixture, ticket)
+            if not evidence:
+                return done(_UNKNOWN, "unknown", reason, "reconcile")
+    elif args.command == "review":
+        if digest is None:
+            return done(_BLOCKED, "blocked", "result_missing", "receive_result")
+        if digest != _sha(fixture.candidate(ticket.task).read_bytes()):
+            return done(_BLOCKED, "blocked", "artifact_mismatch", "recheck_result")
+        row = rows[ticket.task]
+        fields = {"input_revision": ticket.revision, "assignment_id": ticket.attempt,
+                  "artifact_sha256": digest, "tree": _TREE}
+        tasks[ticket.task].update(
+            result={**fields, "definition_revision": row["definition_revision"], "author": "fixture-author"},
+            review={**fields, "reviewer": "fixture-independent-reviewer", "decision": "accepted"},
+        )
+        proposed = fixture.preview_review(document, ticket, digest)
+        if proposed is None or proposed["verdict"] != "verified_for_scope":
+            return done(_BLOCKED, "blocked", "gate_not_verified", "recheck_result")
+        fixture.publish(document)
+        fixture.fact(ticket, "verified", "scoped_gate_and_review", digest)
+        return done(0, "verified", "scoped_gate_and_review", "evaluate_dependents")
+    elif args.command == "reassign":
+        if digest is None:
+            return done(_BLOCKED, "blocked", "result_missing", "confirm_stopped")
+        if fixture.claim(ticket, "--close", "--confirm-stopped") not in ("closed", "already_closed"):
+            return done(_BLOCKED, "blocked", "close_conflict", "inspect_claim")
+        attempt = f"{ticket.task}-{int(ticket.attempt.split('-')[-1]) + 1}"
+        tasks[ticket.task]["assignment_id"] = attempt  # Old result/review are now stale.
+        fixture.publish(document)
+        ticket = _ticket(tasks, fixture.rows(), ticket.task)
+        return done(0, "reassigned", "retired_attempt", "submit_new_attempt")
+    if digest is not None:
+        return done(0, "result_received", "receipt_confirmed", "review")
+    return done(0, "accepted", "receipt_confirmed", "receive_result")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--directory", type=Path, required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init")
+    for command in ("submit", "inspect", "complete", "review", "reassign"):
+        entry = commands.add_parser(command, allow_abbrev=False)
+        entry.add_argument("task", choices=_TASKS)
+        if command == "submit":
+            interruptions = entry.add_mutually_exclusive_group()
+            for flag in ("--interrupt-before-fake", "--interrupt-after-accept", "--lose-reply"):
+                interruptions.add_argument(flag, action="store_true")
+    args = parser.parse_args()
+    directory = args.directory.resolve(strict=False)
+    try:
+        if not directory.is_dir():
+            raise ValueError("Use an existing, private directory.")
+        code, report = _run(Fixture(directory), args)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError, KeyError):
+        code = 1
+        report = {"status": "invalid", "reason": "unavailable_or_invalid_fixture",
+                  "next_action": "inspect_fixture", "authorization": "not_evaluated"}
+    print(json.dumps(report, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
