@@ -238,7 +238,10 @@ def _run(fixture, args):
         # No submission path for an already active claim, including when receipt lookup is empty.
     else:
         claimed = fixture.claim(ticket, "--inspect")
-        if claimed != "active":
+        # Only reassignment may continue a recorded exact retirement. The
+        # current plan has not advanced yet, and fake completion must still reconcile.
+        recovering_retirement = args.command == "reassign" and claimed == "closed"
+        if claimed != "active" and not recovering_retirement:
             return done(_BLOCKED, "blocked", "claim_not_active", "inspect_claim")
 
     evidence, reason = _reconcile(fixture, ticket)
@@ -275,8 +278,10 @@ def _run(fixture, args):
     elif args.command == "reassign":
         if digest is None:
             return done(_BLOCKED, "blocked", "result_missing", "confirm_stopped")
-        if fixture.claim(ticket, "--close", "--confirm-stopped") not in ("closed", "already_closed"):
-            return done(_BLOCKED, "blocked", "close_conflict", "inspect_claim")
+        if claimed == "active":
+            retirement = fixture.claim(ticket, "--close", "--confirm-stopped")
+            if retirement not in ("closed", "already_closed"):
+                return done(_BLOCKED, "blocked", "close_conflict", "inspect_claim")
         attempt = f"{ticket.task}-{int(ticket.attempt.split('-')[-1]) + 1}"
         tasks[ticket.task]["assignment_id"] = attempt  # Old result/review are now stale.
         fixture.publish(document)
