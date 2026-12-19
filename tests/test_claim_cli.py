@@ -17,10 +17,14 @@ STATE_FILE = "claims-v1.json"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def args(directory, task="A", revision=REV, attempt="first", close=False):
+def args(directory, task="A", revision=REV, attempt="first", close=False, inspect=False):
     base = ["claim", "--state-dir", str(directory), "--task-id", task,
             "--input-revision", revision, "--attempt-id", attempt]
-    return base + ["--close", "--confirm-stopped"] if close else base
+    if close:
+        base.extend(["--close", "--confirm-stopped"])
+    if inspect:
+        base.append("--inspect")
+    return base
 
 
 def start_claim(directory, **override):
@@ -256,3 +260,77 @@ class ClaimCLITests(unittest.TestCase):
         self.assertEqual((late.returncode, err), (0, b""))
         self.assertEqual(json.loads(out)["status"], "already_closed")
         self.assertEqual(self.snapshot(), before)
+
+    def test_inspection_is_read_only_in_pristine_and_populated_directories(self):
+        forbidden = AssertionError("inspection must not lock, mutate, or start external work")
+        with (
+            patch("project_controller.claim._check_lock_path", side_effect=forbidden),
+            patch("project_controller.claim.history_lock", side_effect=forbidden),
+            patch("project_controller.claim._transition", side_effect=forbidden),
+            patch("project_controller.claim._write_claims", side_effect=forbidden),
+            patch("os.mkdir", side_effect=forbidden),
+            patch("os.replace", side_effect=forbidden),
+            patch("socket.socket.connect", side_effect=forbidden),
+            patch("subprocess.Popen", side_effect=forbidden),
+        ):
+            self.claim("not_recorded", inspect=True)
+            self.assertEqual(list(self.directory.iterdir()), [])
+
+        self.claim("reserved")
+        before = self.snapshot()
+        paths = {path: path.stat().st_mtime_ns for path in self.directory.rglob("*")}
+        with patch("project_controller.claim.history_lock", side_effect=forbidden):
+            self.claim("active", inspect=True)
+            self.claim("not_recorded", task="B", inspect=True)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual({path: path.stat().st_mtime_ns for path in self.directory.rglob("*")}, paths)
+
+    def test_inspection_distinguishes_active_retired_and_competing_attempts(self):
+        self.claim("reserved")
+        self.claim("active", inspect=True)
+        self.claim("conflict", revision=OTHER_REV, inspect=True)
+        self.claim("conflict", attempt="new", inspect=True)
+
+        self.claim("closed", close=True)
+        self.claim("closed", inspect=True)
+        self.claim("conflict", revision=OTHER_REV, inspect=True)
+        self.claim("not_recorded", attempt="new", inspect=True)
+        self.claim("reserved", revision=OTHER_REV, attempt="new")
+        before = self.snapshot()
+        self.claim("closed", inspect=True)
+        self.claim("active", revision=OTHER_REV, attempt="new", inspect=True)
+        self.claim("conflict", attempt="new", inspect=True)
+        self.claim("conflict", attempt="unrecorded", inspect=True)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_inspection_rejects_arg_conflicts_before_filesystem_access(self):
+        with patch("project_controller.claim._state_directory",
+                   side_effect=AssertionError("ambiguous inspection must not access filesystem")):
+            for opts in (["--inspect", "--inspect"], ["--inspect", "--close"],
+                         ["--inspect", "--confirm-stopped"],
+                         ["--inspect", "--close", "--confirm-stopped"]):
+                with self.subTest(opts=opts):
+                    code, out, err = run_cli(*args(self.directory), *opts)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertTrue(err)
+
+    def test_inspection_fails_closed_when_read_loses_an_observed_registry(self):
+        self.claim("reserved")
+        before = self.snapshot()
+        with patch("project_controller.local_file.open", create=True, side_effect=FileNotFoundError) as opened:
+            code, out, err = run_cli(*args(self.directory, inspect=True))
+        opened.assert_called_once()
+        self.assertEqual(opened.call_args.args, (str(self.state.resolve()), "rb"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err)
+        self.assertNotIn(str(self.directory), err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_inspection_does_not_replace_malformed_state(self):
+        self.state.write_bytes(b'{"schema_version":2,"claims":{},"closed":{}}')
+        before = self.snapshot()
+        code, out, err = run_cli(*args(self.directory, inspect=True))
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.directory.iterdir()), [self.state])
