@@ -40,6 +40,10 @@ def _parse_spent(value):
     raise argparse.ArgumentTypeError("expected non-negative ASCII digits or 'unknown'")
 
 
+def _reported_amount(value):
+    return "unknown" if value is None else value
+
+
 def _recommendation_text(result):
     tracked = "spent" in result
     if result["status"] == "manual":
@@ -47,9 +51,14 @@ def _recommendation_text(result):
     else:
         label = "estimated cost" if tracked else "cost"
         message = f"{result['model']} / {result['effort']} ({label} {result['cost']}). {result['reason']}"
-    if tracked:
-        spent = "unknown" if result["spent"] is None else result["spent"]
-        remaining = "unknown" if result["remaining_budget"] is None else result["remaining_budget"]
+    if "budgets" in result:
+        for name, scope in result["budgets"].items():
+            message += (f" {name.capitalize()} budget: {scope['budget']}; reported spent: {_reported_amount(scope['spent'])};"
+                        f" remaining budget: {_reported_amount(scope['remaining_budget'])}.")
+        message += f" Effective remaining budget: {_reported_amount(result['effective_remaining_budget'])}."
+    elif tracked:
+        spent = _reported_amount(result["spent"])
+        remaining = _reported_amount(result["remaining_budget"])
         message += f" Total budget: {result['budget']}; reported spent: {spent}; remaining budget: {remaining}."
     return message
 
@@ -67,16 +76,25 @@ def recommend_command(argv):
     if any(arg in ("-h", "--help", "--spent") or arg.startswith("--spent=") for arg in argv):
         parser.add_argument("--spent", metavar="N|unknown", action="append", type=_parse_spent,
                             help="report spending already incurred for this task")
+    if any(arg in ("-h", "--help", "--all-budgets") or arg.startswith("--all-budgets=") for arg in argv):
+        parser.add_argument("--all-budgets", action="count", default=0,
+                            help="also check project and period budgets (requires --spent)")
     args = parser.parse_args(argv)
     spent = getattr(args, "spent", None)
+    all_budgets = getattr(args, "all_budgets", 0)
     if spent is not None and len(spent) != 1:
         parser.error("--spent may be given only once")
+    if all_budgets > 1:
+        parser.error("--all-budgets may be given only once")
+    if all_budgets and spent is None:
+        parser.error("--all-budgets requires --spent")
     try:
         policy = unambiguous_loads(args.policy.read_text(encoding="utf-8-sig"), reject_constants=True)
         if spent is None:
             result = recommend(args.task, policy, args.minimum_effort)
         else:
-            result = recommend(args.task, policy, args.minimum_effort, spent=spent[0])
+            result = recommend(args.task, policy, args.minimum_effort, spent=spent[0],
+                               all_budgets=bool(all_budgets))
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
