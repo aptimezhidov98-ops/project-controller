@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from collections import defaultdict
 
 from .draft import _REPOSITORY
 from .github import positive_integer
@@ -53,11 +54,29 @@ def _index(document, *, checkpoint):
     return indexed
 
 
-def _evidence(saved, observed):
+def _conflicting_observations(observed):
+    heads_by_target = defaultdict(set)
+    attempts_by_run = defaultdict(set)
+    groups = {}
+    # All observations are evidence, including IDs absent from the checkpoint.
+    # GitHub repositories differing only by case identify the same target here.
+    for key, row in observed.items():
+        target = (row["repository"].lower(), row["pull_request"])
+        run = (*target, row["head_sha"], row["run_id"])
+        heads_by_target[target].add(row["head_sha"])
+        attempts_by_run[run].add(row["run_attempt"])
+        groups[key] = (target, run)
+    return {key for key, (target, run) in groups.items()
+            if len(heads_by_target[target]) > 1 or len(attempts_by_run[run]) > 1}
+
+
+def _evidence(saved, observed, *, conflicting):
     if observed is None:
         return "unverified", "missing_observation"
     if any(saved[field] != observed[field] for field in _TARGET):
         return "unverified", "target_mismatch"
+    if conflicting:
+        return "unverified", "conflicting_observation"
     if any(saved[field] != observed[field] for field in _REVISION):
         return "stale", "evidence_changed"
     return "matched", None
@@ -69,11 +88,12 @@ def inspect_resume(checkpoint, observation):
     if checkpoint["project"] != observation["project"]:
         raise ValueError("Resume projects differ.")
 
+    conflicts = _conflicting_observations(observed)
     rows = []
     verified_chain = set()
     for key in _evaluation_order(saved):
         task = saved[key]
-        evidence, reason = _evidence(task, observed.get(key))
+        evidence, reason = _evidence(task, observed.get(key), conflicting=key in conflicts)
         deps_verified = all(dep in verified_chain for dep in task["depends_on"])
         if task["completed"]:
             disposition = "completed"

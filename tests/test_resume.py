@@ -77,9 +77,9 @@ class ResumeTests(unittest.TestCase):
 
     def test_stale_grandparent_blocks_descendant_through_matched_completed_parent(self):
         checkpoint = envelope(saved("D"), saved("C", "B"), saved("B", "A", completed=True),
-                              saved("A", completed=True), saved("E", "C"))
-        before = envelope(seen("A"), seen("B"), seen("C"), seen("D"), seen("E"))
-        after = envelope(seen("E"), seen("A", run_attempt=2), seen("D"), seen("B"), seen("C"))
+                              dict(saved("A", completed=True), run_id=99), saved("E", "C"))
+        before = envelope(seen("A", run_id=99), seen("B"), seen("C"), seen("D"), seen("E"))
+        after = envelope(seen("E"), seen("A", run_id=99, run_attempt=2), seen("D"), seen("B"), seen("C"))
         common = [row("B", "matched", None, "completed"), row("C", "matched", None, "ready"),
                   row("D", "matched", None, "ready"), row("E", "matched", None, "blocked")]
         self.assertEqual(self.report(checkpoint, before),
@@ -87,7 +87,7 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(self.report(checkpoint, after),
                          envelope(row("A", "stale", "evidence_changed", "completed"),
                                   common[0], row("C", "matched", None, "blocked"), *common[2:]))
-        self.assertEqual(self.report(checkpoint, envelope(seen("A"), seen("B"), seen("D"), seen("E"))),
+        self.assertEqual(self.report(checkpoint, envelope(seen("A", run_id=99), seen("B"), seen("D"), seen("E"))),
                          envelope(row("A", "matched", None, "completed"), common[0],
                                   row("C", "unverified", "missing_observation", "recheck"), *common[2:]))
         # Repetition of the initial observation is a replay, not a remembered high-water mark.
@@ -171,3 +171,44 @@ class ResumeTests(unittest.TestCase):
             code, out, err = run_cli("resume", "--checkpoint", self.checkpoint, "--observation", self.observation)
             self.assertEqual((code, out), (130, ""))
             self.assertNotIn("Traceback", err)
+
+    def test_conflicting_head_for_same_logical_target_cannot_make_tasks_ready(self):
+        checkpoint = envelope(saved("A"), dict(saved("B", completed=True), repository="Example/Demo",
+                                                head_sha="c" * 40, run_id=12),
+                              dict(saved("C"), pull_request=8))
+        observation = envelope(seen("C", pull_request=8),
+                               seen("B", repository="Example/Demo", head_sha="c" * 40, run_id=12),
+                               seen("A"))
+        self.assertEqual(self.report(checkpoint, observation),
+                         envelope(row("A", "unverified", "conflicting_observation", "recheck"),
+                                  row("B", "unverified", "conflicting_observation", "completed"),
+                                  row("C", "matched", None, "ready")))
+
+    def test_conflicting_attempts_only_affect_the_same_run_and_block_dependents(self):
+        checkpoint = envelope(saved("A", completed=True), dict(saved("B"), run_attempt=2),
+                              dict(saved("C", "A"), run_id=12),
+                              dict(saved("D"), run_id=12, input_revision="c" * 64))
+        observation = envelope(seen("D", run_id=12, input_revision="c" * 64), seen("C", run_id=12),
+                               seen("B", run_attempt=2), seen("A"))
+        self.assertEqual(self.report(checkpoint, observation),
+                         envelope(row("A", "unverified", "conflicting_observation", "completed"),
+                                  row("B", "unverified", "conflicting_observation", "recheck"),
+                                  row("C", "matched", None, "blocked"), row("D", "matched", None, "ready")))
+
+    def test_distinct_inputs_and_distinct_runs_are_not_conflicting_observations(self):
+        checkpoint = envelope(saved("A"), dict(saved("B"), input_revision="c" * 64),
+                              dict(saved("C"), run_id=12, run_attempt=2))
+        observation = envelope(seen("A"), seen("B", input_revision="c" * 64),
+                               seen("C", run_id=12, run_attempt=2))
+        self.assertEqual(self.report(checkpoint, observation), envelope(
+            row("A", "matched", None, "ready"), row("B", "matched", None, "ready"),
+            row("C", "matched", None, "ready")))
+
+    def test_extra_current_row_can_indicate_conflict_without_becoming_a_task(self):
+        checkpoint = envelope(saved("A"), saved("B"), saved("C"))
+        observation = envelope(seen("A", run_attempt=2), seen("C", repository="other/demo"),
+                               seen("extra", repository="Example/Demo", run_attempt=3))
+        self.assertEqual(self.report(checkpoint, observation),
+                         envelope(row("A", "unverified", "conflicting_observation", "recheck"),
+                                  row("B", "unverified", "missing_observation", "recheck"),
+                                  row("C", "unverified", "target_mismatch", "recheck")))
