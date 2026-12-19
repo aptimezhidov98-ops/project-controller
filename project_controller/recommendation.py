@@ -2,9 +2,10 @@
 
 EFFORT_ORDER = {"low": 0, "medium": 1, "high": 2}
 TASK_MINIMUM = {"routine": "low", "development": "medium", "high-risk": "high"}
+_SPENT_UNSET = object()
 
 
-def recommend(task, policy, minimum_effort=None):
+def recommend(task, policy, minimum_effort=None, *, spent=_SPENT_UNSET):
     task_minimum = TASK_MINIMUM[task]
     required_effort = max(task_minimum, minimum_effort or task_minimum, key=EFFORT_ORDER.__getitem__)
 
@@ -48,11 +49,22 @@ def recommend(task, policy, minimum_effort=None):
         "effort": None,
         "cost": None,
     }
+    remaining = budget
+    if spent is not _SPENT_UNSET:
+        if spent is not None and (type(spent) is not int or spent < 0):
+            raise ValueError("spent must be a non-negative integer or unknown")
+        remaining = max(0, budget - spent) if spent is not None else None
+        result.update(spent=spent, remaining_budget=remaining)
+        if remaining is None:
+            return {**result, "reason": "Reported spending is unknown; the remaining budget cannot be determined."}
+        if spent > budget:
+            return {**result, "reason": "Reported spending exceeds the total budget."}
+
     if not eligible:
         return {**result, "reason": "No available pair meets the minimum effort."}
 
     cost, _, model, effort = min(eligible)
-    if cost > budget:
+    if cost > remaining:
         return {**result, "reason": "No available pair meets the minimum effort within budget."}
     return {
         **result,
