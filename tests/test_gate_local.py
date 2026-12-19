@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+from test_plan_local import task
 from test_quality_python import FILE, POLICY, TASK, raw, run_cli, sha
 
 TREE = "b" * 40
@@ -149,6 +150,39 @@ class GateLocalTests(unittest.TestCase):
                     self.flags["--reviewed-plan-sha256"] = self.write_plan()
                     code, verdict = (3, "blocked") if quality == "rejected" else expected[quality]
                     self.assert_report(self.invoke(), code, verdict, decision or "unverified", quality)
+
+    def test_dependency_impact_follows_only_the_evaluated_gate_on_a_diamond(self):
+        branches = [
+            task("unrelated-child", "unrelated-root"),
+            task("m-grandchild", "a-join"),
+            task("z-direct", TASK),
+            task("a-join", "z-direct", "b-direct"),
+            task("unrelated-root"),
+            task("b-direct", TASK),
+        ]
+        descendants = ["a-join", "b-direct", "m-grandchild", "z-direct"]
+        for candidate, decision, code, verdict, quality, status, affected in (
+            (FORBIDDEN, "accepted", 3, "blocked", "rejected", "stop", descendants),
+            (b"from pkg import *\n", "accepted", 4, "unverified", "unverified", "recheck", descendants),
+            (CLEAR, "reviewed", 4, "unverified", "clear", "recheck", descendants),
+            (CLEAR, "accepted", 0, "verified_for_scope", "clear", "no_local_veto", []),
+        ):
+            with self.subTest(quality=quality, decision=decision):
+                self.fixture(candidate)
+                self.plan["tasks"].extend(branches)
+                self.task["review"]["decision"] = decision
+                self.flags["--reviewed-plan-sha256"] = self.write_plan()
+
+                legacy = self.invoke()
+                self.assert_report(legacy, code, verdict, decision, quality)
+                actual, out, err = self.invoke(extra=("--with-dependents",))
+                self.assertEqual((actual, err), (code, ""))
+                report = json.loads(out)
+                self.assertEqual(report.pop("dependency_impact"), {
+                    "scope": "evaluated_task_only", "status": status, "affected_task_ids": affected,
+                })
+                self.assertEqual(report, json.loads(legacy[1]))
+                self.assertEqual(self.invoke(), legacy)
 
     def test_mismatched_review_does_not_authorize_or_block_clear_bytes(self):
         cases = (
