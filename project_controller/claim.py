@@ -172,6 +172,18 @@ def _change_claim(path, task_id, reservation, *, closing):
         return status
 
 
+def _inspect_claim(path, task_id, reservation):
+    """Report one recorded identity from a read-only registry snapshot."""
+    claims, closed = _read_claims(path)
+    closed_revision = closed.get(task_id, {}).get(reservation["attempt_id"])
+    if closed_revision is not None:
+        return "closed" if closed_revision == reservation["input_revision"] else "conflict"
+    active = claims.get(task_id)
+    if active is not None:
+        return "active" if active == reservation else "conflict"
+    return "not_recorded"
+
+
 class _ClaimParser(argparse.ArgumentParser):
     def error(self, message):
         super().error("Invalid claim arguments; see claim --help.")
@@ -179,7 +191,7 @@ class _ClaimParser(argparse.ArgumentParser):
 
 def claim_command(argv):
     parser = _ClaimParser(prog="project_controller claim", allow_abbrev=False,
-                          description="Reserve one local task slot without dispatching or executing work.")
+                          description="Manage a local task slot without dispatching or executing work.")
     parser.add_argument("--state-dir", metavar="DIR", required=True, action="append")
     parser.add_argument("--task-id", metavar="TASK", required=True, action="append")
     parser.add_argument("--input-revision", metavar="SHA256", required=True, action="append")
@@ -188,7 +200,11 @@ def claim_command(argv):
                         help="close this exact reservation, without cancelling any execution")
     parser.add_argument("--confirm-stopped", action="count", default=0,
                         help="assert that the attempt has already stopped; requires --close")
+    parser.add_argument("--inspect", action="count", default=0,
+                        help="read a reservation snapshot without taking a lock or changing state")
     args = parser.parse_args(argv)
+    if args.inspect > 1 or (args.inspect and (args.close or args.confirm_stopped)):
+        parser.error("ambiguous inspection arguments")
     if args.close != args.confirm_stopped or args.close > 1:
         parser.error("close needs exactly one confirmation")
     if any(len(value) != 1 for value in (args.state_dir, args.task_id, args.input_revision, args.attempt_id)):
@@ -198,8 +214,11 @@ def claim_command(argv):
         parser.error("invalid claim identity")
     reservation = {"input_revision": revision, "attempt_id": attempt_id}
     try:
-        directory = _state_directory(args.state_dir[0])
-        status = _change_claim(directory / _STATE_NAME, task_id, reservation, closing=bool(args.close))
+        path = _state_directory(args.state_dir[0]) / _STATE_NAME
+        if args.inspect:
+            status = _inspect_claim(path, task_id, reservation)
+        else:
+            status = _change_claim(path, task_id, reservation, closing=bool(args.close))
     except (OSError, ValueError):
         print("project-controller: Invalid, unavailable or unwritable local claims registry.",
               file=sys.stderr)
