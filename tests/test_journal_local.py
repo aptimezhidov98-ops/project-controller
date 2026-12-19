@@ -162,15 +162,13 @@ class JournalLocalTests(unittest.TestCase):
         self.expected_report(self.run_process(*self.journal_args("sent")), "sent", "check_receipt")
         before = self.path.read_bytes(), self.path.stat().st_mtime_ns
         files_before = set(self.directory.iterdir())
-        original_replace = os.replace
-
-        def fail_for_journal(source, destination, *args, **kwargs):
-            if Path(destination) == self.path:
-                raise OSError("test-injected publication failure")
-            return original_replace(source, destination, *args, **kwargs)
-
-        with patch("os.replace", side_effect=fail_for_journal):
+        # The writer resolves the parent directory. Windows may spell that
+        # directory differently from the temporary directory used by the test.
+        with patch("project_controller.journal.os.replace",
+                   side_effect=OSError("test-injected publication failure")) as replace:
             code, out, err = run_cli(*self.journal_args("result_received"))
+        replace.assert_called_once()
+        self.assertTrue(Path(replace.call_args.args[1]).samefile(self.path))
         self.assertNotEqual(code, 0)
         self.assertEqual(out, "")
         self.assertTrue(err)
