@@ -91,6 +91,90 @@ class GateCoordinationTests(unittest.TestCase):
         case.flags["--reviewed-plan-sha256"] = fresh_pin
         reopen(0, "no_local_veto")
 
+    def test_closed_attempt_cannot_revalidate_evidence_after_reassignment(self):
+        self.prepare(gates.CLEAR)
+        case = self.case
+        plan_path = case.paths["plan"]
+        journal = case.directory / "old-attempt.json"
+        state_dir = case.directory / "claim-state"
+        state_dir.mkdir()
+        old_revision = case.flags["--input-revision"]
+
+        def cli(code, *argv):
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "project_controller", *map(str, argv)],
+                capture_output=True, check=False, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            if code == 1:
+                self.assertEqual(result.stdout, "")
+                return result.stderr
+            self.assertEqual(result.stderr, "")
+            return json.loads(result.stdout)
+
+        def identity(revision, attempt):
+            return ("--task-id", gates.TASK, "--input-revision", revision, "--attempt-id", attempt)
+
+        def gate_for(code):
+            argv = [value for pair in case.flags.items() for value in pair]
+            return cli(code, "gate", "--with-coordination", *argv)
+
+        def snapshot():
+            return {p.relative_to(case.directory): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in case.directory.rglob("*")}
+
+        old_claim = ("claim", "--state-dir", state_dir, *identity(old_revision, "first"))
+        self.assertEqual(gate_for(0)["verdict"], "verified_for_scope")
+        self.assertEqual(cli(0, *old_claim)["status"], "reserved")
+        cli(0, "journal", "--file", journal, *identity(old_revision, "first"), "--through", "sent")
+        self.assertEqual(cli(0, *old_claim, "--close", "--confirm-stopped")["status"], "closed")
+
+        case.task["assignment_id"] = "replacement-job"
+        new_pin = case.write_plan()  # The old result and review still refer to the first assignment.
+        before = snapshot()
+        self.assertIn("does not match its SHA-256 pin", gate_for(1))
+        plan_rows = cli(0, "plan", "--file", plan_path)["tasks"]
+        planned = {row["id"]: row for row in plan_rows}
+        self.assertEqual(snapshot(), before)
+        new_revision = planned[gates.TASK]["input_revision"]
+        self.assertIsNotNone(new_revision)
+        self.assertNotEqual(new_revision, old_revision)
+        new_claim = ("claim", "--state-dir", state_dir, *identity(new_revision, "second"))
+        self.assertEqual(cli(0, *new_claim)["status"], "reserved")
+        # This is a late, simulated arrival for the already closed attempt.
+        cli(0, "journal", "--file", journal, *identity(old_revision, "first"), "--through", "result_received")
+
+        before = snapshot()
+        self.assertEqual(cli(0, *old_claim, "--inspect")["status"], "closed")
+        self.assertEqual(cli(0, *new_claim, "--inspect")["status"], "active")
+        old_result = cli(0, "journal", "--file", journal, "--plan", plan_path, "--expect-attempt", "second")
+        self.assertEqual(old_result["journal"]["status"], "result_received")
+        self.assertEqual(old_result["alignment"], {"status": "stale", "reason": "attempt_mismatch"})
+        case.flags.update({"--reviewed-plan-sha256": new_pin, "--input-revision": new_revision})
+        held = gate_for(4)
+        self.assertEqual(held["verdict"], "unverified")
+        rows = {row["id"]: row for row in held["coordination"]["tasks"]}
+        self.assertEqual(rows["B-dependent"], {"id": "B-dependent", "action": "wait",
+                                               "reason": "dependency_unaccepted", "quality_impact": "recheck"})
+        independent = rows["D-independent"]
+        self.assertEqual((independent["action"], independent["quality_impact"]), ("prepare", "not_evaluated"))
+        self.assertEqual(snapshot(), before)
+
+        pins = {"input_revision": new_revision, "assignment_id": "replacement-job",
+                "artifact_sha256": case.flags["--candidate-sha256"], "tree": case.flags["--tree"]}
+        case.task["result"] = {**pins, "definition_revision": planned[gates.TASK]["definition_revision"],
+                               "author": "replacement-author"}
+        case.task["review"] = {**pins, "reviewer": "independent-reviewer", "decision": "accepted"}
+        case.flags["--reviewed-plan-sha256"] = case.write_plan()
+        before = snapshot()
+        fresh = gate_for(0)
+        self.assertEqual((fresh["verdict"], fresh["acceptance"]), ("verified_for_scope", "not_evaluated"))
+        rows = {row["id"]: row for row in fresh["coordination"]["tasks"]}
+        self.assertEqual((rows["B-dependent"]["action"], rows["B-dependent"]["quality_impact"]),
+                         ("prepare", "no_local_veto"))
+        self.assertEqual(rows["D-independent"], independent)
+        self.assertEqual(snapshot(), before)
+
     def test_reads_and_inspects_plan_once_and_never_touches_files(self):
         self.prepare(gates.FORBIDDEN)
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.case.paths.values()}
