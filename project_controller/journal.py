@@ -13,6 +13,7 @@ from .dispatch import inspect_dispatch
 from .history_lock import history_lock
 from .json_input import decode_local_json
 from .local_file import _read_local_bytes, _validate_local_path
+from .plan import _identifier, _read_plan, inspect_plan
 
 _PHASES = ("unknown", "sent", "accepted", "result_received")
 _MAX_BYTES = 256 * 1024
@@ -147,6 +148,36 @@ def _simulate(path, target, phase):
         return report
 
 
+def _alignment(target, planned, expected_attempt):
+    if target["attempt_id"] != expected_attempt:
+        return {"status": "stale", "reason": "attempt_mismatch"}
+    if planned is None:
+        return {"status": "unverified", "reason": "task_not_in_plan"}
+    if planned["input_revision"] is None:
+        return {"status": "unverified", "reason": "input_revision_unavailable"}
+    if target["input_revision"] != planned["input_revision"]:
+        return {"status": "stale", "reason": "input_revision_mismatch"}
+    return {"status": "match", "reason": None}
+
+
+def _inspect_journal_plan(report, document, expected_attempt):
+    plan = inspect_plan(document)
+    rows = plan["tasks"]
+    target = report["target"]
+    focus = next((row for row in rows if row["id"] == target["task_id"]), None)
+    unassigned_roots = {task["id"] for task in document["tasks"]
+                        if not task["depends_on"] and "assignment_id" not in task}
+    return {
+        "schema_version": 1,
+        "journal": {field: value for field, value in report.items() if field != "next_action"},
+        "alignment": _alignment(target, focus, expected_attempt),
+        "plan": plan,
+        "preparation_candidates": [row["id"] for row in rows
+                                   if row["stage"] == "ready" and row["id"] != target["task_id"]
+                                   and row["id"] in unassigned_roots],
+    }
+
+
 class _JournalParser(argparse.ArgumentParser):
     def error(self, message):
         super().error("Invalid journal arguments; see journal --help.")
@@ -160,15 +191,27 @@ def journal_command(argv):
     parser.add_argument("--input-revision", metavar="SHA256", action="append")
     parser.add_argument("--attempt-id", metavar="ATTEMPT", action="append")
     parser.add_argument("--through", choices=_PHASES, action="append")
+    parser.add_argument("--plan", metavar="PLAN", action="append",
+                        help="read a local plan alongside the simulation")
+    parser.add_argument("--expect-attempt", metavar="ATTEMPT", action="append",
+                        help="expected attempt ID from outside the journal (requires --plan)")
     try:
         args = parser.parse_args(argv)
         write_options = (args.task_id, args.input_revision, args.attempt_id, args.through)
         if len(args.file) != 1 or (any(write_options) and not all(
                 value is not None and len(value) == 1 for value in write_options)):
             parser.error("ambiguous or incomplete journal arguments")
+        check_options = (args.plan, args.expect_attempt)
+        if any(check_options) and (any(write_options) or not all(
+                value is not None and len(value) == 1 for value in check_options)):
+            parser.error("ambiguous or incomplete journal check arguments")
+        if args.expect_attempt is not None and not _identifier(args.expect_attempt[0]):
+            parser.error("invalid expected attempt")
         path = _journal_path(args.file[0])
         if args.through is None:
             report, _ = _read_journal(path)
+            if args.plan is not None:
+                report = _inspect_journal_plan(report, _read_plan(args.plan[0]), args.expect_attempt[0])
         else:
             target = {"task_id": args.task_id[0], "input_revision": args.input_revision[0],
                       "attempt_id": args.attempt_id[0]}
