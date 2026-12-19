@@ -10,6 +10,7 @@ from .github import (
     GitHubError,
     GitHubTimeout,
     RateLimited,
+    SignInExpired,
     _valid_literal_branch_ref,
     branch_status,
     pull_request_status,
@@ -38,6 +39,7 @@ class CheckView:
     title: str
     message: str
     details: str
+    reconnect: bool = False
 
 
 def _public_repository(repository, read):
@@ -99,6 +101,9 @@ def check(url: str, *, read=read_public_github) -> CheckView:
         else:
             report = pull_request_status(repository, number, read)
             label = f"PR №{number}"
+    except SignInExpired:
+        return CheckView("Подключение GitHub истекло",
+                         "Войдите снова или повторите проверку без входа.", "", reconnect=True)
     except RateLimited:
         return CheckView("GitHub ограничил запросы", "Подождите немного и повторите проверку.",
                          "Причина: ограничение запросов GitHub.")
