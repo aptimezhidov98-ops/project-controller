@@ -5,7 +5,44 @@ TASK_MINIMUM = {"routine": "low", "development": "medium", "high-risk": "high"}
 _SPENT_UNSET = object()
 
 
-def recommend(task, policy, minimum_effort=None, *, spent=_SPENT_UNSET):
+def _balance(budget, spent):
+    return {"budget": budget, "spent": spent,
+            "remaining_budget": None if spent is None else max(0, budget - spent)}
+
+
+def _scope_balance(policy, field):
+    scope = policy.get(field)
+    if not isinstance(scope, dict) or scope.keys() != {"budget", "spent"}:
+        raise ValueError(f"{field} must contain exactly budget and spent")
+    budget, spent = scope["budget"], scope["spent"]
+    if type(budget) is not int or budget < 0:
+        raise ValueError(f"{field}.budget must be a non-negative integer")
+    if spent is not None and (type(spent) is not int or spent < 0):
+        raise ValueError(f"{field}.spent must be a non-negative integer or null")
+    return _balance(budget, spent)
+
+
+def _all_cost_limits(policy, task_balance):
+    budgets = {"task": task_balance, "project": _scope_balance(policy, "project_budget"),
+               "period": _scope_balance(policy, "period_budget")}
+    unknown, overspent = [], []
+    for name, scope in budgets.items():
+        spent = scope["spent"]
+        if spent is None:
+            unknown.append(name)
+        elif spent > scope["budget"]:
+            overspent.append(name)
+
+    reasons = []
+    if unknown:
+        reasons.append(f"Reported spending is unknown for these scopes: {', '.join(unknown)}.")
+    if overspent:
+        reasons.append(f"Reported spending exceeds the total budget for these scopes: {', '.join(overspent)}.")
+    effective = None if unknown else min(scope["remaining_budget"] for scope in budgets.values())
+    return budgets, effective, " ".join(reasons)
+
+
+def recommend(task, policy, minimum_effort=None, *, spent=_SPENT_UNSET, all_budgets=False):
     task_minimum = TASK_MINIMUM[task]
     required_effort = max(task_minimum, minimum_effort or task_minimum, key=EFFORT_ORDER.__getitem__)
 
@@ -50,15 +87,24 @@ def recommend(task, policy, minimum_effort=None, *, spent=_SPENT_UNSET):
         "cost": None,
     }
     remaining = budget
+    if all_budgets and spent is _SPENT_UNSET:
+        raise ValueError("all budgets require reported task spending")
     if spent is not _SPENT_UNSET:
         if spent is not None and (type(spent) is not int or spent < 0):
             raise ValueError("spent must be a non-negative integer or unknown")
-        remaining = max(0, budget - spent) if spent is not None else None
+        task_balance = _balance(budget, spent)
+        remaining = task_balance["remaining_budget"]
         result.update(spent=spent, remaining_budget=remaining)
-        if remaining is None:
-            return {**result, "reason": "Reported spending is unknown; the remaining budget cannot be determined."}
-        if spent > budget:
-            return {**result, "reason": "Reported spending exceeds the total budget."}
+        if all_budgets:
+            budgets, remaining, reason = _all_cost_limits(policy, task_balance)
+            result.update(budgets=budgets, effective_remaining_budget=remaining)
+            if reason:
+                return {**result, "reason": reason}
+        else:
+            if remaining is None:
+                return {**result, "reason": "Reported spending is unknown; the remaining budget cannot be determined."}
+            if spent > budget:
+                return {**result, "reason": "Reported spending exceeds the total budget."}
 
     if not eligible:
         return {**result, "reason": "No available pair meets the minimum effort."}

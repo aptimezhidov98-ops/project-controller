@@ -166,3 +166,88 @@ class RecommendationTests(unittest.TestCase):
             "model": "Luna", "effort": "low", "cost": 1, "reason": reason,
         }, indent=2) + "\n")
         self.assertEqual(self.invoke(policy, "--format", "text"), (0, f"Luna / low (cost 1). {reason}\n", ""))
+
+    def test_all_budgets_use_smallest_remaining_and_preserve_task_totals(self):
+        self.policy.update(project_budget={"budget": 10, "spent": 7}, period_budget={"budget": 8, "spent": 6})
+        for spent, expected_status, remaining in ((1, "suggested", 2), (2, "manual", 1)):
+            with self.subTest(spent=spent):
+                code, out, err = self.invoke(json.dumps(self.policy), "--spent", str(spent), "--all-budgets",
+                                             "--minimum-effort", "medium")
+                self.assertEqual((code, err), (0, ""))
+                result = json.loads(out)
+                self.assertEqual((result["budget"], result["spent"], result["remaining_budget"]), (3, spent, 3 - spent))
+                self.assertEqual(result["budgets"], {
+                    "task": {"budget": 3, "spent": spent, "remaining_budget": 3 - spent},
+                    "project": {"budget": 10, "spent": 7, "remaining_budget": 3},
+                    "period": {"budget": 8, "spent": 6, "remaining_budget": 2},
+                })
+                self.assertEqual((result["status"], result["effective_remaining_budget"]), (expected_status, remaining))
+                self.assertEqual(result["model"], "Sol" if expected_status == "suggested" else None)
+        self.policy["project_budget"]["spent"] = 9
+        code, out, err = self.invoke(json.dumps(self.policy), "--spent", "0", "--all-budgets",
+                                     "--minimum-effort", "medium")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((json.loads(out)["status"], json.loads(out)["effective_remaining_budget"]), ("manual", 1))
+
+    def test_all_budgets_report_named_unknown_and_overspent_scopes_even_for_free_models(self):
+        policy = {"budget": 3, "models": [pair("Free", "low", 0)],
+                  "project_budget": {"budget": 0, "spent": 1}, "period_budget": {"budget": 5, "spent": None}}
+        code, out, err = self.invoke(json.dumps(policy), "--spent", "unknown", "--all-budgets")
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual((result["status"], result["model"], result["cost"], result["effective_remaining_budget"]),
+                         ("manual", None, None, None))
+        self.assertEqual(result["budgets"]["task"]["remaining_budget"], None)
+        self.assertEqual(result["budgets"]["project"]["remaining_budget"], 0)
+        self.assertEqual(result["budgets"]["period"]["remaining_budget"], None)
+        for word in ("unknown", "task", "period", "exceeds", "project"):
+            self.assertIn(word, result["reason"].lower())
+
+        policy["period_budget"]["spent"] = 0
+        code, out, err = self.invoke(json.dumps(policy), "--spent", "0", "--all-budgets")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((json.loads(out)["status"], json.loads(out)["effective_remaining_budget"]), ("manual", 0))
+        policy["project_budget"]["spent"] = 0
+        code, out, err = self.invoke(json.dumps(policy), "--spent", "3", "--all-budgets")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((json.loads(out)["status"], json.loads(out)["cost"]), ("suggested", 0))
+
+    def test_scope_validation_is_opt_in_and_requires_explicit_spending(self):
+        malformed = (None, [], {}, {"budget": 2}, {"budget": True, "spent": None},
+                     {"budget": -1, "spent": 2}, {"budget": 2, "spent": False},
+                     {"budget": 2, "spent": -1}, {"budget": 2, "spent": 1.0},
+                     {"budget": 2, "spent": "unknown"}, {"budget": 2, "spent": None, "extra": 0})
+        base = json.dumps(self.policy)
+        for scope in ("project_budget", "period_budget"):
+            for bad in malformed:
+                with self.subTest(scope=scope, value=bad):
+                    policy = self.policy | {"project_budget": {"budget": 2, "spent": 0},
+                                            "period_budget": {"budget": 2, "spent": 0}, scope: bad}
+                    contents = json.dumps(policy)
+                    self.assertEqual(self.invoke(contents), self.invoke(base))
+                    self.assertEqual(self.invoke(contents, "--spent", "1"), self.invoke(base, "--spent", "1"))
+                    code, out, err = self.invoke(contents, "--spent", "unknown", "--all-budgets")
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn(scope, err)
+
+        with patch.object(Path, "read_text", side_effect=AssertionError):
+            for options in (("--all-budgets",), ("--all-budgets", "--all-budgets", "--spent", "1")):
+                code, out, err = self.invoke(base, *options)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("error:", err)
+
+    def test_all_budgets_text_shows_each_balance_without_inferred_estimate(self):
+        self.policy.update(project_budget={"budget": 10, "spent": 2}, period_budget={"budget": 8, "spent": None})
+        code, out, err = self.invoke(json.dumps(self.policy), "--spent", "2", "--all-budgets", "--format", "text")
+        self.assertEqual((code, err), (0, ""))
+        for sentence in (
+            "Task budget: 3; reported spent: 2; remaining budget: 1.",
+            "Project budget: 10; reported spent: 2; remaining budget: 8.",
+            "Period budget: 8; reported spent: unknown; remaining budget: unknown.",
+            "Effective remaining budget: unknown.",
+        ):
+            self.assertIn(sentence, out)
+        self.assertNotIn("estimated cost", out)
+        code, out, err = self.invoke(json.dumps(self.policy), "--help")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("--all-budgets", out)
