@@ -1,4 +1,4 @@
-"""Atomically reserve one task in a shared, caller-owned local directory."""
+"""Reserve or close one task slot in a shared, caller-owned local directory."""
 
 import argparse
 import json
@@ -16,7 +16,7 @@ from .plan import _SHA256, _identifier, _matches
 _STATE_NAME = "claims-v1.json"
 _TEMP_PREFIX = ".claims-v1-"
 _MAX_BYTES = 256 * 1024
-_MAX_CLAIMS = 1024
+_MAX_RECORDS = 1024
 
 
 def _is_reparse_point(info):
@@ -68,34 +68,62 @@ def _check_lock_path(path):
             raise ValueError("Invalid claims lock path.")
 
 
+def _record_count(claims, closed):
+    return len(claims) + sum(len(attempts) for attempts in closed.values())
+
+
+def _decode_claims(data):
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
+        raise ValueError("Invalid claims schema.")
+    version = data["schema_version"]
+    if version == 1 and data.keys() == {"schema_version", "claims"}:
+        closed = {}
+    elif version == 2 and data.keys() == {"schema_version", "claims", "closed"}:
+        closed = data["closed"]
+        if not isinstance(closed, dict) or not closed or any(
+            not _identifier(task) or not isinstance(attempts, dict) or not attempts
+            or any(not _identifier(attempt) or not _matches(_SHA256, revision)
+                   for attempt, revision in attempts.items())
+            for task, attempts in closed.items()
+        ):
+            raise ValueError("Invalid closed claims registry.")
+    else:
+        raise ValueError("Invalid claims schema.")
+
+    claims = data["claims"]
+    if not isinstance(claims, dict) or any(
+        not _identifier(task) or not isinstance(reservation, dict)
+        or reservation.keys() != {"input_revision", "attempt_id"}
+        or not _matches(_SHA256, reservation["input_revision"])
+        or not _identifier(reservation["attempt_id"])
+        or reservation["attempt_id"] in closed.get(task, {})
+        for task, reservation in claims.items()
+    ):
+        raise ValueError("Invalid active claims registry.")
+    if _record_count(claims, closed) > _MAX_RECORDS:
+        raise ValueError("Claims registry exceeds its record limit.")
+    return claims, closed
+
+
 def _read_claims(path):
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return {}
+        return {}, {}
     if not _regular_single_link(info):
         raise ValueError("Expected a regular claims file with a single link.")
     if os.name == "nt" and os.path.normcase(str(path.resolve(strict=True))) != os.path.normcase(str(path)):
         raise ValueError("Expected the canonical Windows claims file name.")
     data = decode_local_json(_read_local_bytes(str(path), _MAX_BYTES), max_depth=16)
-    if (not isinstance(data, dict) or data.keys() != {"schema_version", "claims"}
-            or type(data["schema_version"]) is not int or data["schema_version"] != 1):
-        raise ValueError("Invalid claims schema.")
-    claims = data["claims"]
-    if not isinstance(claims, dict) or len(claims) > _MAX_CLAIMS or any(
-        not _identifier(task) or not isinstance(reservation, dict)
-        or reservation.keys() != {"input_revision", "attempt_id"}
-        or not _matches(_SHA256, reservation["input_revision"])
-        or not _identifier(reservation["attempt_id"])
-        for task, reservation in claims.items()
-    ):
-        raise ValueError("Invalid claims registry.")
-    return claims
+    return _decode_claims(data)
 
 
-def _write_claims(path, claims):
-    data = (json.dumps({"schema_version": 1, "claims": claims}, sort_keys=True) + "\n").encode("utf-8")
-    if len(claims) > _MAX_CLAIMS or len(data) > _MAX_BYTES:
+def _write_claims(path, claims, closed):
+    document = {"schema_version": 1, "claims": claims}
+    if closed:
+        document.update(schema_version=2, closed=closed)
+    data = (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
+    if _record_count(claims, closed) > _MAX_RECORDS or len(data) > _MAX_BYTES:
         raise ValueError("Claims registry exceeds its size limit.")
     temporary = None
     try:
@@ -111,18 +139,37 @@ def _write_claims(path, claims):
             temporary.unlink(missing_ok=True)
 
 
-def _reserve(path, task_id, reservation):
+def _transition(claims, closed, task_id, reservation, *, closing):
+    attempt_id = reservation["attempt_id"]
+    revision = reservation["input_revision"]
+    closed_revision = closed.get(task_id, {}).get(attempt_id)
+    if closed_revision is not None:
+        # A late close replay never examines, much less removes, a newer claim.
+        return "already_closed" if closing and revision == closed_revision else "conflict"
+
+    existing = claims.get(task_id)
+    if closing:
+        if existing != reservation:
+            return "conflict"
+        del claims[task_id]
+        closed.setdefault(task_id, {})[attempt_id] = revision
+        return "closed"
+    if existing is not None:
+        return "already_reserved" if existing == reservation else "conflict"
+    claims[task_id] = reservation
+    return "reserved"
+
+
+def _change_claim(path, task_id, reservation, *, closing):
     _check_lock_path(path)
     # Derive the lock from the fixed filename in a resolved project directory.
     # It covers the whole read/decide/publish sequence, including first use.
     with history_lock(path, create_parents=False):
-        claims = _read_claims(path)
-        existing = claims.get(task_id)
-        if existing is not None:
-            return "already_reserved" if existing == reservation else "conflict"
-        claims[task_id] = reservation
-        _write_claims(path, claims)
-        return "reserved"
+        claims, closed = _read_claims(path)
+        status = _transition(claims, closed, task_id, reservation, closing=closing)
+        if status in ("reserved", "closed"):
+            _write_claims(path, claims, closed)
+        return status
 
 
 class _ClaimParser(argparse.ArgumentParser):
@@ -137,8 +184,14 @@ def claim_command(argv):
     parser.add_argument("--task-id", metavar="TASK", required=True, action="append")
     parser.add_argument("--input-revision", metavar="SHA256", required=True, action="append")
     parser.add_argument("--attempt-id", metavar="ATTEMPT", required=True, action="append")
+    parser.add_argument("--close", action="count", default=0,
+                        help="close this exact reservation, without cancelling any execution")
+    parser.add_argument("--confirm-stopped", action="count", default=0,
+                        help="assert that the attempt has already stopped; requires --close")
     args = parser.parse_args(argv)
-    if any(len(value) != 1 for value in vars(args).values()):
+    if args.close != args.confirm_stopped or args.close > 1:
+        parser.error("close needs exactly one confirmation")
+    if any(len(value) != 1 for value in (args.state_dir, args.task_id, args.input_revision, args.attempt_id)):
         parser.error("ambiguous claim arguments")
     task_id, revision, attempt_id = args.task_id[0], args.input_revision[0], args.attempt_id[0]
     if not (_identifier(task_id) and _matches(_SHA256, revision) and _identifier(attempt_id)):
@@ -146,7 +199,7 @@ def claim_command(argv):
     reservation = {"input_revision": revision, "attempt_id": attempt_id}
     try:
         directory = _state_directory(args.state_dir[0])
-        status = _reserve(directory / _STATE_NAME, task_id, reservation)
+        status = _change_claim(directory / _STATE_NAME, task_id, reservation, closing=bool(args.close))
     except (OSError, ValueError):
         print("project-controller: Invalid, unavailable or unwritable local claims registry.",
               file=sys.stderr)

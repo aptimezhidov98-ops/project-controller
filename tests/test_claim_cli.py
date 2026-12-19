@@ -17,9 +17,10 @@ STATE_FILE = "claims-v1.json"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def args(directory, task="A", revision=REV, attempt="first"):
-    return ["claim", "--state-dir", str(directory), "--task-id", task,
+def args(directory, task="A", revision=REV, attempt="first", close=False):
+    base = ["claim", "--state-dir", str(directory), "--task-id", task,
             "--input-revision", revision, "--attempt-id", attempt]
+    return base + ["--close", "--confirm-stopped"] if close else base
 
 
 def start_claim(directory, **override):
@@ -156,3 +157,102 @@ class ClaimCLITests(unittest.TestCase):
                 self.assertEqual((process.returncode, err), (0, b""))
                 self.assertEqual(json.loads(out)["status"], "reserved")
         self.assertEqual(set(json.loads(self.state.read_bytes())["claims"]), {"A", "B"})
+
+    def test_close_moves_exact_identity_and_prevents_reuse_or_late_release(self):
+        self.claim("reserved")
+        self.claim("reserved", task="B")
+        old = self.snapshot()
+        self.assertEqual(json.loads(old[0])["schema_version"], 1)
+        self.claim("conflict", close=True, revision=OTHER_REV)
+        self.claim("conflict", close=True, attempt="different")
+        self.assertEqual(self.snapshot(), old)
+
+        self.claim("closed", close=True)
+        self.assertEqual(json.loads(self.state.read_bytes()), {
+            "schema_version": 2,
+            "claims": {"B": {"attempt_id": "first", "input_revision": REV}},
+            "closed": {"A": {"first": REV}},
+        })
+        closed = self.snapshot()
+        self.claim("already_closed", close=True)
+        self.claim("conflict", close=True, revision=OTHER_REV)
+        self.claim("conflict")
+        self.claim("conflict", revision=OTHER_REV)
+        self.assertEqual(self.snapshot(), closed)
+
+        self.claim("reserved", revision=OTHER_REV, attempt="second")
+        newer = self.snapshot()
+        self.claim("already_closed", close=True)
+        self.claim("conflict", close=True, revision=OTHER_REV)
+        self.claim("already_reserved", revision=OTHER_REV, attempt="second")
+        self.assertEqual(self.snapshot(), newer)
+        self.claim("already_reserved", task="B")
+
+    def test_close_requires_two_distinct_flags_and_never_creates_missing_registry(self):
+        with patch("project_controller.claim._state_directory",
+                   side_effect=AssertionError("invalid confirmation must not access the filesystem")):
+            for opts in (["--close"], ["--confirm-stopped"],
+                         ["--close", "--close", "--confirm-stopped"],
+                         ["--close", "--confirm-stopped", "--confirm-stopped"]):
+                with self.subTest(opts=opts):
+                    code, out, err = run_cli(*args(self.directory), *opts)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertTrue(err)
+        self.claim("conflict", close=True)
+        self.assertFalse(self.state.exists())
+
+    def test_invalid_v2_closed_records_and_active_reuse_fail_closed(self):
+        live = {"attempt_id": "first", "input_revision": REV}
+        for data in (
+            {"schema_version": 2, "claims": {}},
+            {"schema_version": 2, "claims": {}, "closed": {}},
+            {"schema_version": 2, "claims": {}, "closed": {"A": {}}},
+            {"schema_version": 2, "claims": {}, "closed": {"A": {"first": "short"}}},
+            {"schema_version": 2, "claims": {}, "closed": {"A": {"bad id": REV}}},
+            {"schema_version": 2, "claims": {"A": live}, "closed": {"A": {"first": OTHER_REV}}},
+        ):
+            with self.subTest(data=data):
+                self.state.write_text(json.dumps(data), encoding="utf-8")
+                before = self.snapshot()
+                for close in (False, True):
+                    code, out, err = run_cli(*args(self.directory, close=close))
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertTrue(err)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_capacity_keeps_closed_records_but_still_allows_close_and_replay(self):
+        claims = {"A": {"attempt_id": "first", "input_revision": REV}}
+        archived = {f"attempt-{i}": REV for i in range(1023)}
+        original = {"schema_version": 2, "claims": claims, "closed": {"B": archived}}
+        self.state.write_text(json.dumps(original), encoding="utf-8")
+        before = self.snapshot()
+        code, out, err = run_cli(*args(self.directory, task="C"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err)
+        self.assertEqual(self.snapshot(), before)
+        self.claim("closed", close=True)
+        closed = self.snapshot()
+        self.claim("already_closed", close=True)
+        self.claim("conflict")
+        self.assertEqual(self.snapshot(), closed)
+        data = json.loads(closed[0])
+        self.assertEqual(data["claims"], {})
+        self.assertEqual(data["closed"], {"A": {"first": REV}, "B": archived})
+
+    def test_concurrent_close_is_recorded_once_across_cli_processes(self):
+        self.claim("reserved")
+        observed = []
+        with start_claim(self.directory, close=True) as first, \
+             start_claim(self.directory, close=True) as second:
+            for process in (first, second):
+                out, err = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, err), (0, b""))
+                observed.append(json.loads(out)["status"])
+        self.assertCountEqual(observed, ["closed", "already_closed"])
+        self.claim("reserved", attempt="new")
+        before = self.snapshot()
+        with start_claim(self.directory, close=True) as late:
+            out, err = late.communicate(timeout=10)
+        self.assertEqual((late.returncode, err), (0, b""))
+        self.assertEqual(json.loads(out)["status"], "already_closed")
+        self.assertEqual(self.snapshot(), before)
