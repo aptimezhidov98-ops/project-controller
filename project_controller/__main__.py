@@ -19,6 +19,7 @@ from .next_action import next_action
 from .plan import plan_command
 from .quality import quality_command
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
+from .resume import resume_command
 from .summary import summarize_runs
 from .text_output import format_text
 from .wait import wait_for_branch, wait_for_runs
@@ -84,6 +85,8 @@ def _parse_ci_arguments():
 
 
 def main():
+    if sys.argv[1:2] == ["resume"]:
+        return resume_command(sys.argv[2:])
     if sys.argv[1:2] == ["gate"]:
         return gate_command(sys.argv[2:])
     if sys.argv[1:2] == ["quality"]:
