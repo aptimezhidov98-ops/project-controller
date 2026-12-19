@@ -29,6 +29,31 @@ from .text_output import format_text
 from .wait import wait_for_branch, wait_for_runs
 
 
+def _parse_spent(value):
+    if value == "unknown":
+        return None
+    if value.isascii() and value.isdecimal() and len(value) <= 4300:
+        try:
+            return int(value)
+        except ValueError:
+            pass  # The runtime may be configured with a smaller integer limit.
+    raise argparse.ArgumentTypeError("expected non-negative ASCII digits or 'unknown'")
+
+
+def _recommendation_text(result):
+    tracked = "spent" in result
+    if result["status"] == "manual":
+        message = f"Manual selection (minimum effort {result['minimum_effort']}). {result['reason']}"
+    else:
+        label = "estimated cost" if tracked else "cost"
+        message = f"{result['model']} / {result['effort']} ({label} {result['cost']}). {result['reason']}"
+    if tracked:
+        spent = "unknown" if result["spent"] is None else result["spent"]
+        remaining = "unknown" if result["remaining_budget"] is None else result["remaining_budget"]
+        message += f" Total budget: {result['budget']}; reported spent: {spent}; remaining budget: {remaining}."
+    return message
+
+
 def recommend_command(argv):
     parser = argparse.ArgumentParser(
         prog="project_controller recommend", description="Suggest a model from a local policy."
@@ -37,10 +62,21 @@ def recommend_command(argv):
     parser.add_argument("--policy", type=Path, required=True, metavar="FILE")
     parser.add_argument("--minimum-effort", choices=EFFORT_ORDER)
     parser.add_argument("--format", choices=("json", "text"), default="json")
+    # Keep old argument diagnostics byte-identical unless help or this option
+    # was explicitly requested. In particular, --s is not an implicit opt-in.
+    if any(arg in ("-h", "--help", "--spent") or arg.startswith("--spent=") for arg in argv):
+        parser.add_argument("--spent", metavar="N|unknown", action="append", type=_parse_spent,
+                            help="report spending already incurred for this task")
     args = parser.parse_args(argv)
+    spent = getattr(args, "spent", None)
+    if spent is not None and len(spent) != 1:
+        parser.error("--spent may be given only once")
     try:
         policy = unambiguous_loads(args.policy.read_text(encoding="utf-8-sig"), reject_constants=True)
-        result = recommend(args.task, policy, args.minimum_effort)
+        if spent is None:
+            result = recommend(args.task, policy, args.minimum_effort)
+        else:
+            result = recommend(args.task, policy, args.minimum_effort, spent=spent[0])
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
@@ -49,10 +85,8 @@ def recommend_command(argv):
         return 1
     if args.format == "json":
         print(json.dumps(result, indent=2))
-    elif result["status"] == "manual":
-        print(f"Manual selection (minimum effort {result['minimum_effort']}). {result['reason']}")
     else:
-        print(f"{result['model']} / {result['effort']} (cost {result['cost']}). {result['reason']}")
+        print(_recommendation_text(result))
     return 0
 
 

@@ -76,7 +76,10 @@ class RecommendationTests(unittest.TestCase):
             argv = ["project_controller", "recommend", "routine", "--policy", str(path), *options]
             with patch("sys.argv", argv), redirect_stdout(io.StringIO()) as output, \
                     redirect_stderr(io.StringIO()) as error:
-                status = main()
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
         return status, output.getvalue(), error.getvalue()
 
     def test_cli_json_and_manual_text(self):
@@ -92,3 +95,74 @@ class RecommendationTests(unittest.TestCase):
         status, output, error = self.invoke("{")
         self.assertEqual((status, output), (1, ""))
         self.assertIn("project-controller:", error)
+
+    def test_spent_preserves_total_and_has_an_inclusive_remaining_boundary(self):
+        for spent, remaining, model, cost in (
+            (0, 3, "Sol", 2), (1, 2, "Sol", 2), (2, 1, None, None),
+        ):
+            with self.subTest(spent=spent):
+                code, out, err = self.invoke(json.dumps(self.policy), "--minimum-effort", "medium",
+                                             "--spent", str(spent))
+                self.assertEqual((code, err), (0, ""))
+                result = json.loads(out)
+                self.assertEqual((result["budget"], result["spent"], result["remaining_budget"]), (3, spent, remaining))
+                self.assertEqual((result["model"], result["cost"]), (model, cost))
+
+    def test_over_budget_never_suggests_even_free_model_and_unknown_is_not_zero(self):
+        policy = json.dumps({"budget": 3, "models": [pair("Free", "low", 0)]})
+        for spent, balance, expected_cost in (("3", 0, 0), ("4", 0, None), ("unknown", None, None)):
+            with self.subTest(spent=spent):
+                code, out, err = self.invoke(policy, "--spent", spent)
+                self.assertEqual((code, err), (0, ""))
+                result = json.loads(out)
+                self.assertEqual((result["budget"], result["remaining_budget"], result["cost"]),
+                                 (3, balance, expected_cost))
+                self.assertEqual(result["spent"], None if spent == "unknown" else int(spent))
+                if expected_cost is None:
+                    self.assertEqual((result["status"], result["model"], result["effort"]), ("manual", None, None))
+                if spent == "unknown":
+                    self.assertIn("unknown", result["reason"].lower())
+
+    def test_invalid_or_duplicate_spent_is_a_usage_error_before_policy_read(self):
+        for options in (
+            ("--spent", "-1"), ("--spent", "-0"), ("--spent", "+1"), ("--spent", "2.0"),
+            ("--spent", " 2"), ("--spent", "２"), ("--spent", "1_0"), ("--spent", "Unknown"),
+            ("--spent", ""), ("--spent", "9" * 5000), ("--spent",), ("--spent", "1", "--spent", "1"),
+        ):
+            with self.subTest(options=options), patch.object(Path, "read_text", side_effect=AssertionError):
+                code, out, err = self.invoke("not a policy", *options)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("error:", err)
+
+    def test_unknown_still_validates_complete_policy_and_shows_only_reported_values(self):
+        code, out, err = self.invoke('{"budget":3,"models":[{"model":"bad"}]}', "--spent", "unknown")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("model pair", err)
+        policy = json.dumps(self.policy)
+        code, out, err = self.invoke(policy, "--format", "text", "--spent", "unknown")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Total budget: 3; reported spent: unknown; remaining budget: unknown.", out)
+        self.assertNotIn("estimated cost", out)
+        code, out, err = self.invoke(policy, "--format", "text", "--spent", "2")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Luna / low (estimated cost 1)", out)
+        self.assertIn("Total budget: 3; reported spent: 2; remaining budget: 1.", out)
+
+    def test_spent_requires_exact_integer_or_unknown_and_is_discoverable(self):
+        for invalid in (False, True, 1.0, -1, "1", "unknown"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                recommend("routine", self.policy, spent=invalid)
+        code, out, err = self.invoke(json.dumps(self.policy), "--help")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("--spent", out)
+
+    def test_no_spent_preserves_output_bytes(self):
+        policy = json.dumps(self.policy)
+        reason = "Lowest configured cost among available pairs meeting the minimum effort and budget."
+        code, json_out, err = self.invoke(policy)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json_out, json.dumps({
+            "task": "routine", "minimum_effort": "low", "budget": 3, "status": "suggested",
+            "model": "Luna", "effort": "low", "cost": 1, "reason": reason,
+        }, indent=2) + "\n")
+        self.assertEqual(self.invoke(policy, "--format", "text"), (0, f"Luna / low (cost 1). {reason}\n", ""))
