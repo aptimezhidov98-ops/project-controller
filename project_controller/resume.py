@@ -56,18 +56,19 @@ def _index(document, *, checkpoint):
 
 def _conflicting_observations(observed):
     heads_by_target = defaultdict(set)
-    attempts_by_run = defaultdict(set)
+    evidence_by_run = defaultdict(set)
     groups = {}
     # All observations are evidence, including IDs absent from the checkpoint.
-    # GitHub repositories differing only by case identify the same target here.
+    # A GitHub run belongs to its repository, even when linked to several PRs.
     for key, row in observed.items():
-        target = (row["repository"].lower(), row["pull_request"])
-        run = (*target, row["head_sha"], row["run_id"])
+        repo = row["repository"].lower()
+        target = (repo, row["pull_request"])
+        run = (repo, row["run_id"])
         heads_by_target[target].add(row["head_sha"])
-        attempts_by_run[run].add(row["run_attempt"])
+        evidence_by_run[run].add((row["head_sha"], row["run_attempt"]))
         groups[key] = (target, run)
     return {key for key, (target, run) in groups.items()
-            if len(heads_by_target[target]) > 1 or len(attempts_by_run[run]) > 1}
+            if len(heads_by_target[target]) > 1 or len(evidence_by_run[run]) > 1}
 
 
 def _evidence(saved, observed, *, conflicting):

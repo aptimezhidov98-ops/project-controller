@@ -212,3 +212,35 @@ class ResumeTests(unittest.TestCase):
                          envelope(row("A", "unverified", "conflicting_observation", "recheck"),
                                   row("B", "unverified", "missing_observation", "recheck"),
                                   row("C", "unverified", "target_mismatch", "recheck")))
+
+    def test_run_conflict_across_prs_blocks_only_matching_run_and_dependencies(self):
+        checkpoint = envelope(saved("A", completed=True), dict(saved("B", "A"), pull_request=8, run_id=12),
+                              dict(saved("C"), repository="other/demo", head_sha="c" * 40, run_attempt=3),
+                              dict(saved("D"), pull_request=9, run_id=13, head_sha="d" * 40, run_attempt=4),
+                              dict(saved("E"), pull_request=11, repository="Example/Demo"))
+        original = [seen("A"), seen("B", pull_request=8, run_id=12),
+                    seen("C", repository="other/demo", head_sha="c" * 40, run_attempt=3),
+                    seen("D", pull_request=9, run_id=13, head_sha="d" * 40, run_attempt=4),
+                    seen("E", pull_request=11, repository="Example/Demo")]
+        unrelated = [row("C", "matched", None, "ready"), row("D", "matched", None, "ready")]
+        expected = envelope(row("A", "unverified", "conflicting_observation", "completed"),
+                            row("B", "matched", None, "blocked"), *unrelated,
+                            row("E", "unverified", "conflicting_observation", "recheck"))
+        for contradictory in ({"head_sha": "f" * 40}, {"run_attempt": 2}):
+            extra = seen("extra", repository="EXAMPLE/demo", pull_request=10, **contradictory)
+            for items in ([*original, extra], [extra, *reversed(original)]):
+                with self.subTest(contradictory=contradictory, first=items[0]["id"]):
+                    self.assertEqual(self.report(checkpoint, envelope(*items)), expected)
+
+    def test_consistent_run_evidence_across_prs_allows_replay_without_changing_target_matching(self):
+        checkpoint = envelope(saved("A", completed=True), dict(saved("B", "A"), pull_request=8),
+                              dict(saved("C"), pull_request=9, repository="Example/Demo"))
+        initial = [seen("A"), seen("B", pull_request=8), seen("C", pull_request=9)]
+        repeat = [*reversed(initial), seen("extra1", repository="Example/Demo", pull_request=10),
+                  seen("extra2", repository="Example/Demo", pull_request=10)]
+        before = self.run_resume(checkpoint, envelope(*initial))
+        self.assertEqual((before[0], before[2]), (0, ""))
+        self.assertEqual(json.loads(before[1]),
+                         envelope(row("A", "matched", None, "completed"), row("B", "matched", None, "ready"),
+                                  row("C", "unverified", "target_mismatch", "recheck")))
+        self.assertEqual(self.run_resume(checkpoint, envelope(*repeat)), before)
