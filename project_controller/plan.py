@@ -19,6 +19,8 @@ _TREE = re.compile(r"[0-9a-f]{40}")
 _DEFINITION = {"id", "goal", "criteria", "role", "inputs", "depends_on", "scope", "constraints"}
 _PINS = {"input_revision", "assignment_id", "artifact_sha256", "tree"}
 _DECISIONS = ("reviewed", "accepted", "changes_requested")
+_DRAFT_MAX_BYTES = 8192
+_DRAFT_FIELDS = ("id", "role", "goal", "criteria", "scope", "constraints")
 
 
 class PlanError(ValueError):
@@ -223,6 +225,38 @@ def _coordination(row):
     return {"action": "recheck", "reason": "plan_state_unverified"}
 
 
+def _compact_json(value):
+    # Keeping ASCII escapes makes these exact UTF-8 bytes independent of the
+    # terminal encoding; a reader of the JSON still gets the original Unicode.
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+
+def _manual_draft(document, plan_report, task_id, expected_revision):
+    report = {"schema_version": 1, "status": "not_prepared", "task": task_id,
+              "authorization": "not_evaluated", "reason": "task_not_found", "draft": None}
+    row = next((item for item in plan_report["tasks"] if item["id"] == task_id), None)
+    if row is None:
+        return report
+    advice = _coordination(row)
+    if advice["action"] != "prepare":
+        return {**report, "reason": advice["reason"]}
+    if row["input_revision"] != expected_revision:
+        return {**report, "reason": "input_revision_mismatch"}
+
+    task = next(item for item in document["tasks"] if item["id"] == task_id)
+    if row["stage"] != "ready" or {"assignment_id", "result", "review"} & task.keys():
+        return {**report, "reason": "plan_state_unverified"}
+    copy_text = (task["goal"], *task["criteria"], *task["scope"], *task["constraints"])
+    if not all(text.isprintable() for text in copy_text):
+        return {**report, "reason": "unsafe_copy_content"}
+
+    draft = {"project": document["project"], **{key: task[key] for key in _DRAFT_FIELDS},
+             "input_revision": row["input_revision"]}
+    if len(_compact_json(draft).encode("utf-8")) > _DRAFT_MAX_BYTES:
+        return {**report, "reason": "draft_too_large"}
+    return {**report, "status": "prepared", "reason": "local_plan_for_manual_copy", "draft": draft}
+
+
 class _PlanParser(argparse.ArgumentParser):
     def error(self, message):
         super().error("Invalid plan arguments; see plan --help.")
@@ -234,13 +268,28 @@ def plan_command(argv):
     parser.add_argument("--file", metavar="PATH", required=True, action="append")
     # Keep the existing help and error usage unchanged for ordinary plan calls.
     parser.add_argument("--coordination", action="count", default=0, help=argparse.SUPPRESS)
+    draft_flags = ("--draft-task", "--input-revision")
+    if any(arg.partition("=")[0] in draft_flags for arg in argv):
+        parser.add_argument("--draft-task", metavar="ID", action="append",
+                            help="prepare text for manually copying one ready task")
+        parser.add_argument("--input-revision", metavar="SHA256", action="append",
+                            help="expected input revision for the selected draft task")
     args = parser.parse_args(argv)
     if len(args.file) != 1:
         parser.error("ambiguous plan path")
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
+    draft_tasks = getattr(args, "draft_task", None)
+    revisions = getattr(args, "input_revision", None)
+    if (draft_tasks is not None or revisions is not None) and (
+        args.coordination or draft_tasks is None or revisions is None
+        or len(draft_tasks) != 1 or len(revisions) != 1
+        or not _identifier(draft_tasks[0]) or not _matches(_SHA256, revisions[0])
+    ):
+        parser.error("draft requires one task and revision, without coordination")
     try:
-        report = inspect_plan(_read_plan(args.file[0]))
+        document = _read_plan(args.file[0])
+        report = inspect_plan(document)
     except PlanError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
@@ -250,6 +299,10 @@ def plan_command(argv):
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
+    if draft_tasks is not None:
+        draft_report = _manual_draft(document, report, draft_tasks[0], revisions[0])
+        print(_compact_json(draft_report))
+        return 0 if draft_report["status"] == "prepared" else 4
     if args.coordination:
         for row in report["tasks"]:
             row["coordination"] = _coordination(row)
