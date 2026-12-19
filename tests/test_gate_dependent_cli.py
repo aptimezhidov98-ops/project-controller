@@ -48,6 +48,49 @@ class GateDependentCLITests(unittest.TestCase):
         self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.case.paths.values()}, original)
         self.assertEqual(set(self.case.directory.iterdir()), set(original))
 
+    def test_planning_advice_never_replaces_same_snapshot_quality_evidence(self):
+        plan = self.case.paths["plan"]
+        self.case.plan["tasks"].append(task("independent"))
+        expected_pin = self.case.write_plan()
+        self.case.flags["--reviewed-plan-sha256"] = expected_pin
+
+        def advice():
+            code, out, err = run_cli("plan", "--file", plan, "--coordination")
+            self.assertEqual((code, err), (0, ""))
+            return {row["id"]: row for row in json.loads(out)["tasks"]}
+
+        immutability = plan.read_bytes(), plan.stat().st_mtime_ns
+        original = advice()
+        self.assertEqual(original[gates.TASK]["coordination"],
+                         {"action": "none", "reason": "accepted_in_plan"})
+        for key in ("dependent", "independent"):
+            self.assertEqual(original[key]["coordination"],
+                             {"action": "prepare", "reason": "planning_only"})
+
+        code, out, err = self.case.invoke(extra=("--with-dependents",))
+        self.assertEqual((code, err), (3, ""))
+        report = json.loads(out)
+        self.assertEqual(report["reviewed_plan_sha256"], expected_pin)
+        self.assertEqual(report["verdict"], "blocked")
+        self.assertEqual(report["dependency_impact"], {
+            "scope": "evaluated_task_only", "status": "stop",
+            "affected_task_ids": ["dependent"],
+        })
+        self.assertEqual((plan.read_bytes(), plan.stat().st_mtime_ns), immutability)
+
+        # A change in the independent task does not invalidate A's revision,
+        # but the old gate observation does not describe the new whole plan.
+        self.case.plan["tasks"][-1]["scope"] = ["different.py"]
+        self.assertNotEqual(self.case.write_plan(), expected_pin)
+        changed = advice()
+        self.assertEqual(changed[gates.TASK], original[gates.TASK])
+        self.assertEqual(changed["dependent"], original["dependent"])
+        self.assertNotEqual(changed["independent"]["input_revision"],
+                            original["independent"]["input_revision"])
+        code, out, err = self.case.invoke(extra=("--with-dependents",))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("does not match its SHA-256 pin", err)
+
     def test_invalid_flag_combinations_cannot_read_the_plan(self):
         invalid = (
             ("--with-dependents", "--with-dependents"),
