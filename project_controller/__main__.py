@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from .activity import activity_command
+from .claim import claim_command
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
 from .dispatch import dispatch_command
@@ -127,6 +128,8 @@ def _collect_ci_report(args, *, strict_evidence):
 
 
 def main():
+    if sys.argv[1:2] == ["claim"]:
+        return claim_command(sys.argv[2:])
     if sys.argv[1:2] == ["journal"]:
         return journal_command(sys.argv[2:])
     if sys.argv[1:2] == ["dispatch"]:
