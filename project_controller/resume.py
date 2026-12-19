@@ -1,0 +1,116 @@
+"""Compare two local resume snapshots; never run or authorize a task."""
+
+import argparse
+import json
+import sys
+
+from .draft import _REPOSITORY
+from .github import positive_integer
+from .plan import (
+    _SHA256,
+    _TREE,
+    MAX_ENTRIES,
+    MAX_TASKS,
+    _evaluation_order,
+    _identifier,
+    _matches,
+    _read_plan,
+)
+
+_ENVELOPE = {"schema_version", "project", "tasks"}
+_TARGET = ("repository", "pull_request")
+_REVISION = ("head_sha", "run_id", "run_attempt", "input_revision")
+_OBSERVATION = {"id", *_TARGET, *_REVISION}
+_CHECKPOINT = _OBSERVATION | {"completed", "depends_on"}
+
+
+def _index(document, *, checkpoint):
+    if (not isinstance(document, dict) or document.keys() != _ENVELOPE
+            or type(document["schema_version"]) is not int or document["schema_version"] != 1
+            or not _identifier(document["project"]) or not isinstance(document["tasks"], list)
+            or len(document["tasks"]) > MAX_TASKS):
+        raise ValueError("Invalid resume envelope.")
+
+    indexed = {}
+    fields = _CHECKPOINT if checkpoint else _OBSERVATION
+    for row in document["tasks"]:
+        if not isinstance(row, dict) or row.keys() != fields:
+            raise ValueError("Invalid resume task fields.")
+        key, repo = row["id"], row["repository"]
+        if (not _identifier(key) or key in indexed
+                or not _matches(_REPOSITORY, repo) or len(repo) > 128
+                or repo.split("/")[1] in (".", "..")
+                or not all(positive_integer(row[field]) for field in ("pull_request", "run_id", "run_attempt"))
+                or not _matches(_TREE, row["head_sha"]) or not _matches(_SHA256, row["input_revision"])):
+            raise ValueError("Invalid resume task identity.")
+        if checkpoint:
+            deps = row["depends_on"]
+            if (type(row["completed"]) is not bool or not isinstance(deps, list)
+                    or len(deps) > MAX_ENTRIES or not all(map(_identifier, deps))
+                    or len(deps) != len(set(deps))):
+                raise ValueError("Invalid checkpoint task state.")
+        indexed[key] = row
+    return indexed
+
+
+def _evidence(saved, observed):
+    if observed is None:
+        return "unverified", "missing_observation"
+    if any(saved[field] != observed[field] for field in _TARGET):
+        return "unverified", "target_mismatch"
+    if any(saved[field] != observed[field] for field in _REVISION):
+        return "stale", "evidence_changed"
+    return "matched", None
+
+
+def inspect_resume(checkpoint, observation):
+    saved = _index(checkpoint, checkpoint=True)
+    observed = _index(observation, checkpoint=False)
+    if checkpoint["project"] != observation["project"]:
+        raise ValueError("Resume projects differ.")
+
+    rows = []
+    verified_chain = set()
+    for key in _evaluation_order(saved):
+        task = saved[key]
+        evidence, reason = _evidence(task, observed.get(key))
+        deps_verified = all(dep in verified_chain for dep in task["depends_on"])
+        if task["completed"]:
+            disposition = "completed"
+            # Preserve the recorded completion, but do not unblock descendants
+            # unless the whole completed chain has matching evidence.
+            if deps_verified and evidence == "matched":
+                verified_chain.add(key)
+        elif evidence != "matched":
+            disposition = "recheck"
+        else:
+            disposition = "ready" if deps_verified else "blocked"
+        rows.append({"id": key, "evidence": evidence, "reason": reason, "disposition": disposition})
+
+    return {"schema_version": 1, "project": checkpoint["project"],
+            "tasks": sorted(rows, key=lambda row: row["id"])}
+
+
+class _ResumeParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("Invalid resume arguments; see resume --help.")
+
+
+def resume_command(argv):
+    parser = _ResumeParser(prog="project_controller resume", allow_abbrev=False,
+                           description="Compare two local snapshots without executing any task.")
+    parser.add_argument("--checkpoint", required=True, action="append", metavar="FILE")
+    parser.add_argument("--observation", required=True, action="append", metavar="FILE")
+    try:
+        args = parser.parse_args(argv)
+        if len(args.checkpoint) != 1 or len(args.observation) != 1:
+            parser.error("ambiguous path")
+        report = inspect_resume(_read_plan(args.checkpoint[0]), _read_plan(args.observation[0]))
+        print(json.dumps(report, indent=2))
+    except (OSError, ValueError):
+        print("project-controller: Invalid or unreadable local resume input.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    return 0
