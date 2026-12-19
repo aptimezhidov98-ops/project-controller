@@ -6,7 +6,7 @@ import json
 import re
 import sys
 
-from .json_input import unambiguous_loads
+from .json_input import LocalJSONDepthError, decode_local_json
 from .local_file import _LocalFileError, _read_local_bytes
 
 MAX_BYTES = 256 * 1024
@@ -25,25 +25,12 @@ class PlanError(ValueError):
     """The snapshot does not match the supported plan contract."""
 
 
-def _check_depth(data):
-    depth = 0
-    in_string = escaped = False
-    for byte in data:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif byte == ord("\\"):
-                escaped = True
-            elif byte == ord('"'):
-                in_string = False
-        elif byte == ord('"'):
-            in_string = True
-        elif byte in b"[{":
-            depth += 1
-            if depth > MAX_DEPTH:
-                raise PlanError("Plan JSON nesting exceeds the limit.")
-        elif byte in b"]}":
-            depth -= 1
+def _decode_snapshot(data):
+    try:
+        return decode_local_json(data, max_depth=MAX_DEPTH)
+    except LocalJSONDepthError as error:
+        # Plan and gate expose this legacy diagnostic; quality masks it.
+        raise PlanError("Plan JSON nesting exceeds the limit.") from error
 
 
 _PLAN_READ_ERRORS = {
@@ -62,8 +49,7 @@ def _read_plan(path, *, expected_sha256=None):
         raise PlanError(_PLAN_READ_ERRORS[error.reason]) from error
     if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
         raise PlanError("Plan file does not match its SHA-256 pin.")
-    _check_depth(data)
-    return unambiguous_loads(data.decode("utf-8-sig"), reject_constants=True)
+    return _decode_snapshot(data)
 
 
 def _require(condition):

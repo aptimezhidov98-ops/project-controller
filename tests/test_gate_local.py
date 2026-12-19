@@ -33,13 +33,14 @@ class GateLocalTests(unittest.TestCase):
         self.paths["plan"].write_bytes(snapshot)
         return sha(snapshot)
 
-    def fixture(self, candidate=CLEAR, *, scope=None):
-        for name, value in (("original", ORIGINAL), ("policy", raw(POLICY)), ("candidate", candidate)):
+    def fixture(self, candidate=CLEAR, *, scope=None, policy=None):
+        policy = raw(POLICY) if policy is None else policy
+        for name, value in (("original", ORIGINAL), ("policy", policy), ("candidate", candidate)):
             self.paths[name].write_bytes(value)
         self.task = {"id": TASK, "scope": [FILE] if scope is None else scope,
                      "role": "engineer", "assignment_id": "job", "goal": "PRIVATE task goal",
                      "criteria": ["PRIVATE criterion"], "constraints": [], "depends_on": [],
-                     "inputs": {"quality_policy": sha(raw(POLICY)), "quality_original": sha(ORIGINAL),
+                     "inputs": {"quality_policy": sha(policy), "quality_original": sha(ORIGINAL),
                                 "reported_tests": "passed"}}
         self.plan = {"schema_version": 1, "project": "demo", "tasks": [self.task]}
         self.write_plan()
@@ -61,6 +62,10 @@ class GateLocalTests(unittest.TestCase):
         obs = run_cli("gate", *(v for pair in flags.items() for v in pair), *extra)
         return obs
 
+    def invoke_quality(self):
+        quality_flags = {k: v for k, v in self.flags.items() if k not in ("--reviewed-plan-sha256", "--tree")}
+        return run_cli("quality", *(v for pair in quality_flags.items() for v in pair))
+
     def assert_report(self, obs, code, verdict, review, quality):
         actual, out, err = obs
         self.assertEqual(actual, code, err)
@@ -76,8 +81,7 @@ class GateLocalTests(unittest.TestCase):
         })
         self.assertEqual(quality_report["verdict"], quality)
         # Reuse the public quality contract as a compatibility check, not as the gate oracle.
-        quality_flags = {k: v for k, v in self.flags.items() if k not in ("--reviewed-plan-sha256", "--tree")}
-        _, quality_out, quality_err = run_cli("quality", *(v for pair in quality_flags.items() for v in pair))
+        _, quality_out, quality_err = self.invoke_quality()
         self.assertEqual(quality_err, "")
         self.assertEqual(quality_report, json.loads(quality_out))
 
@@ -250,6 +254,30 @@ class GateLocalTests(unittest.TestCase):
         value = b"#" * (64 * 1024 + 1)
         self.fixture(value)
         self.assert_invalid(self.invoke())
+
+    def test_pinned_policy_depth_boundary_keeps_each_commands_error(self):
+        # A quoted bracket, escaped quote and backslash must not count as JSON structure.
+        leaf = raw('quote" backslash\\ ' + "[{" * 70)
+        for depth, quality, gate in (
+            (64, "Invalid v1 quality policy.", "Invalid v1 quality policy."),
+            (65, "Invalid or unreadable local quality input.", "Plan JSON nesting exceeds the limit."),
+        ):
+            with self.subTest(depth=depth):
+                self.fixture(policy=b"[" * depth + leaf + b"]" * depth)
+                self.assertEqual(self.invoke_quality(), (1, "", f"project-controller: {quality}\n"))
+                self.assertEqual(self.guarded(["plan", "policy"]), (1, "", f"project-controller: {gate}\n"))
+
+    def test_wrong_pins_are_reported_before_malformed_or_overdeep_json(self):
+        for invalid in (b'{"unfinished":', b"[" * 65 + b"null" + b"]" * 65):
+            with self.subTest(size=len(invalid)):
+                self.fixture()
+                self.paths["policy"].write_bytes(invalid)
+                mismatch = (1, "", "project-controller: Evidence file does not match its SHA-256 pin.\n")
+                self.assertEqual(self.invoke_quality(), mismatch)
+                self.assertEqual(self.guarded(["plan", "policy"]), mismatch)
+                self.paths["plan"].write_bytes(invalid)
+                self.assertEqual(self.guarded(["plan"]),
+                                 (1, "", "project-controller: Plan file does not match its SHA-256 pin.\n"))
 
     def test_missing_evidence_and_unavailable_current_input_are_not_scoped_reports(self):
         self.fixture()
