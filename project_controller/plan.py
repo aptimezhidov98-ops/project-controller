@@ -198,6 +198,31 @@ def inspect_plan(value):
     return {"schema_version": 1, "tasks": [rows[key] for key in sorted(rows)]}
 
 
+def _coordination(row):
+    """Derive preparation advice, not dispatch authority, from one plan row."""
+    issues = {issue["code"] for issue in row["issues"]}
+    for reason in ("stale_result", "unknown_input", "review_mismatch"):
+        if reason in issues:
+            return {"action": "recheck", "reason": reason}
+    if row["result_status"] == "unverified":
+        return {"action": "recheck", "reason": "result_unverified"}
+
+    stage = row["stage"]
+    if stage == "ready" and not issues:
+        return {"action": "prepare", "reason": "planning_only"}
+    if stage == "blocked" and "dependency_unaccepted" in issues:
+        return {"action": "wait", "reason": "dependency_unaccepted"}
+    if stage == "accepted":
+        return {"action": "none", "reason": "accepted_in_plan"}
+    if stage == "assigned":
+        return {"action": "recheck", "reason": "dispatch_unconfirmed"}
+    if stage in ("produced", "reviewed"):
+        return {"action": "recheck", "reason": "acceptance_unconfirmed"}
+    if stage == "changes_requested":
+        return {"action": "recheck", "reason": "changes_requested"}
+    return {"action": "recheck", "reason": "plan_state_unverified"}
+
+
 class _PlanParser(argparse.ArgumentParser):
     def error(self, message):
         super().error("Invalid plan arguments; see plan --help.")
@@ -207,9 +232,13 @@ def plan_command(argv):
     parser = _PlanParser(prog="project_controller plan", allow_abbrev=False,
                          description="Inspect a local plan snapshot without executing or saving anything.")
     parser.add_argument("--file", metavar="PATH", required=True, action="append")
+    # Keep the existing help and error usage unchanged for ordinary plan calls.
+    parser.add_argument("--coordination", action="count", default=0, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if len(args.file) != 1:
         parser.error("ambiguous plan path")
+    if args.coordination > 1:
+        parser.error("ambiguous coordination flag")
     try:
         report = inspect_plan(_read_plan(args.file[0]))
     except PlanError as error:
@@ -221,5 +250,8 @@ def plan_command(argv):
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
+    if args.coordination:
+        for row in report["tasks"]:
+            row["coordination"] = _coordination(row)
     print(json.dumps(report, indent=2))
     return 0
