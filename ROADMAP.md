@@ -107,7 +107,9 @@ python -B -m project_controller aptimezhidov98-ops/project-controller 17 --diagn
 python -B -m project_controller aptimezhidov98-ops/project-controller --branch main --sha a97e35b568c3096606b12677e104e26b628480cb --next-action
 ```
 
-CLI вернул код `0`, `summary: passed` и [Tests №50483901301, попытка 1](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50483901301). Независимая сверка с GitHub подтвердила SHA, ветку, событие `push`, ссылку и успешный результат. В этом же CI из чистых копий прошли запуск справки и тесты на Linux с Python 3.10/3.12 и в PowerShell с Python 3.12; это не живой вызов GitHub из PowerShell. На момент сверки открытых PR не было. Свежую проверку PR проведём на следующем рабочем PR; предыдущая живая сверка и локальная проверка сбоя указаны выше.
+CLI вернул код `0`, `summary: passed` и [Tests №50483901301, попытка 1](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50483901301). Независимая сверка с GitHub подтвердила SHA, ветку, событие `push`, ссылку и успешный результат. В этом же CI из чистых копий прошли запуск справки и тесты на Linux с Python 3.10/3.12 и в PowerShell с Python 3.12; это не живой вызов GitHub из PowerShell.
+
+**Сверка открытого PR 19 декабря.** В той же среде команда `python -B -m project_controller aptimezhidov98-ops/project-controller 70 --diagnose --next-action` вернула код `0` и `summary: passed` для SHA `f47323a02644a34b9e485834652a744c0914562f`. GitHub подтвердил событие `pull_request`, SHA, результат и ссылку [Tests №50484471300, попытка 1](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50484471300). Отдельный вызов с `--wait --timeout 55` до завершения того же запуска вернул `pending/timeout`; это не подтверждение успеха. Сценарий сбоя проверен локально, живой вызов GitHub из PowerShell не проверялся. Эта сверка не означает публикацию релиза.
 
 ## Архитектура и границы изменений
 
