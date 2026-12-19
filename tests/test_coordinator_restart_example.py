@@ -132,3 +132,42 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(review["reason"], "gate_not_verified")
         self.assertNotIn("verified", review["observed_facts"])
         self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
+
+    def test_reassignment_recovers_exact_retirement_without_another_close_or_submit(self):
+        self.invoke(0, "submit", "A")
+        self.invoke(0, "complete", "A")
+        first = self.invoke(0, "review", "A")
+        claim = [sys.executable, "-B", "-m", "project_controller", "claim", "--state-dir",
+                 str(self.directory / "claims"), "--task-id", "A", "--input-revision",
+                 first["revision"], "--attempt-id", first["attempt"]]
+        retirement = subprocess.run([*claim, "--close", "--confirm-stopped"], cwd=EXAMPLE.parents[1],
+                                    capture_output=True, check=False, timeout=15)
+        self.assertEqual((retirement.returncode, retirement.stderr), (0, b""))
+        self.assertEqual(json.loads(retirement.stdout)["status"], "closed")
+
+        state = self.directory / "claims" / "claims-v1.json"
+        plan = self.directory / "plan.json"
+        closed = state.read_bytes(), state.stat().st_mtime_ns
+        old_plan = plan.read_bytes(), plan.stat().st_mtime_ns
+        self.assertEqual(self.invoke(3, "submit", "A")["submissions"], 1)
+        self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
+
+        self.fake_sql("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
+                      ("contradiction", "A", "b" * 64, first["attempt"], "accepted", None))
+        blocked = self.invoke(4, "reassign", "A")
+        self.assertEqual((blocked["reason"], blocked["submissions"]), ("contradictory_receipts", 1))
+        self.assertEqual((plan.read_bytes(), plan.stat().st_mtime_ns), old_plan)
+        self.fake_sql("DELETE FROM receipts WHERE id = ?", ("contradiction",))
+
+        recovered = self.invoke(0, "reassign", "A")
+        self.assertEqual((recovered["status"], recovered["attempt"], recovered["submissions"]),
+                         ("reassigned", "A-2", 1))
+        self.assertNotEqual(recovered["revision"], first["revision"])
+        self.assertEqual((state.read_bytes(), state.stat().st_mtime_ns), closed)
+        fresh_plan = plan.read_bytes(), plan.stat().st_mtime_ns
+        retry = self.invoke(3, "reassign", "A")
+        self.assertEqual((retry["attempt"], retry["reason"], retry["submissions"]),
+                         ("A-2", "claim_not_active", 1))
+        self.assertEqual((plan.read_bytes(), plan.stat().st_mtime_ns), fresh_plan)
+        self.assertEqual((state.read_bytes(), state.stat().st_mtime_ns), closed)
+        self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
