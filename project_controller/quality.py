@@ -9,9 +9,8 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .json_input import unambiguous_loads
 from .local_file import _LocalFileError, _read_local_bytes
-from .plan import _check_depth, _read_plan, inspect_plan
+from .plan import _decode_snapshot, _read_plan, inspect_plan
 from .python_imports import collect_imports
 
 MAX_POLICY_BYTES = 16 * 1024
@@ -64,8 +63,7 @@ def _read_pinned(path, expected, limit):
 
 def _read_rule(path, expected):
     data = _read_pinned(path, expected, MAX_POLICY_BYTES)
-    _check_depth(data)
-    policy = unambiguous_loads(data.decode("utf-8-sig"), reject_constants=True)
+    policy = _decode_snapshot(data)
     if (not isinstance(policy, dict) or set(policy) != {"schema_version", "rule"}
             or type(policy["schema_version"]) is not int or policy["schema_version"] != 1):
         raise QualityError("Invalid v1 quality policy.")
