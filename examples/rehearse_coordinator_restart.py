@@ -18,6 +18,10 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _UNKNOWN, _BLOCKED, _INTERRUPTED = 4, 3, 75
 
 
+class PlanPinMismatch(ValueError):
+    """The expected plan digest and the observed bytes no longer agree."""
+
+
 @contextmanager
 def _db(path, *, create=False):
     mode = "rwc" if create else "rw"
@@ -93,8 +97,10 @@ class Fixture:
         data = self.plan.read_bytes()
         with _db(self.ledger) as db:
             row = db.execute("SELECT sha FROM pin WHERE id=1").fetchone()
+        if row is None or not isinstance(row[0], str) or not _SHA256.fullmatch(row[0]):
+            raise ValueError("Missing or invalid fixture plan pin.")
         if row != (_sha(data),):
-            raise ValueError("Untrusted or changed fixture plan.")
+            raise PlanPinMismatch
         return json.loads(data), row[0]
 
     def rows(self):
@@ -306,10 +312,14 @@ def main():
                 interruptions.add_argument(flag, action="store_true")
     args = parser.parse_args()
     directory = args.directory.resolve(strict=False)
+    fixture = Fixture(directory)
     try:
         if not directory.is_dir():
             raise ValueError("Use an existing, private directory.")
-        code, report = _run(Fixture(directory), args)
+        code, report = _run(fixture, args)
+    except PlanPinMismatch:
+        code = _UNKNOWN
+        report = fixture.report(None, "unknown", "plan_pin_mismatch", "reconcile_plan_manually")
     except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError, KeyError):
         code = 1
         report = {"status": "invalid", "reason": "unavailable_or_invalid_fixture",
