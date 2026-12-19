@@ -8,6 +8,7 @@ from pathlib import Path
 from .activity import activity_command
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
+from .dispatch import dispatch_command
 from .draft import draft_command
 from .gate import gate_command
 from .github import (
@@ -125,6 +126,8 @@ def _collect_ci_report(args, *, strict_evidence):
 
 
 def main():
+    if sys.argv[1:2] == ["dispatch"]:
+        return dispatch_command(sys.argv[2:])
     if sys.argv[1:2] == ["activity"]:
         return activity_command(sys.argv[2:])
     if sys.argv[1:2] == ["resume"]:
