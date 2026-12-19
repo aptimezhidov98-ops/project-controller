@@ -1,12 +1,13 @@
 """Public contract for a read-only dispatch evidence report; never permission to act."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_plan_local import run_cli
+from test_plan_local import run_cli, task
 
 TARGET = {"task_id": "build", "input_revision": "a" * 64, "attempt_id": "try-3"}
 
@@ -99,6 +100,69 @@ class DispatchLocalTests(unittest.TestCase):
         self.assertReport(snapshot(*old, current_sent, *unbound), "sent", "check_receipt")
         current_claim = event("v3", "result_verified", result_sha256="1" * 64)
         self.assertReport(snapshot(current_claim, *old, *unbound), "unknown", "reconcile_status")
+
+    def test_plan_pins_dispatch_scope_but_dispatch_never_changes_plan_acceptance(self):
+        a, b, d = task("A"), task("B", "A"), task("D")
+        a["assignment_id"] = "assignment-1"
+        plan = {"schema_version": 1, "project": "demo", "tasks": [a, b, d]}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        plan_file = Path(directory.name) / "plan.json"
+
+        def inspect_plan(*, update=True):
+            if update:
+                plan_file.write_text(json.dumps(plan), encoding="utf-8")
+            code, out, err = run_cli("plan", "--file", plan_file)
+            self.assertEqual((code, err), (0, ""))
+            return {row["id"]: row for row in json.loads(out)["tasks"]}
+
+        def target_from(row, attempt_id):
+            return {"task_id": row["id"], "input_revision": row["input_revision"],
+                    "attempt_id": attempt_id}
+
+        assigned = inspect_plan()
+        self.assertEqual([assigned[key]["stage"] for key in ("A", "B", "D")],
+                         ["assigned", "blocked", "ready"])
+        # These attempt IDs come from the simulated transfer log, not the plan.
+        original = target_from(assigned["A"], "transport-1")
+        self.assertReport(snapshot(target=original), "unknown", "reconcile_status")
+        not_sent = event("n1", "not_sent", **original)
+        self.assertReport(snapshot(not_sent, target=original), "not_sent", "prepare_dispatch")
+        received = event("r1", "result_received", result_sha256="1" * 64, **original)
+        verified = dict(received, event_id="v1", kind="result_verified")
+        # Give a rewrite a different mtime even on a coarse-grained filesystem.
+        os.utime(plan_file, (1_700_000_000, 1_700_000_000))
+        before_bytes = plan_file.read_bytes()
+        before_mtime = plan_file.stat().st_mtime_ns
+        before_files = set(plan_file.parent.iterdir())
+        self.assertReport(snapshot(received, verified, target=original),
+                          "result_verified", "record_verification")
+        self.assertEqual(plan_file.read_bytes(), before_bytes)
+        self.assertEqual(plan_file.stat().st_mtime_ns, before_mtime)
+        self.assertEqual(set(plan_file.parent.iterdir()), before_files)
+        self.assertEqual(inspect_plan(update=False), assigned)
+
+        a["assignment_id"] = "assignment-2"
+        reassigned = inspect_plan()
+        self.assertEqual(reassigned["D"], assigned["D"])
+        self.assertNotEqual(reassigned["A"]["input_revision"], original["input_revision"])
+        # Keep the old attempt pin here to isolate the effect of the changed revision.
+        new_revision = target_from(reassigned["A"], original["attempt_id"])
+        self.assertReport(snapshot(received, verified, target=new_revision),
+                          "unknown", "reconcile_status")
+
+        a["assignment_id"] = "assignment-1"
+        restored = inspect_plan()
+        self.assertEqual(restored, assigned)
+        current = target_from(restored["A"], "transport-3")
+        # Even with identical plan pins, the old result doesn't belong to the new attempt.
+        self.assertReport(snapshot(received, verified, target=current),
+                          "unknown", "reconcile_status")
+        sent = event("s3", "sent", **current)
+        self.assertReport(snapshot(received, verified, sent, target=current), "sent", "check_receipt")
+        self.assertEqual(inspect_plan(update=False), restored)
+        invented = target_from(restored["A"], a["assignment_id"])
+        self.assertReport(snapshot(received, verified, target=invented), "unknown", "reconcile_status")
 
     def test_contradictions_touching_target_are_unknown_in_both_arrival_orders(self):
         received = event("r", "result_received", result_sha256="1" * 64)
