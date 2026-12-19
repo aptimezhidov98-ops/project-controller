@@ -7,6 +7,10 @@ from threading import Thread
 from .beginner_check import CheckView, check, parse_public_link
 
 _PRODUCT = "Project Controller"
+_WINDOWS_V_KEY = 0x56
+_TK_CONTROL = 0x04
+# Tk reports Shift and Alt separately on Windows; AltGr can also set Control.
+_TK_OTHER_MODIFIERS = 0x01 | 0x08 | 0x10000 | 0x20000
 _UNCONFIRMED = CheckView(
     "Не удалось подтвердить",
     "Проверка не завершилась. Попробуйте снова. Это не означает, что сборка сломана.",
@@ -18,6 +22,23 @@ def link_from_clipboard(read_text):
     """Read once on explicit paste, then use the same local link validation."""
     text = read_text()
     return text.strip() if isinstance(text, str) and parse_public_link(text) is not None else None
+
+
+def bind_paste(entry, paste, *, windows):
+    """Make Windows Ctrl+V independent of the character in the active layout."""
+    entry.bind("<<Paste>>", paste)
+    if not windows:
+        entry.bind("<Control-v>", paste)
+        return
+
+    def control_key(event):
+        # Tk's Windows KeyPress keycode contains the Win32 virtual key.
+        if (event.keycode == _WINDOWS_V_KEY
+                and event.state & (_TK_CONTROL | _TK_OTHER_MODIFIERS) == _TK_CONTROL):
+            return paste(event)
+        return None
+
+    entry.bind("<Control-KeyPress>", control_key)
 
 
 class ScreenRequest:
@@ -183,8 +204,7 @@ def _show_window(tk, ttk):
     details_button.configure(command=toggle_details)
     paste_button.configure(command=paste)
     button.configure(command=start)
-    entry.bind("<<Paste>>", paste)
-    entry.bind("<Control-v>", paste)
+    bind_paste(entry, paste, windows=sys.platform == "win32")
     entry.bind("<Return>", start)
     entry.focus_set()
     root.mainloop()

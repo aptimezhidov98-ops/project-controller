@@ -7,12 +7,35 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from project_controller.beginner_check import CheckView
-from project_controller.beginner_screen import ScreenRequest, link_from_clipboard
+from project_controller.beginner_screen import (
+    ScreenRequest,
+    bind_paste,
+    link_from_clipboard,
+)
 
 
 class BeginnerScreenTests(unittest.TestCase):
+    def test_windows_paste_uses_virtual_key_not_layout_and_does_not_consume_other_keys(self):
+        handlers = {}
+        calls = []
+
+        def paste(event):
+            calls.append(event)
+            return "break"
+
+        bind_paste(SimpleNamespace(bind=handlers.__setitem__), paste, windows=True)
+        handler = handlers["<Control-KeyPress>"]
+        for symbol in ("v", "Cyrillic_em", "??"):
+            event = SimpleNamespace(keycode=0x56, state=0x04, keysym=symbol)
+            self.assertEqual(handler(event), "break")
+        for keycode, state in ((0x41, 0x04), (0x56, 0), (0x56, 0x05), (0x56, 0x20004)):
+            self.assertIsNone(handler(SimpleNamespace(keycode=keycode, state=state)))
+        self.assertEqual(len(calls), 3)
+        self.assertIs(handlers["<<Paste>>"], paste)
+
     def test_paste_reads_only_once_and_only_returns_supported_links(self):
         calls = []
 
