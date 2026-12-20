@@ -11,6 +11,7 @@ from typing import TypedDict
 from .admission import CheckFiles, read_quality_manifest
 from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
+from .diff_module_calls import compare_module_calls
 from .diff_test_loss import compare_tests, is_test_path
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
@@ -25,6 +26,7 @@ _EVIDENCE_FLAGS = ("reviewed-plan", "reviewed-plan-sha256", "required-quality", 
 _ADVISORY_FLAGS = {
     "compare-complexity": "report advisory Python function branch counts across both commits",
     "compare-duplicates": "report new exact function-body repeats in the changed Python files",
+    "compare-module-calls": "report newly present standalone Python module-body calls",
     "compare-tests": "report removed conventional Python test definitions at their old locations",
 }
 
@@ -305,7 +307,8 @@ def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: l
     duplicates = "compare-duplicates" in advisories
     test_changes = [change for change in changes if change.status != "added" and is_test_path(change.path)]
     selected = changes if complexity or duplicates else test_changes
-    files = read_function_diffs(repository, selected, with_body=duplicates)
+    functions_requested = complexity or duplicates or "compare-tests" in advisories
+    files = read_function_diffs(repository, selected, with_body=duplicates) if functions_requested else []
     if complexity:
         report["complexity"] = compare_complexity(files)
     if duplicates:
@@ -313,3 +316,5 @@ def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: l
     if "compare-tests" in advisories:
         paths = {change.path for change in test_changes}
         report["test_comparison"] = compare_tests([file for file in files if file.path in paths])
+    if "compare-module-calls" in advisories:
+        report["module_calls"] = compare_module_calls(repository, changes)
