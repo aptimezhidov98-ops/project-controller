@@ -22,6 +22,7 @@ from .github import (
 )
 from .handoff import format_handoff
 from .history import capture_baseline, compare_and_save
+from .history_attempts import ATTEMPT_CONFLICT, ATTEMPT_EVIDENCE_ERROR, ATTEMPT_UNKNOWN
 from .journal import journal_command
 from .json_input import unambiguous_loads
 from .next_action import next_action
@@ -179,11 +180,19 @@ def _collect_ci_report(args, *, strict_evidence):
         if result["summary"] == "passed":
             result["summary"] = "inconclusive"
     if args.history is not None:
-        result["comparison"] = (
-            {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
-            if unverified else compare_and_save(args.history, result, baseline=history_baseline)
-        )
+        unverified = _compare_history(args.history, result, history_baseline, unverified)
     return result, unverified
+
+
+def _compare_history(path, result, baseline, rate_limited):
+    if rate_limited:
+        result["comparison"] = {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
+        return True
+    result["comparison"] = compare_and_save(path, result, baseline=baseline)
+    unverified = result["comparison"].get("reason") in (ATTEMPT_UNKNOWN, ATTEMPT_CONFLICT, ATTEMPT_EVIDENCE_ERROR)
+    if unverified and result["summary"] == "passed":
+        result["summary"] = "inconclusive"
+    return unverified
 
 
 def _run_budget_reserve(argv: list[str]) -> int:

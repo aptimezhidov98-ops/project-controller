@@ -112,7 +112,10 @@ class WaitAttemptFreshnessTests(unittest.TestCase):
                     code, out = self.invoke([[row(3, "failure")], [row(3)], [row(3)]],
                                             target=target, fmt=fmt, history=history, budget=9)
                     self.assertEqual(code, 3)
-                    self.assertFalse(list(Path(history).glob("*.json")))
+                    quarantine, = Path(history).glob("*.json")
+                    saved = json.loads(quarantine.read_bytes())
+                    self.assertEqual(saved["version"], 2)
+                    self.assertNotIn("workflow_runs", saved)
                     if fmt == "json":
                         self.assertEqual((out["summary"], out["wait_reason"], out["next_action"]["kind"]),
                                          ("failed", "attempt_conflict", "recheck"))

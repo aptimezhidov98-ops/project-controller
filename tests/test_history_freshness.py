@@ -82,7 +82,8 @@ class HistoryFreshnessTests(unittest.TestCase):
             ("unknown to known", [run(10, None)], [run(10, 2)]),
         ):
             with self.subTest(case=label):
-                check_transition(self, before, after, "changed")
+                expected = "not_saved" if label == "known to unknown" else "changed"
+                check_transition(self, before, after, expected)
 
     def test_current_and_stale_baseline_are_different_contracts(self):
         before = [run(10, 3), run(20, 1, "in_progress", None)]
@@ -92,7 +93,8 @@ class HistoryFreshnessTests(unittest.TestCase):
             ("advance plus unknown attempt", [run(10, 4), run(20, None)], HEAD),
         ):
             with self.subTest(case=label):
-                check_transition(self, before, after, "changed", sha=sha)
+                expected = "not_saved" if label == "advance plus unknown attempt" else "changed"
+                check_transition(self, before, after, expected, sha=sha)
                 check_transition(self, before, after, "not_saved", sha=sha, stale=True)
         for stale in (False, True):
             with self.subTest(case="unambiguous advances", stale=stale):

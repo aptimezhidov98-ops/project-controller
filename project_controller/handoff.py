@@ -4,7 +4,7 @@ import re
 from collections import Counter
 
 from .github import positive_integer
-from .history import ATTEMPT_REGRESSION, ATTEMPT_REGRESSION_DETAIL
+from .history_attempts import ATTEMPT_DETAILS
 from .summary import summarize_runs
 
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
@@ -143,8 +143,11 @@ def format_handoff(report):
     limited = (report.get("wait_reason") == "rate_limited"
                or report.get("freshness", {}).get("status") == "unverified")
     lines.append(_verification(report, limited))
-    if report.get("comparison", {}).get("reason") == ATTEMPT_REGRESSION:
-        lines.append(f"History not saved. {ATTEMPT_REGRESSION_DETAIL}")
+    reason = report.get("comparison", {}).get("reason")
+    detail = ATTEMPT_DETAILS.get(reason)
+    if detail is not None:
+        label = "History not saved." if reason == "attempt_regression" else "History outcome not updated."
+        lines.append(f"{label} {detail}")
     action = report["next_action"]
     lines.extend(_handoff_location(action, repository, target_id))
     message = ("Recheck after GitHub's retry delay or rate limit reset." if limited
