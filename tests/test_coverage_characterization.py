@@ -162,3 +162,22 @@ class CoverageCharacterizationTests(unittest.TestCase):
             self.assertEqual(drift, (1, "", expected))
             self.assertEqual(list(Path(history).iterdir()), [marker])
             self.assertEqual(marker.read_bytes(), b"untouched")
+
+    def test_complete_evidence_does_not_read_check_suites(self):
+        result = self.invoke([
+            (RULES, rules(("Build", None))),
+            (PROTECTION, {"checks": [{"context": "Build", "app_id": -1}]}),
+            (CHECKS, {"total_count": 1, "check_runs": [check("Build", 37, run_id=14)]}),
+            (STATUS, [{"id": 31, "context": "build"}]),
+            (BRANCH, branch()[0]),
+        ])
+        code, out, err = result
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["coverage"], {
+            "status": "complete",
+            "requirements": [{
+                "context": "Build", "app_id": None, "sources": ["branch_protection", "rulesets"],
+                "status": "observed", "observed_as": ["check_run", "commit_status"],
+            }],
+            "issues": {},
+        })

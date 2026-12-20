@@ -19,6 +19,8 @@ from .github import (
 
 _RequirementStatus = Literal["observed", "unknown", "missing"]
 _ObservationKind = Literal["check_run", "commit_status"]
+_RequirementSources = defaultdict[tuple[str, int | None], set[str]]
+_CoverageStatus = Literal["unknown", "missing", "complete"]
 
 
 class _CoverageRequirement(TypedDict):
@@ -30,8 +32,8 @@ class _CoverageRequirement(TypedDict):
 
 
 def collect_pages(path, read, *, items_key=None, overlap_key=None):
-    records = []
-    seen = set()
+    records: list[dict[str, object]] = []
+    seen: set[str] = set()
     total = None
     for page in range(1, 11):
         data, has_next = read(path, {"per_page": 100, "page": page})
@@ -88,7 +90,7 @@ def add_requirements(requirements, entries, app_field, source):
 
 
 def ruleset_requirements(path, read):
-    requirements = defaultdict(set)
+    requirements: _RequirementSources = defaultdict(set)
     has_required_workflows = False
     for rule in collect_pages(path, read, overlap_key=_rule_overlap_key):
         rule_type = rule.get("type")
@@ -107,7 +109,7 @@ def protection_requirements(path, read):
     data, _ = read(path)
     if not isinstance(data, dict) or not {"contexts", "checks"}.intersection(data):
         raise GitHubError("Invalid GitHub branch protection response.")
-    requirements = defaultdict(set)
+    requirements: _RequirementSources = defaultdict(set)
     checks = data.get("checks", [])
     add_requirements(requirements, checks, "app_id", "branch_protection")
     contexts = data.get("contexts", [])
@@ -245,17 +247,11 @@ def _provisional_rows(
     return rows, app_identity_unknown
 
 
-def branch_coverage(repository, branch, sha, read=read_public_github):
-    read = StopReadsAfterRateLimit.wrap(read)
-    repo_path = f"repos/{repository}"
-    encoded_branch = quote(branch, safe="")
-    branch_path = f"{repo_path}/branches/{encoded_branch}"
-    commit_path = f"{repo_path}/commits/{sha}"
-    issues = {}
-    requirements = defaultdict(set)
-
+def _collect_requirements(rules_path: str, protection_path: str, read,
+                          issues: dict[str, str]) -> tuple[_RequirementSources, set[str]]:
+    requirements: _RequirementSources = defaultdict(set)
     try:
-        active, has_workflows = ruleset_requirements(f"{repo_path}/rules/branches/{encoded_branch}", read)
+        active, has_workflows = ruleset_requirements(rules_path, read)
         for key, sources in active.items():
             requirements[key].update(sources)
         if has_workflows:
@@ -263,10 +259,9 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
     except GitHubError as error:
         issues["rulesets"] = str(error)
 
-    unresolved = set()
+    unresolved: set[str] = set()
     try:
-        protection, unresolved = protection_requirements(
-            f"{branch_path}/protection/required_status_checks", read)
+        protection, unresolved = protection_requirements(protection_path, read)
         for key, sources in protection.items():
             requirements[key].update(sources)
         if unresolved:
@@ -274,7 +269,11 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
                 "GitHub did not identify apps for some classic branch protection contexts.")
     except GitHubError as error:
         issues["branch_protection"] = str(error)
+    return requirements, unresolved
 
+
+def _collect_observations(commit_path: str, sha: str, read, issues: dict[str, str]
+                          ) -> tuple[Mapping[str, AbstractSet[int | None]], set[int], AbstractSet[str]]:
     try:
         checks, run_suite_ids = observed_checks(f"{commit_path}/check-runs", sha, read)
     except GitHubError as error:
@@ -285,6 +284,49 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
     except GitHubError as error:
         statuses = set()
         issues["commit_statuses"] = str(error)
+    return checks, run_suite_ids, statuses
+
+
+def _invalidate_absences(rows: list[_CoverageRequirement]) -> None:
+    for row in rows:
+        if row["status"] == "missing":
+            row["status"] = "unknown"
+
+
+def _verify_suite_scope(rows: list[_CoverageRequirement], commit_path: str, sha: str,
+                        checks: Mapping[str, AbstractSet[int | None]], run_suite_ids: set[int],
+                        read, issues: dict[str, str]) -> None:
+    if not any(row["status"] == "missing" for row in rows):
+        return
+    try:
+        require_complete_check_suite_scope(
+            f"{commit_path}/check-suites", sha, read,
+            has_check_runs=bool(checks), run_suite_ids=run_suite_ids)
+    except GitHubError as error:
+        issues["check_runs_scope"] = str(error)
+        _invalidate_absences(rows)
+
+
+def _coverage_status(rows: list[_CoverageRequirement], issues: Mapping[str, str]) -> _CoverageStatus:
+    statuses = {row["status"] for row in rows}
+    if issues or "unknown" in statuses:
+        return "unknown"
+    return "missing" if "missing" in statuses else "complete"
+
+
+def branch_coverage(repository: str, branch: str, sha: str, read=read_public_github):
+    """Report scoped coverage after checking the branch still points to this commit."""
+    read = StopReadsAfterRateLimit.wrap(read)
+    repo_path = f"repos/{repository}"
+    encoded_branch = quote(branch, safe="")
+    branch_path = f"{repo_path}/branches/{encoded_branch}"
+    commit_path = f"{repo_path}/commits/{sha}"
+    issues: dict[str, str] = {}
+
+    requirements, unresolved = _collect_requirements(
+        f"{repo_path}/rules/branches/{encoded_branch}",
+        f"{branch_path}/protection/required_status_checks", read, issues)
+    checks, run_suite_ids, statuses = _collect_observations(commit_path, sha, read, issues)
 
     evidence_complete = "check_runs" not in issues and "commit_statuses" not in issues
     rows, app_identity_unknown = _provisional_rows(
@@ -292,29 +334,12 @@ def branch_coverage(repository, branch, sha, read=read_public_github):
     if app_identity_unknown:
         issues["app_identity"] = "The app identity of some matching observations is unknown."
 
-    if any(row["status"] == "missing" for row in rows):
-        try:
-            require_complete_check_suite_scope(
-                f"{commit_path}/check-suites", sha, read,
-                has_check_runs=bool(checks), run_suite_ids=run_suite_ids)
-        except GitHubError as error:
-            issues["check_runs_scope"] = str(error)
-            for row in rows:
-                if row["status"] == "missing":
-                    row["status"] = "unknown"
-
+    _verify_suite_scope(rows, commit_path, sha, checks, run_suite_ids, read, issues)
     try:
         require_branch_head(branch_path, branch, sha, read)
     except RateLimited as error:
         # Keep SHA-bound observations, but do not claim current coverage.
         issues["branch_head"] = str(error)
-        for row in rows:
-            if row["status"] == "missing":
-                row["status"] = "unknown"
-    if issues or any(row["status"] == "unknown" for row in rows):
-        status = "unknown"
-    elif any(row["status"] == "missing" for row in rows):
-        status = "missing"
-    else:
-        status = "complete"
-    return {"status": status, "requirements": rows, "issues": issues}
+        _invalidate_absences(rows)
+
+    return {"status": _coverage_status(rows, issues), "requirements": rows, "issues": issues}
