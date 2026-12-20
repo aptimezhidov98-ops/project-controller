@@ -31,7 +31,8 @@ class CheckFiles(TypedDict):
 _CHECK_FIELDS = {"label", "policy", "original", "candidate"}
 
 
-def _manifest(path: str, expected: str, project: str) -> dict[str, CheckFiles | None]:
+def read_quality_manifest(path: str, expected: str, project: str) -> dict[str, CheckFiles | None]:
+    """Read the exact reviewed manifest shared by local quality checks."""
     raw = read_local_bytes(path, MAX_BYTES, expected_sha256=expected)
     document = decode_local_json(raw, max_depth=MAX_DEPTH)
     if (not isinstance(document, dict) or set(document) != {"schema_version", "project", "tasks"}
@@ -101,7 +102,7 @@ def evaluate_admission(document: dict, plan_report: dict, task_id: str,
     if task_id not in tasks:
         return recheck(task_id, "task_not_found")
     try:
-        checks = _manifest(manifest, manifest_pin, document["project"])
+        checks = read_quality_manifest(manifest, manifest_pin, document["project"])
     except (OSError, ValueError):
         return recheck(task_id, "quality_manifest_unconfirmed")
     if checks.keys() - tasks.keys():

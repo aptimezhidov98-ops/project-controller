@@ -9,6 +9,7 @@ from .activity import activity_command
 from .claim import claim_command
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
+from .diff_coverage import diff_coverage_command
 from .dispatch import dispatch_command
 from .draft import draft_command
 from .gate import gate_command
@@ -186,6 +187,7 @@ def _collect_ci_report(args, *, strict_evidence):
 _LOCAL_COMMANDS = {
     "activity": activity_command,
     "claim": claim_command,
+    "diff-coverage": diff_coverage_command,
     "dispatch": dispatch_command,
     "draft": draft_command,
     "gate": gate_command,

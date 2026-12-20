@@ -1,0 +1,189 @@
+"""Read a bounded change inventory from two exact commits in a local Git repository."""
+
+import os
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as ReaderTimeout
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+from typing import Literal
+
+from .local_file import validate_local_path
+
+MAX_CHANGES = 256
+_OUTPUT_BYTES = 192 * 1024
+_TIMEOUT_SECONDS = 8
+_TOTAL_SECONDS = 25
+_MAX_PATH_BYTES = 512
+_OID = re.compile(r"[0-9a-f]{40}")
+_MODES = {"000000", "100644", "100755", "120000", "160000"}
+_ZERO = "0" * 40
+_Status = Literal["added", "modified", "deleted", "type_changed"]
+_STATUS: dict[str, _Status] = {
+    "A": "added", "M": "modified", "D": "deleted", "T": "type_changed",
+}
+
+
+class InventoryError(ValueError):
+    """The local comparison cannot provide a complete, trustworthy inventory."""
+
+
+@dataclass(frozen=True)
+class ChangedPath:
+    path: str
+    status: _Status
+    base_mode: str
+    result_mode: str
+    base_blob: str
+    result_blob: str
+
+    @property
+    def supports_file_review(self) -> bool:
+        return (self.status == "modified" and self.base_mode == self.result_mode
+                and self.result_mode in {"100644", "100755"} and self.path.endswith(".py"))
+
+
+def exact_oid(value: str) -> bool:
+    return _OID.fullmatch(value) is not None and value != _ZERO
+
+
+def _find_git(root: Path) -> str:
+    name = "git.exe" if os.name == "nt" else "git"
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        executable = (directory / name).resolve()
+        if (executable.is_relative_to(root) or executable.parent == Path.cwd()
+                or not executable.is_file() or not os.access(executable, os.X_OK)):
+            continue
+        return str(executable)
+    raise InventoryError("An installed Git executable is required outside the selected repository.")
+
+
+def _environment() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    return {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+
+
+def _run_git(executable: str, root: Path, args: tuple[str, ...], limit: int, deadline: float) -> bytes:
+    command = [executable, "--no-pager", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", *args]
+    with subprocess.Popen(command, cwd=root, env=_environment(), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        stream = process.stdout
+        if stream is None:
+            raise InventoryError("Cannot read local Git output.")
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            pending = reader.submit(stream.read, limit + 1)
+            try:
+                output = pending.result(timeout=max(0, deadline - monotonic()))
+                if len(output) > limit:
+                    raise InventoryError("Local Git output exceeds the comparison limit.")
+                if process.wait(timeout=max(0, deadline - monotonic())) != 0:
+                    raise InventoryError("Local Git could not read the pinned objects.")
+            except (ReaderTimeout, subprocess.TimeoutExpired) as error:
+                raise InventoryError("Local Git did not finish within the comparison deadline.") from error
+            finally:
+                # Close a producer that timed out or hit the cap before joining its reader.
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        return output
+
+
+class LocalGit:
+    """Only fixed read-only plumbing commands, never repository hooks or filters."""
+
+    def __init__(self, path: str) -> None:
+        validate_local_path(path)
+        try:
+            self.root = Path(path).resolve(strict=True)
+            validate_local_path(str(self.root))
+            self.executable = _find_git(self.root)
+        except RuntimeError as error:
+            raise InventoryError("Cannot resolve the selected local repository.") from error
+        self.deadline = monotonic() + _TOTAL_SECONDS
+        self._check_root()
+
+    def _check_root(self) -> None:
+        if not self.root.is_dir():
+            raise InventoryError("Select the root of an existing local Git repository.")
+        bare = self._read(("rev-parse", "--is-bare-repository"), 16).strip()
+        if bare not in (b"true", b"false"):
+            raise InventoryError("Local Git returned an invalid repository type.")
+        query = "--absolute-git-dir" if bare == b"true" else "--show-toplevel"
+        path = self._read(("rev-parse", query), 4096).rstrip(b"\r\n").decode("utf-8")
+        try:
+            expected_root = Path(path).resolve(strict=True)
+        except RuntimeError as error:
+            raise InventoryError("Cannot resolve the selected local repository.") from error
+        if expected_root != self.root:
+            raise InventoryError("Select the root of an existing local Git repository.")
+
+    def tree(self, commit: str) -> str:
+        if not exact_oid(commit):
+            raise InventoryError("Expected complete 40-character commit IDs.")
+        if self._read(("cat-file", "-t", commit), 16).strip() != b"commit":
+            raise InventoryError("Expected a Git commit, not a tree or tag.")
+        tree = self._read(("rev-parse", "--verify", f"{commit}^{{tree}}"), 48).strip().decode("ascii")
+        if not exact_oid(tree):
+            raise InventoryError("Cannot determine the exact Git tree.")
+        return tree
+
+    def changes(self, base: str, result: str) -> list[ChangedPath]:
+        output = self._read(("diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-commit-id",
+                             "--no-renames", "--no-ext-diff", "--no-textconv",
+                             "--ignore-submodules=none", base, result, "--"), _OUTPUT_BYTES)
+        return _parse_changes(output)
+
+    def blob(self, oid: str, limit: int) -> bytes:
+        if not exact_oid(oid):
+            raise InventoryError("Expected a complete blob ID.")
+        return self._read(("cat-file", "blob", oid), limit)
+
+    def _read(self, args: tuple[str, ...], limit: int) -> bytes:
+        now = monotonic()
+        if now >= self.deadline:
+            raise InventoryError("Local Git comparison deadline exceeded.")
+        return _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS))
+
+
+def _parse_change(metadata: bytes, raw_path: bytes) -> ChangedPath:
+    fields = metadata.decode("ascii").removeprefix(":").split(" ")
+    if not metadata.startswith(b":") or len(fields) != 5:
+        raise InventoryError("Malformed local Git change record.")
+    base_mode, result_mode, base_oid, result_oid, raw_status = fields
+    status = _STATUS.get(raw_status)
+    if status is None or any(mode not in _MODES for mode in (base_mode, result_mode)):
+        raise InventoryError("Unsupported local Git change record.")
+    if not _valid_objects(status, base_mode, result_mode, base_oid, result_oid):
+        raise InventoryError("Invalid local Git object identity.")
+    path = raw_path.decode("utf-8")
+    if len(raw_path) > _MAX_PATH_BYTES or not path.isprintable():
+        raise InventoryError("A changed path cannot be represented safely.")
+    return ChangedPath(path, status, base_mode, result_mode, base_oid, result_oid)
+
+
+def _valid_objects(status: _Status, base_mode: str, result_mode: str, base: str, result: str) -> bool:
+    if status == "added":
+        return base_mode == "000000" and base == _ZERO and result_mode != "000000" and exact_oid(result)
+    if status == "deleted":
+        return result_mode == "000000" and result == _ZERO and base_mode != "000000" and exact_oid(base)
+    return "000000" not in (base_mode, result_mode) and exact_oid(base) and exact_oid(result)
+
+
+def _parse_changes(output: bytes) -> list[ChangedPath]:
+    if not output:
+        return []
+    parts = output.split(b"\0")
+    count, remainder = divmod(len(parts) - 1, 2)
+    if parts[-1] or remainder or count > MAX_CHANGES:
+        raise InventoryError("Local Git changes are malformed or exceed 256 paths.")
+    changes = [_parse_change(head, path) for head, path in zip(parts[:-1:2], parts[1::2])]
+    if len({item.path for item in changes}) != count:
+        raise InventoryError("Local Git reported duplicate changed paths.")
+    return sorted(changes, key=lambda item: item.path)
