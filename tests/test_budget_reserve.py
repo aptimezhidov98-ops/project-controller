@@ -98,6 +98,55 @@ class BudgetReserveTests(unittest.TestCase):
         self.assertEqual(self.report(0, attempt="two", units=10)["remaining"],
                          {"task": 15, "project": 15, "period": 15})
 
+    def interrupt_reservation_process(self, boundary):
+        script = """
+import os
+import sys
+import project_controller.budget_ledger as ledger
+
+def stop_before_commit(db, request, balances):
+    original_persist(db, request, balances)
+    changed = db.execute("SELECT remaining FROM budgets WHERE kind='period'").fetchone()
+    if changed != (15,):
+        raise AssertionError("Did not reach the uncommitted balance")
+    os._exit(73)
+
+original_persist = ledger._persist
+request = ledger.Reservation("demo", "A", "dec", "two", 10, (
+    ledger.Budget("task", "demo", "A", 70),
+    ledger.Budget("project", "demo", "", 70),
+    ledger.Budget("period", "", "dec", 70),
+))
+if sys.argv[2] == "before_commit":
+    ledger._persist = stop_before_commit
+receipt = ledger.reserve_locally(sys.argv[1], request)
+if receipt["status"] != "reserved" or receipt["remaining"]["period"] != 15:
+    raise AssertionError("Did not reach the committed reservation")
+os._exit(73)
+"""
+        result = subprocess.run((sys.executable, "-B", "-c", script, str(self.directory), boundary),
+                                cwd=ROOT, capture_output=True, timeout=15, check=False)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (73, b"", b""))
+
+    def test_hard_exit_before_commit_rolls_back_both_reservation_and_balances(self):
+        before = self.report(0)["remaining"]
+        self.interrupt_reservation_process("before_commit")
+        original = self.report(0)
+        self.assertEqual((original["status"], original["remaining"]), ("already_reserved", before))
+        recovered = self.report(0, attempt="two", units=10)
+        self.assertEqual((recovered["status"], recovered["remaining"]),
+                         ("reserved", {"task": 15, "project": 15, "period": 15}))
+        self.assertEqual(self.report(0, attempt="two", units=10)["status"], "already_reserved")
+
+    def test_hard_exit_after_commit_does_not_charge_again_when_response_is_missing(self):
+        self.report(0)
+        self.interrupt_reservation_process("after_commit")
+        recovered = self.report(0, attempt="two", units=10)
+        self.assertEqual((recovered["status"], recovered["remaining"]),
+                         ("already_reserved", {"task": 15, "project": 15, "period": 15}))
+        self.assertEqual(self.report(0)["remaining"], recovered["remaining"])
+        self.assertEqual(self.report(4, attempt="two", units=11)["reason"], "attempt_conflict")
+
     def test_exact_capacity_and_all_three_limits_are_independent(self):
         self.assertEqual(self.report(0, units=2, task_limit=3, project_limit=5, period_limit=7)["remaining"],
                          {"task": 1, "project": 3, "period": 5})
