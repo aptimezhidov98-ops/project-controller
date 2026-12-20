@@ -302,6 +302,24 @@ class BranchIdentityEvidenceTests(unittest.TestCase):
                     self.assertEqual(err, "project-controller: Invalid GitHub response for workflow run.\n")
                     self.assertEqual(calls, [(head, None), (WORKFLOWS, "1")])
 
+    def test_pr_head_change_after_second_page_preserves_history_without_report(self):
+        poll = ([[workflow()], [workflow(11)]],)
+        with tempfile.TemporaryDirectory() as history:
+            root = Path(history)
+            flags = ("--history", history, "--next-action")
+            code, out, err, _ = self.invoke(poll, pr=True, flags=flags)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["head_sha"], HEAD)
+            before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            self.assertTrue(before, "stable observation did not save history")
+
+            code, out, err, calls = self.invoke(poll, pr=True, closing_sha=OTHER_HEAD, flags=flags)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("Pull request changed during the check", err)
+            self.assertEqual(calls, [(PR, None), (WORKFLOWS, "1"), (WORKFLOWS, "2"), (PR, None)])
+            after = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            self.assertEqual(after, before)
+
     def test_late_branch_head_change_still_prevents_report_and_optional_reads(self):
         code, out, err, calls = self.invoke(([[push()], [malformed(None)]],),
                                             closing_sha=OTHER_HEAD, flags=("--coverage", "--next-action"))
