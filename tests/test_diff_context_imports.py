@@ -1,0 +1,97 @@
+"""Public CLI cases for bounded and literal Python import hints in a context brief."""
+
+import unittest
+
+import test_diff_coverage as inventory
+
+
+@unittest.skipUnless(inventory.GIT, "Git is required for exact Python import hints")
+class DiffContextImportsTests(unittest.TestCase):
+    def setUp(self):
+        fixture = inventory.DiffCoverageTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.repo = fixture
+        self.repo.put("pkg/__init__.py", b"")
+        self.repo.put("pkg/api.py", b"def parse(value):\n    return value\n")
+
+    def change_api(self):
+        self.repo.put("pkg/api.py", b"def parse(value):\n    return value.strip()\n")
+        return self.repo.commit()
+
+    def brief(self, base, result, *flags):
+        run = self.repo.call(base, result, "--format", "context", *flags)
+        self.assertEqual((run.returncode, run.stderr), (0, b""))
+        return run.stdout.decode()
+
+    def test_exact_result_imports_and_potential_tests_exclude_decoys(self):
+        for path, body in {
+            "pkg/use.py": b"from .api import parse as work_alias\nfrom pkg.api import parse\n",
+            "tests/test_use.py": b"from pkg.api import parse as test_alias\n",
+            "tests/test_decoy.py": b"from pkg.other import parse\n",
+            "pkg/module_only.py": b"import pkg.api\n",
+            "pkg/dynamic.py": b"from importlib import import_module\nimport_module('pkg.api')\n",
+            "pkg/star.py": b"from pkg.api import *\n",
+        }.items():
+            self.repo.put(path, body)
+        base = self.repo.commit()
+        result = self.change_api()
+        self.repo.put("tests/test_decoy.py", b"from pkg.api import parse\n")
+        plain = self.brief(base, result)
+        self.assertNotIn("Direct import hints:", plain)
+        text = self.brief(base, result, "--with-direct-imports")
+        self.assertIn(f"Result: {result}", text)
+        self.assertIn('Import: "pkg/use.py":1 -> "pkg.api.parse".', text)
+        self.assertIn('Possible test: "tests/test_use.py":1 -> "pkg.api.parse".', text)
+        self.assertEqual(text.count('"pkg/use.py"'), 1)
+        for not_a_hint in ("test_decoy.py", "module_only.py", "dynamic.py", "star.py", "work_alias", "test_alias"):
+            self.assertNotIn(not_a_hint, text)
+        self.assertIn("incomplete", text)
+        self.assertIn("not calls or test coverage", text)
+
+    def test_ambiguous_module_has_no_hints(self):
+        self.repo.put("pkg/api/__init__.py", b"def parse(value): pass\n")
+        self.repo.put("pkg/use.py", b"from pkg.api import parse\n")
+        base = self.repo.commit()
+        text = self.brief(base, self.change_api(), "--with-direct-imports")
+        self.assertIn("ambiguous targets: 1", text)
+        self.assertNotIn('"pkg/use.py"', text)
+
+    def test_scan_cap_explicitly_reports_unread_files(self):
+        for i in range(50):
+            self.repo.put(f"pkg/synthetic_{i:02}.py", b"value = 1\n")
+        self.repo.put("tests/test_priority.py", b"from pkg.api import parse\n")
+        base = self.repo.commit()
+        text = self.brief(base, self.change_api(), "--with-direct-imports")
+        self.assertIn("48 of 53 Python files", text)
+        self.assertIn("incomplete", text)
+        self.assertIn('Possible test: "tests/test_priority.py":1', text)
+
+    def test_import_hints_require_separate_context_mode(self):
+        base = self.repo.commit()
+        for flags in (("--with-direct-imports",), ("--format", "context", "--with-direct-imports",
+                                                   "--with-direct-imports")):
+            with self.subTest(flags=flags):
+                run = self.repo.call(base, base, *flags)
+                self.assertEqual((run.returncode, run.stdout), (2, b""))
+                self.assertIn(b"with-direct-imports", run.stderr)
+
+    def test_removed_function_is_not_replaced_by_a_same_name_other_definition(self):
+        self.repo.put("pkg/use.py", b"from pkg.api import parse\n")
+        self.repo.put("pkg/other.py", b"def parse(value): pass\n")
+        base = self.repo.commit()
+        self.repo.put("pkg/api.py", b"pass\n")
+        result = self.repo.commit()
+        text = self.brief(base, result, "--with-direct-imports")
+        self.assertIn('"parse" (removed;', text)
+        self.assertNotIn('-> "pkg.api.parse"', text)
+        self.assertNotIn('-> "pkg.other.parse"', text)
+
+    def test_unparseable_candidate_marks_partial_without_hiding_direct_hint(self):
+        self.repo.put("pkg/bad.py", b"def missing(:\n")
+        self.repo.put("pkg/use.py", b"from pkg.api import parse\n")
+        base = self.repo.commit()
+        text = self.brief(base, self.change_api(), "--with-direct-imports")
+        self.assertIn("unverified files: 1", text)
+        self.assertIn("incomplete", text)
+        self.assertIn('Import: "pkg/use.py":1 -> "pkg.api.parse".', text)

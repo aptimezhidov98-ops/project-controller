@@ -3,10 +3,12 @@
 import json
 from collections.abc import Iterator
 
-from .diff_complexity import FunctionChange, compare_function_file
+from .context_imports import ContextImports, ImportHint, locate_context_imports
+from .diff_complexity import ComplexityFile, FunctionChange, compare_function_file
+from .diff_test_loss import is_test_path
 from .git_change_inventory import ChangedPath, LocalGit
 from .handoff import looks_sensitive
-from .python_function_inventory import FunctionFile, read_function_diffs
+from .python_function_inventory import read_function_diffs
 
 _MAX_BYTES = 4096
 _MAX_LABEL_CHARS = 512
@@ -25,14 +27,13 @@ def _function_line(path: str, function: FunctionChange) -> str:
             f'before line {before or "-"}; after line {after or "-"}).')
 
 
-def _details(changes: list[ChangedPath], files: dict[str, FunctionFile]) -> Iterator[str]:
+def _details(changes: list[ChangedPath], files: dict[str, ComplexityFile]) -> Iterator[str]:
     for change in changes:
         path = _label(change.path)
-        file = files.get(change.path)
-        if file is None:
+        observed = files.get(change.path)
+        if observed is None:
             yield f"- {path} ({change.status}): non-Python; not analyzed."
             continue
-        observed = compare_function_file(file)
         if observed["reason"] is not None:
             yield f'- {path} ({change.status}): unverified ({observed["reason"]}).'
             continue
@@ -59,10 +60,28 @@ def _bounded(header: list[str], details: Iterator[str]) -> str:
     return "\n".join(lines)
 
 
-def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath]) -> str:
+def _hint_header(scan: ContextImports) -> str:
+    if scan.listing_unavailable:
+        return "Direct import hints: incomplete (tree listing unavailable); not calls or test coverage."
+    incomplete = scan.unverified or scan.ambiguous or scan.scanned < scan.total
+    status = "incomplete" if incomplete else "within static scope"
+    return (f"Direct import hints: {len(scan.hints)}; {status}; "
+            f"{scan.scanned} of {scan.total} Python files inspected; "
+            f"unverified files: {scan.unverified}; ambiguous targets: {scan.ambiguous}; not calls or test coverage.")
+
+
+def _import_details(hints: list[ImportHint]) -> Iterator[str]:
+    for hint in hints:
+        kind = "Possible test" if is_test_path(hint.path) else "Import"
+        yield f"{kind}: {_label(hint.path)}:{hint.line} -> {_label(hint.symbol)}."
+
+
+def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
+                          import_tree: str | None = None) -> str:
     """List file changes and bounded Python definitions without printing or running source."""
-    files = {file.path: file for file in read_function_diffs(repository, changes, with_body=False)}
-    unverified = sum(any((file.file_issue, file.before_issue, file.after_issue)) for file in files.values())
+    files = {file.path: compare_function_file(file)
+             for file in read_function_diffs(repository, changes, with_body=False)}
+    unverified = sum(file["reason"] is not None for file in files.values())
     header = [
         "Local change context (Git). CI not checked.",
         f"Base: {base}",
@@ -71,4 +90,14 @@ def render_change_context(repository: LocalGit, base: str, result: str, changes:
         f"Non-Python files not analyzed: {len(changes) - len(files)}.",
         "Scope: changed Python function definitions only; source, callers and coverage are not included.",
     ]
-    return _bounded(header, _details(changes, files))
+    if import_tree is None:
+        return _bounded(header, _details(changes, files))
+    scan = locate_context_imports(repository, import_tree, list(files.values()))
+    header.append(_hint_header(scan))
+    return _bounded(header, _combined_details(changes, files, scan.hints))
+
+
+def _combined_details(changes: list[ChangedPath], files: dict[str, ComplexityFile],
+                      hints: list[ImportHint]) -> Iterator[str]:
+    yield from _details(changes, files)
+    yield from _import_details(hints)

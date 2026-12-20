@@ -45,6 +45,12 @@ class ChangedPath:
                 and self.result_mode in {"100644", "100755"} and self.path.endswith(".py"))
 
 
+@dataclass(frozen=True)
+class TreePythonFile:
+    path: str
+    blob: str | None
+
+
 def exact_oid(value: str) -> bool:
     return _OID.fullmatch(value) is not None and value != _ZERO
 
@@ -151,6 +157,13 @@ class LocalGit:
         output = self._read(("ls-tree", "-z", "--full-tree", tree, "--", *paths), 1024)
         return _one_python_blob(output, paths)
 
+    def python_files(self, tree: str) -> list[TreePythonFile]:
+        """List bounded Python paths as stored in one exact tree, including unsupported modes."""
+        if not exact_oid(tree):
+            raise InventoryError("Invalid local tree identity.")
+        output = self._read(("ls-tree", "-r", "-z", "--full-tree", tree, "--"), 256 * 1024)
+        return [_tree_python_file(row) for row in output.split(b"\0") if row.endswith(b".py")]
+
     def blob(self, oid: str, limit: int) -> bytes:
         if not exact_oid(oid):
             raise InventoryError("Expected a complete blob ID.")
@@ -161,6 +174,16 @@ class LocalGit:
         if now >= self.deadline:
             raise InventoryError("Local Git comparison deadline exceeded.")
         return _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS))
+
+
+def _tree_python_file(row: bytes) -> TreePythonFile:
+    meta, sep, raw_path = row.partition(b"\t")
+    fields = meta.decode("ascii").split(" ")
+    if not sep or len(fields) != 3 or not exact_oid(fields[2]):
+        raise InventoryError("Malformed local tree entry.")
+    path = raw_path.decode("utf-8")
+    regular = fields[0] in {"100644", "100755"} and fields[1] == "blob"
+    return TreePythonFile(path, fields[2] if regular and path.isprintable() and len(raw_path) <= _MAX_PATH_BYTES else None)
 
 
 def _one_python_blob(output: bytes, paths: tuple[str, str]) -> tuple[str, str] | None:
