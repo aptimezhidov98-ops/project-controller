@@ -105,6 +105,37 @@ class WaitAttemptFreshnessTests(unittest.TestCase):
                             self.assertIn("Incomplete: wait request budget", out)
                             self.assertNotIn("Observed completion confirmed", out)
 
+    def test_terminal_conflict_cannot_confirm_or_overwrite_history(self):
+        for target in ("pr", "branch"):
+            for fmt in ("json", "text", "handoff"):
+                with self.subTest(target=target, fmt=fmt), tempfile.TemporaryDirectory() as history:
+                    code, out = self.invoke([[row(3, "failure")], [row(3)], [row(3)]],
+                                            target=target, fmt=fmt, history=history, budget=9)
+                    self.assertEqual(code, 3)
+                    self.assertFalse(list(Path(history).glob("*.json")))
+                    if fmt == "json":
+                        self.assertEqual((out["summary"], out["wait_reason"], out["next_action"]["kind"]),
+                                         ("failed", "attempt_conflict", "recheck"))
+                        self.assertEqual(out["workflow_runs"][0]["conclusion"], "failure")
+                    else:
+                        self.assertIn("contradictory", out.lower())
+                        self.assertNotIn("Observed completion confirmed", out)
+
+    def test_terminal_conflict_survives_old_value_and_disappearing_run(self):
+        clean, opposite, independent = [row(3)], [row(3, "cancelled")], [row(1, run_id=20)]
+        code, out = self.invoke([clean, opposite, independent, independent, clean, clean], budget=18)
+        self.assertEqual((code, out["summary"], out["wait_reason"], out["next_action"]["kind"]),
+                         (3, "inconclusive", "attempt_conflict", "recheck"))
+
+    def test_terminal_conflict_clears_only_with_confirmed_higher_completed_attempt(self):
+        failed, contradictory, running, retry = (
+            [row(3, "failure")], [row(3)], [row(4, "in_progress")], [row(4)])
+        code, out = self.invoke([failed, contradictory, running, running], budget=12)
+        self.assertEqual((code, out["wait_reason"]), (3, "attempt_conflict"))
+        code, out = self.invoke([failed, contradictory, running, retry, retry], budget=15)
+        self.assertEqual((code, out["wait_reason"], out["summary"]), (0, "completed", "passed"))
+        self.assertEqual(out["workflow_runs"][0]["run_attempt"], 4)
+
     def test_timeout_and_rate_limit_keep_last_coherent_snapshot(self):
         original = [row(3, "failure"), row(1, "in_progress", 20)]
         crossed = [row(2), row(2, run_id=20)]
@@ -150,7 +181,7 @@ class WaitAttemptFreshnessTests(unittest.TestCase):
     def test_crossed_poll_retains_new_evidence_without_constructing_a_snapshot(self):
         first = [row(3, "failure"), row(1, run_id=20)]
         crossed = [row(2), row(4, run_id=20)]
-        still_older = [row(3), row(3, run_id=20)]
+        still_older = [row(3, "failure"), row(3, run_id=20)]
         code, report = self.invoke([first, crossed, still_older, still_older], budget=12)
         self.assertEqual((code, report["wait_reason"]), (3, "request_limit"))
         self.assertEqual({r["id"]: (r["run_attempt"], r["conclusion"])

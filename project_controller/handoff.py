@@ -71,6 +71,8 @@ def _verification(report, limited):
     if limited:
         return "Unverified: GitHub rate limit prevented final verification."
     wait = report.get("wait_reason")
+    if wait == "attempt_conflict":
+        return "Unverified: contradictory outcomes for the same attempt."
     if wait == "timeout":
         return "Incomplete: wait timeout; only the last complete observation is shown."
     if wait == "request_limit":

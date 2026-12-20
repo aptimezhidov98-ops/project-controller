@@ -14,18 +14,27 @@ def _action(kind, message, **evidence):
     return {"kind": kind, "message": message, **evidence}
 
 
-def _choose(report):
+def _freshness_action(report):
     wait = report.get("wait_reason", "completed")
     freshness = report.get("freshness", {}).get("status")
     if freshness == "unverified" or wait == "rate_limited":
         return _action("recheck", "Recheck this revision after GitHub's retry delay or rate limit "
                        "reset; the snapshot is unverified.")
+    if wait == "attempt_conflict":
+        return _action("recheck", "GitHub returned contradictory outcomes for the same attempt. "
+                       "Confirm a newer attempt before trusting a passing result.")
     if wait != "completed" or freshness not in (None, "verified"):
         return _action("recheck", "Repeat the check; the sampled result was not confirmed.")
 
     if report.get("comparison", {}).get("reason") == ATTEMPT_REGRESSION:
         return _action("recheck", f"Recheck this revision. {ATTEMPT_REGRESSION_DETAIL}")
+    return None
 
+
+def _choose(report):
+    freshness_action = _freshness_action(report)
+    if freshness_action is not None:
+        return freshness_action
     outcome = report["summary"]
     if outcome == "failed":
         return _failure_action(report)
