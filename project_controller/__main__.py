@@ -22,7 +22,7 @@ from .github import (
 )
 from .handoff import format_handoff
 from .history import capture_baseline, compare_and_save
-from .history_attempts import ATTEMPT_CONFLICT, ATTEMPT_EVIDENCE_ERROR, ATTEMPT_UNKNOWN
+from .history_attempts import ATTEMPT_DETAILS
 from .journal import journal_command
 from .json_input import unambiguous_loads
 from .next_action import next_action
@@ -189,8 +189,9 @@ def _compare_history(path, result, baseline, rate_limited):
         result["comparison"] = {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
         return True
     result["comparison"] = compare_and_save(path, result, baseline=baseline)
-    unverified = result["comparison"].get("reason") in (ATTEMPT_UNKNOWN, ATTEMPT_CONFLICT, ATTEMPT_EVIDENCE_ERROR)
+    unverified = result["comparison"].get("reason") in ATTEMPT_DETAILS
     if unverified and result["summary"] == "passed":
+        result["observed_summary"] = result["summary"]
         result["summary"] = "inconclusive"
     return unverified
 

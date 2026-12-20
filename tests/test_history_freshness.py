@@ -119,5 +119,5 @@ class HistoryFreshnessTests(unittest.TestCase):
             original = snapshot.read_bytes()
             code, candidate = observe([workflow(20), dict(workflow(10), run_attempt=2)])
             self.assertEqual((code, candidate["summary"], candidate["comparison"]["status"]),
-                             (0, "passed", "not_saved"))
+                             (3, "inconclusive", "not_saved"))
             self.assertEqual(snapshot.read_bytes(), original)

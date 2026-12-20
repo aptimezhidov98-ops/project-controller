@@ -128,11 +128,11 @@ class ConcurrentHistoryTests(unittest.TestCase):
         self.assertEqual(name, expected)
         return result
 
-    def completed(self, child):
+    def completed(self, child, *, code=0):
         result = self.message(child, "result")
         child[0].join(TIMEOUT)
         self.assertEqual(child[0].exitcode, 0)
-        return self.assert_report(result)
+        return self.assert_report(result, code=code)
 
     def assert_report(self, result, *, code=0):
         status, report, err, calls = result
@@ -175,8 +175,9 @@ class ConcurrentHistoryTests(unittest.TestCase):
         self.assertEqual(self.attempt(), 3)
 
         older[1].set()
-        report = self.completed(older)
+        report = self.completed(older, code=3)
         self.assertEqual(self.attempt(), 3)
+        self.assertEqual((report["summary"], report["observed_summary"]), ("inconclusive", "passed"))
         self.assertEqual(report["workflow_runs"][0]["run_attempt"], 2)
         self.assert_not_reported_saved(report)
 

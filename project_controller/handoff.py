@@ -73,6 +73,8 @@ def _verification(report, limited):
     wait = report.get("wait_reason")
     if wait == "attempt_conflict":
         return "Unverified: contradictory outcomes for the same attempt."
+    if report.get("comparison", {}).get("reason") in ATTEMPT_DETAILS:
+        return "Unverified: local attempt evidence prevents confirmation."
     if wait == "timeout":
         return "Incomplete: wait timeout; only the last complete observation is shown."
     if wait == "request_limit":

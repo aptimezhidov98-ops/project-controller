@@ -27,9 +27,9 @@ class PersistedAttemptTests(unittest.TestCase):
                 original = path.read_bytes()
                 for attempt, reason in ((None, "attempt_unknown"), (2, "attempt_regression")):
                     code, report = self.wait_once(history, [row(attempt)], target=target)
-                    expected_code = 3 if attempt is None else 0
-                    self.assertEqual((code, report["comparison"].get("reason"), report["next_action"]["kind"]),
-                                     (expected_code, reason, "recheck"))
+                    self.assertEqual((code, report["summary"], report["observed_summary"],
+                                      report["comparison"].get("reason"), report["next_action"]["kind"]),
+                                     (3, "inconclusive", "passed", reason, "recheck"))
                     self.assertEqual(path.read_bytes(), original)
                 code, report = self.wait_once(history, [row(4)], target=target)
                 self.assertEqual((code, report["next_action"]["kind"]), (0, "continue_review"))
@@ -41,7 +41,7 @@ class PersistedAttemptTests(unittest.TestCase):
             self.assertEqual(self.wait_once(history, [peer])[0], 0)
             code, report = self.wait_once(history, [row(2), peer])
             self.assertEqual((code, report["comparison"].get("reason"), report["next_action"]["kind"]),
-                             (0, "attempt_regression", "recheck"))
+                             (3, "attempt_regression", "recheck"))
 
     def test_conflict_stays_quarantined_across_commands_until_newer_completion(self):
         with tempfile.TemporaryDirectory() as history:
