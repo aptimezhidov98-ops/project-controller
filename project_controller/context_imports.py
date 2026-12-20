@@ -82,6 +82,19 @@ def _inspect_file(repository: LocalGit, file: TreePythonFile, targets: dict[str,
         "*" in ref.members for ref in refs)
 
 
+def _select_scan_files(files: list[TreePythonFile]) -> list[TreePythonFile]:
+    """Share limited slots without changing the order of reported hints."""
+    tests: list[TreePythonFile] = []
+    ordinary: list[TreePythonFile] = []
+    for file in sorted(files, key=lambda item: item.path):
+        group = tests if is_test_path(file.path) else ordinary
+        group.append(file)
+    # This is the subset from alternating tests and ordinary files, starting with a test.
+    # Return it in the existing tests-first presentation order.
+    test_count = min(len(tests), max((_MAX_SCAN_FILES + 1) // 2, _MAX_SCAN_FILES - len(ordinary)))
+    return tests[:test_count] + ordinary[:_MAX_SCAN_FILES - test_count]
+
+
 def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
                            max_tokens: int) -> ContextImports:
     try:
@@ -91,7 +104,7 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
     targets, ambiguous, unavailable = _targets(changed, files)
     if not targets:
         return ContextImports([], total=len(files), ambiguous=ambiguous, unavailable_targets=unavailable)
-    selection = sorted(files, key=lambda file: (not is_test_path(file.path), file.path))[:_MAX_SCAN_FILES]
+    selection = _select_scan_files(files)
     hints: list[ImportHint] = []
     unverified = 0
     for file in selection:

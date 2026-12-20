@@ -4,6 +4,23 @@ import unittest
 
 import test_diff_coverage as inventory
 
+from project_controller.context_imports import _select_scan_files
+from project_controller.git_change_inventory import TreePythonFile
+
+
+class ScanSelectionTests(unittest.TestCase):
+    def test_limit_balances_groups_refills_slots_and_is_order_independent(self):
+        tests = [TreePythonFile(f"tests/test_{i:02}.py", None) for i in range(60)]
+        ordinary = [TreePythonFile(f"pkg/file_{i:02}.py", None) for i in range(60)]
+        cases = ((0, 0, 0, 0), (0, 60, 0, 48), (60, 0, 48, 0),
+                 (24, 24, 24, 24), (60, 60, 24, 24), (45, 15, 33, 15), (15, 45, 15, 33))
+        for test_size, code_size, test_count, code_count in cases:
+            with self.subTest(tests=test_size, ordinary=code_size):
+                files = tests[:test_size] + ordinary[:code_size]
+                expected = tests[:test_count] + ordinary[:code_count]
+                self.assertEqual(_select_scan_files(files), expected)
+                self.assertEqual(_select_scan_files(list(reversed(files))), expected)
+
 
 @unittest.skipUnless(inventory.GIT, "Git is required for exact Python import hints")
 class DiffContextImportsTests(unittest.TestCase):
@@ -96,6 +113,25 @@ class DiffContextImportsTests(unittest.TestCase):
         self.assertIn("48 of 53 Python files", text)
         self.assertIn("incomplete", text)
         self.assertIn('Possible test: "tests/test_priority.py":1', text)
+
+    def test_test_heavy_tree_keeps_consumer_and_first_test_within_cap(self):
+        consumer = 'Import: "pkg/consumer.py":1 -> "pkg.api.parse".'
+        test = 'Possible test: "tests/test_00.py":1 -> "pkg.api.parse".'
+        self.repo.put("pkg/consumer.py", b"from pkg.api import parse\n\ndef consume(): return parse('demo')\n")
+        for count in (0, 45, 46, 47, 48, 60):
+            with self.subTest(count=count):
+                for i in range(count):
+                    body = b"from pkg.api import parse\n" if i == 0 else b"pass\n"
+                    self.repo.put(f"tests/test_{i:02}.py", body)
+                self.repo.put("pkg/api.py", b"def parse(value): return value\n")
+                base = self.repo.commit()
+                text = self.brief(base, self.change_api(), "--with-direct-imports")
+                total = count + 3
+                self.assertIn(f"{min(48, total)} of {total} Python files inspected", text)
+                self.assertEqual("incomplete" in text, total > 48)
+                self.assertIn(consumer, text)
+                if count:
+                    self.assertLess(text.index(test), text.index(consumer))
 
     def test_import_hints_require_separate_context_mode(self):
         base = self.repo.commit()
