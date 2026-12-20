@@ -1,12 +1,11 @@
 """Decide local draft admission using a pinned plan and mandatory quality inputs."""
 
-import hashlib
 from typing import Literal, TypedDict
 
 from .gate import FileGateEvidence, evaluate_file_gate
 from .json_input import decode_local_json
-from .local_file import _read_local_bytes
-from .plan import MAX_BYTES, MAX_DEPTH, MAX_TASKS, _identifier
+from .local_file import read_local_bytes
+from .task_plan import MAX_BYTES, MAX_DEPTH, MAX_TASKS, is_task_id
 
 Status = Literal["stop", "recheck", "no_local_veto"]
 
@@ -33,9 +32,7 @@ _CHECK_FIELDS = {"label", "policy", "original", "candidate"}
 
 
 def _manifest(path: str, expected: str, project: str) -> dict[str, CheckFiles | None]:
-    raw = _read_local_bytes(path, MAX_BYTES)
-    if hashlib.sha256(raw).hexdigest() != expected:
-        raise ValueError("Unconfirmed quality manifest.")
+    raw = read_local_bytes(path, MAX_BYTES, expected_sha256=expected)
     document = decode_local_json(raw, max_depth=MAX_DEPTH)
     if (not isinstance(document, dict) or set(document) != {"schema_version", "project", "tasks"}
             or type(document["schema_version"]) is not int or document["schema_version"] != 1
@@ -45,7 +42,7 @@ def _manifest(path: str, expected: str, project: str) -> dict[str, CheckFiles | 
     if len(tasks) > MAX_TASKS:
         raise ValueError("Quality manifest exceeds task limit.")
     for key, check in tasks.items():
-        if not _identifier(key) or not _valid_entry(check):
+        if not is_task_id(key) or not _valid_entry(check):
             raise ValueError("Invalid quality manifest entry.")
     return tasks
 

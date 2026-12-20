@@ -5,15 +5,16 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote
 from urllib.request import build_opener
 
-from .beginner_check import _public_repository, check, parse_public_link
-from .device_signin import _TOKEN_VALUE, _NoRedirect
+from .beginner_check import check, parse_public_link, require_public_repository
+from .device_signin import is_oauth_user_token
 from .github import (
     GitHubError,
     RateLimited,
     SignInExpired,
-    _read_github_api,
-    _valid_literal_branch_ref,
+    is_literal_branch_ref,
+    read_api_json,
 )
+from .http_transport import NoRedirect
 
 
 class AuthenticatedReads:
@@ -22,17 +23,17 @@ class AuthenticatedReads:
     def __init__(self, repository, token):
         target = parse_public_link(f"https://github.com/{repository}")
         if (target is None or target["repository"] != repository
-                or not isinstance(token, str) or not _TOKEN_VALUE.fullmatch(token)):
+                or not is_oauth_user_token(token)):
             raise GitHubError("Invalid GitHub check target or session.")
         self._repository = repository
         self._base = f"repos/{repository}"
         self._public = False
         self._token = token
-        self._opener = build_opener(_NoRedirect())
+        self._opener = build_opener(NoRedirect())
 
     def _read(self, path, query=None):
         try:
-            return _read_github_api(path, query, token=self._token, opener=self._opener.open, timeout=15)
+            return read_api_json(path, query, token=self._token, opener=self._opener.open, timeout=15)
         except RateLimited:
             raise
         except GitHubError as error:
@@ -44,7 +45,7 @@ class AuthenticatedReads:
     def __call__(self, path, query=None):
         if path == self._base and query is None:
             self._public = False
-            metadata = _public_repository(self._repository, self._read)
+            metadata = require_public_repository(self._repository, self._read)
             self._public = True
             return metadata, False
         if self._public and path.startswith(self._base + "/"):
@@ -61,7 +62,7 @@ def _is_branch(path):
         return False
     encoded = path.removeprefix("branches/")
     decoded = unquote(encoded)
-    return quote(decoded, safe="") == encoded and _valid_literal_branch_ref(decoded)
+    return quote(decoded, safe="") == encoded and is_literal_branch_ref(decoded)
 
 
 def authenticated_check(url, token):

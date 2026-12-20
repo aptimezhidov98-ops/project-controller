@@ -10,8 +10,8 @@ from pathlib import Path, PureWindowsPath
 
 from .history_lock import history_lock
 from .json_input import decode_local_json
-from .local_file import _read_local_bytes, _validate_local_path
-from .plan import _SHA256, _identifier, _matches
+from .local_file import read_local_bytes, validate_local_path
+from .task_plan import is_input_revision, is_task_id
 
 _STATE_NAME = "claims-v1.json"
 _TEMP_PREFIX = ".claims-v1-"
@@ -26,7 +26,7 @@ def _is_reparse_point(info):
 def _state_directory(raw):
     if not raw:
         raise ValueError("An explicit state directory is required.")
-    _validate_local_path(raw)
+    validate_local_path(raw)
     if os.name == "nt":
         windows_path = PureWindowsPath(raw)
         parts = windows_path.parts[int(bool(windows_path.anchor)):]
@@ -45,7 +45,7 @@ def _state_directory(raw):
         raise ValueError("Invalid state directory.") from error
     if any(part.casefold() == ".locks" for part in directory.parts):
         raise ValueError("The lock directory cannot store claims.")
-    _validate_local_path(str(directory))
+    validate_local_path(str(directory))
     return directory
 
 
@@ -81,8 +81,8 @@ def _decode_claims(data):
     elif version == 2 and data.keys() == {"schema_version", "claims", "closed"}:
         closed = data["closed"]
         if not isinstance(closed, dict) or not closed or any(
-            not _identifier(task) or not isinstance(attempts, dict) or not attempts
-            or any(not _identifier(attempt) or not _matches(_SHA256, revision)
+            not is_task_id(task) or not isinstance(attempts, dict) or not attempts
+            or any(not is_task_id(attempt) or not is_input_revision(revision)
                    for attempt, revision in attempts.items())
             for task, attempts in closed.items()
         ):
@@ -92,10 +92,10 @@ def _decode_claims(data):
 
     claims = data["claims"]
     if not isinstance(claims, dict) or any(
-        not _identifier(task) or not isinstance(reservation, dict)
+        not is_task_id(task) or not isinstance(reservation, dict)
         or reservation.keys() != {"input_revision", "attempt_id"}
-        or not _matches(_SHA256, reservation["input_revision"])
-        or not _identifier(reservation["attempt_id"])
+        or not is_input_revision(reservation["input_revision"])
+        or not is_task_id(reservation["attempt_id"])
         or reservation["attempt_id"] in closed.get(task, {})
         for task, reservation in claims.items()
     ):
@@ -114,7 +114,7 @@ def _read_claims(path):
         raise ValueError("Expected a regular claims file with a single link.")
     if os.name == "nt" and os.path.normcase(str(path.resolve(strict=True))) != os.path.normcase(str(path)):
         raise ValueError("Expected the canonical Windows claims file name.")
-    data = decode_local_json(_read_local_bytes(str(path), _MAX_BYTES), max_depth=16)
+    data = decode_local_json(read_local_bytes(str(path), _MAX_BYTES), max_depth=16)
     return _decode_claims(data)
 
 
@@ -210,7 +210,7 @@ def claim_command(argv):
     if any(len(value) != 1 for value in (args.state_dir, args.task_id, args.input_revision, args.attempt_id)):
         parser.error("ambiguous claim arguments")
     task_id, revision, attempt_id = args.task_id[0], args.input_revision[0], args.attempt_id[0]
-    if not (_identifier(task_id) and _matches(_SHA256, revision) and _identifier(attempt_id)):
+    if not (is_task_id(task_id) and is_input_revision(revision) and is_task_id(attempt_id)):
         parser.error("invalid claim identity")
     reservation = {"input_revision": revision, "attempt_id": attempt_id}
     try:

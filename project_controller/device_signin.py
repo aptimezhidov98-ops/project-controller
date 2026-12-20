@@ -6,8 +6,9 @@ from http.client import HTTPException
 from time import monotonic
 from typing import TypeGuard
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 
+from .http_transport import NoRedirect as _NoRedirect
 from .json_input import unambiguous_loads
 
 _DEVICE_CODE = "https://github.com/login/device/code"
@@ -21,11 +22,6 @@ _TOKEN_VALUE = re.compile(r"gho_[A-Za-z0-9_-]{20,256}")
 
 class SignInError(Exception):
     """Fixed, safe text only; never include credential or response text."""
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def post_device_form(url, fields):
@@ -60,6 +56,11 @@ class _Pending:
 
 def _match(value: object, pattern: str | re.Pattern[str]) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def is_oauth_user_token(value: object) -> TypeGuard[str]:
+    """Accept only the token kind supported by the read-only device flow."""
+    return _match(value, _TOKEN_VALUE)
 
 
 def _bounded_int(value: object, minimum: int, maximum: int) -> TypeGuard[int]:
@@ -148,6 +149,6 @@ def _token_from_reply(data: dict[str, object]) -> str:
     token = data.get("access_token")
     # GitHub App (ghu_) tokens can carry permissions even with an empty scope.
     if ("error" not in data and data.get("token_type") == "bearer"
-            and data.get("scope") == "" and _match(token, _TOKEN_VALUE)):
+            and data.get("scope") == "" and is_oauth_user_token(token)):
         return token
     raise SignInError("GitHub did not confirm a public-read-only OAuth session.")

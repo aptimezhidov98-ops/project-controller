@@ -1,7 +1,6 @@
 """Check one mandatory rule on explicitly pinned local source files."""
 
 import argparse
-import hashlib
 import json
 import keyword
 import re
@@ -9,16 +8,20 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .local_file import _LocalFileError, _read_local_bytes
-from .plan import _decode_snapshot, _read_plan, inspect_plan
+from .local_file import LocalFileError, read_local_bytes
 from .python_imports import collect_imports
+from .task_plan import (
+    decode_snapshot,
+    inspect_plan,
+    is_input_revision,
+    is_task_id,
+    read_snapshot,
+)
 
 MAX_POLICY_BYTES = 16 * 1024
 MAX_SOURCE_BYTES = 64 * 1024
 MAX_LABEL_CHARS = 160
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _COMPONENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
 _OPTIONS = ("plan", "task", "input-revision", "policy", "label", "original", "candidate",
             "candidate-sha256")
 
@@ -48,29 +51,27 @@ _EVIDENCE_READ_ERRORS = {
     "oversize_before_read": "Expected a local regular evidence file within the byte limit.",
     "overflow": "Evidence file exceeded its limit or changed during reading.",
     "changed": "Evidence file exceeded its limit or changed during reading.",
+    "digest_mismatch": "Evidence file does not match its SHA-256 pin.",
 }
 
 
 def _read_pinned(path, expected, limit):
     try:
-        data = _read_local_bytes(path, limit)
-    except _LocalFileError as error:
+        return read_local_bytes(path, limit, expected_sha256=expected)
+    except LocalFileError as error:
         raise QualityError(_EVIDENCE_READ_ERRORS[error.reason]) from error
-    if hashlib.sha256(data).hexdigest() != expected:
-        raise QualityError("Evidence file does not match its SHA-256 pin.")
-    return data
 
 
 def _read_rule(path, expected):
     data = _read_pinned(path, expected, MAX_POLICY_BYTES)
-    policy = _decode_snapshot(data)
+    policy = decode_snapshot(data)
     if (not isinstance(policy, dict) or set(policy) != {"schema_version", "rule"}
             or type(policy["schema_version"]) is not int or policy["schema_version"] != 1):
         raise QualityError("Invalid v1 quality policy.")
     rule = policy["rule"]
     if (not isinstance(rule, dict) or set(rule) != {"id", "kind", "module"}
             or rule["kind"] != "python_forbidden_import" or not isinstance(rule["id"], str)
-            or not _ID.fullmatch(rule["id"]) or not isinstance(rule["module"], str)
+            or not is_task_id(rule["id"]) or not isinstance(rule["module"], str)
             or not all(_component(part) for part in rule["module"].split("."))):
         raise QualityError("Invalid v1 quality rule.")
     return Rule(rule["id"], rule["module"])
@@ -90,13 +91,13 @@ def _trusted_task(plan, task_id, expected_revision, label):
 def _quality_pins(task):
     policy = task["inputs"].get("quality_policy")
     original = task["inputs"].get("quality_original")
-    if not all(isinstance(pin, str) and _SHA256.fullmatch(pin) for pin in (policy, original)):
+    if not all(isinstance(pin, str) and is_input_revision(pin) for pin in (policy, original)):
         raise QualityError("Task does not pin the policy and original file.")
     return policy, original
 
 
 def _trusted_inputs(plan_path, task_id, expected_revision, label):
-    task, _, _ = _trusted_task(_read_plan(plan_path), task_id, expected_revision, label)
+    task, _, _ = _trusted_task(read_snapshot(plan_path), task_id, expected_revision, label)
     return _quality_pins(task)
 
 
@@ -171,8 +172,8 @@ def _parse_file_args(argv, command, description, extra_options=(), *, flags=()):
 
 
 def _validate_file_args(args):
-    if (not _ID.fullmatch(args.task) or not _SHA256.fullmatch(args.input_revision)
-            or not _SHA256.fullmatch(args.candidate_sha256) or not _label(args.label)):
+    if (not is_task_id(args.task) or not is_input_revision(args.input_revision)
+            or not is_input_revision(args.candidate_sha256) or not _label(args.label)):
         raise QualityError("Invalid task identity, file label or SHA-256 pin.")
 
 

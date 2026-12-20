@@ -6,15 +6,20 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .plan import _TREE, PlanError, _coordination, _read_plan
 from .quality import (
-    _SHA256,
     QualityError,
     _check_files,
     _parse_file_args,
     _quality_pins,
     _trusted_task,
     _validate_file_args,
+)
+from .task_plan import (
+    PlanError,
+    coordination_advice,
+    is_input_revision,
+    is_tree_sha,
+    read_snapshot,
 )
 
 
@@ -63,7 +68,7 @@ def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
     _validate_file_args(evidence)
     if (task["id"] != evidence.task or evidence.input_revision != row["input_revision"]
             or not isinstance(task["scope"], list) or evidence.label not in task["scope"]
-            or not _TREE.fullmatch(evidence.tree)):
+            or not is_tree_sha(evidence.tree)):
         raise QualityError("File evidence does not match the inspected task.")
     quality = _check_files(evidence, *_quality_pins(task))
     review = _review_status(task, row, evidence)
@@ -78,9 +83,9 @@ def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
 
 def _gate_report(args):
     _validate_file_args(args)
-    if not _SHA256.fullmatch(args.reviewed_plan_sha256) or not _TREE.fullmatch(args.tree):
+    if not is_input_revision(args.reviewed_plan_sha256) or not is_tree_sha(args.tree):
         raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
-    plan = _read_plan(args.plan, expected_sha256=args.reviewed_plan_sha256)
+    plan = read_snapshot(args.plan, expected_sha256=args.reviewed_plan_sha256)
     task, row, plan_report = _trusted_task(plan, args.task, args.input_revision, args.label)
     evidence = FileGateEvidence(args.task, args.input_revision, args.label, args.policy,
                                 args.original, args.candidate, args.candidate_sha256, args.tree)
@@ -103,7 +108,7 @@ def _gate_report(args):
         if args.with_coordination:
             impact_ids = {args.task, *dependents}
             report["coordination"] = {"scope": scope, "tasks": [
-                {"id": plan_row["id"], **_coordination(plan_row),
+                {"id": plan_row["id"], **coordination_advice(plan_row),
                  "quality_impact": status if plan_row["id"] in impact_ids else "not_evaluated"}
                 for plan_row in plan_report["tasks"]
             ]}

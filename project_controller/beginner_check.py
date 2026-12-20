@@ -8,11 +8,12 @@ from urllib.parse import quote
 
 from .github import (
     GitHubError,
+    GitHubRead,
     GitHubTimeout,
     RateLimited,
     SignInExpired,
-    _valid_literal_branch_ref,
     branch_status,
+    is_literal_branch_ref,
     pull_request_status,
     read_public_github,
 )
@@ -42,18 +43,22 @@ class CheckView:
     reconnect: bool = False
 
 
-def _public_repository(repository, read):
+def require_public_repository(repository: str, read: GitHubRead) -> dict[str, object]:
+    """Require exact identity and a confirmed public repository before further reads."""
     data, has_next = read(f"repos/{repository}")
-    name = data.get("full_name") if isinstance(data, dict) else None
-    if (has_next is not False or not isinstance(name, str) or not name.isascii()
+    message = "Public repository identity could not be verified."
+    if has_next is not False or not isinstance(data, dict):
+        raise GitHubError(message)
+    name = data.get("full_name")
+    if (not isinstance(name, str) or not name.isascii()
             or name.casefold() != repository.casefold() or data.get("private") is not False):
-        raise GitHubError("Public repository identity could not be verified.")
+        raise GitHubError(message)
     return data
 
 
 def _default_branch(metadata):
     name = metadata.get("default_branch")
-    if not isinstance(name, str) or not _valid_literal_branch_ref(name):
+    if not isinstance(name, str) or not is_literal_branch_ref(name):
         raise GitHubError("Invalid default branch.")
     try:
         if len(name.encode("utf-8")) > 255:
@@ -90,12 +95,12 @@ def check(url: str, *, read=read_public_github) -> CheckView:
     repository = target["repository"]
     number = int(target["number"]) if target["number"] is not None else None
     try:
-        metadata = _public_repository(repository, read)
+        metadata = require_public_repository(repository, read)
         if number is None:
             branch = _default_branch(metadata)
             report = _branch_report(repository, branch, read)
             # A stable commit on the old branch does not prove it is still the default.
-            if _default_branch(_public_repository(repository, read)) != branch:
+            if _default_branch(require_public_repository(repository, read)) != branch:
                 raise GitHubError("The default branch changed during the check.")
             label = "Ветка по умолчанию"
         else:

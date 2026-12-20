@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from .github import positive_integer
 from .handoff import looks_sensitive
 from .json_input import unambiguous_loads
+from .report_target import REPORT_REPOSITORY, is_report_repository
 from .summary import FAILURE_CONCLUSIONS, summarize_runs
 
 MAX_BYTES = 1 << 20
-_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
 _RUN_LOCATOR = re.compile(
-    rf"(?i:https://github[.]com)/({_REPOSITORY.pattern})/actions/runs/([1-9][0-9]*)",
+    rf"(?i:https://github[.]com)/({REPORT_REPOSITORY.pattern})/actions/runs/([1-9][0-9]*)",
     re.ASCII,
 )
 _PATH_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -174,7 +174,7 @@ def draft_command(argv):
         parser.error("ambiguous target or profile")
     repo, sha = args.repository[0], args.sha[0]
     files = args.allow_file
-    if (len(repo) > 128 or not _REPOSITORY.fullmatch(repo) or repo.split("/")[1] in (".", "..")
+    if (not is_report_repository(repo)
             or looks_sensitive(repo) or not re.fullmatch(r"[a-f0-9]{40}", sha)
             or len(files) > 8 or not all(map(_safe_file, files))
             or len({path.lower() for path in files}) != len(files)):
