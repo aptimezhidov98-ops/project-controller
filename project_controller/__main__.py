@@ -184,8 +184,18 @@ def _collect_ci_report(args, *, strict_evidence):
     return result, unverified
 
 
+def _run_budget_reserve(argv: list[str]) -> int:
+    try:
+        from .budget_reserve import budget_reserve_command
+    except ImportError:
+        print("project-controller: Local reservations require Python SQLite support.", file=sys.stderr)
+        return 1
+    return budget_reserve_command(argv)
+
+
 _LOCAL_COMMANDS = {
     "activity": activity_command,
+    "budget-reserve": _run_budget_reserve,
     "claim": claim_command,
     "diff-coverage": diff_coverage_command,
     "dispatch": dispatch_command,
