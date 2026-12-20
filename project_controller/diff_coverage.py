@@ -11,7 +11,8 @@ from typing import TypedDict
 from .admission import CheckFiles, read_quality_manifest
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
-from .quality import MAX_SOURCE_BYTES
+from .indirect_imports import ImportAssessment, assess_indirect_imports
+from .quality import MAX_SOURCE_BYTES, preparation_rule
 from .repair_draft import RepairReport, build_repair_draft
 from .task_plan import inspect_plan, is_input_revision, read_snapshot
 
@@ -27,6 +28,7 @@ class FindingSummary(TypedDict):
 
 class _FindingField(TypedDict, total=False):
     finding: FindingSummary
+    indirect_imports: ImportAssessment
 
 
 class ChangeReport(_FindingField):
@@ -132,9 +134,38 @@ def _summarize_changes(rows: list[ChangeReport], repair: RepairReport | None) ->
     return {"status": status, "counts": counts, "next_action": next_action, "repair_draft": repair}, code
 
 
+def _attach_direct_finding(row: ChangeReport, checked: ScopedCheck) -> None:
+    findings = checked.quality.get("findings")
+    if isinstance(findings, list) and findings:
+        first = findings[0]
+        row["reason"] = "forbidden_import"
+        row["finding"] = {"rule": first["rule"], "line": first["line"], "count": len(findings)}
+    elif checked.review_status == "changes_requested":
+        row["reason"] = "review_changes_requested"
+
+
+def _follow_checked_path(repository: LocalGit, change: ChangedPath, checked: ScopedCheck,
+                         row: ChangeReport) -> None:
+    # Read the policy using the same pinned inputs as the direct gate. Only Git
+    # supplies traversed sources, even when working-tree bytes differ.
+    inputs = checked.evidence
+    try:
+        rule = preparation_rule(checked.proof.task, inputs.label, inputs.policy, inputs.original)
+        indirect = assess_indirect_imports(repository, inputs.tree, change.path, change.result_blob, rule["module"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        indirect = {"status": "unverified", "issues": ["local_import_evidence_unavailable"], "chain": []}
+    row["indirect_imports"] = indirect
+    if indirect["status"] == "blocked":
+        row["coverage"] = "blocked"
+        row["reason"] = "forbidden_indirect_import"
+    elif indirect["status"] == "unverified" and row["coverage"] == "verified_for_scope":
+        row["coverage"] = "unverified"
+        row["reason"] = "indirect_import_unverified"
+
+
 def _report_paths(
     repository: LocalGit, changes: list[ChangedPath], tree: str,
-    proofs: dict[str, list[ScopedProof]], *, assessment_pin: str | None,
+    proofs: dict[str, list[ScopedProof]], *, assessment_pin: str | None, follow_imports: bool,
 ) -> tuple[list[ChangeReport], dict[str, object] | None, int]:
     rows: list[ChangeReport] = []
     repair: RepairReport | None = None
@@ -143,22 +174,21 @@ def _report_paths(
         reason, checked = _check_path(repository, change, tree, proofs.get(change.path, []), assessing=assessing)
         row = _change_row(change, reason, assessing=assessing)
         rows.append(row)
-        if assessment_pin is None or checked is None or checked.verdict != "blocked":
+        if assessment_pin is None or checked is None:
             continue
-        findings = checked.quality.get("findings")
-        if isinstance(findings, list) and findings:
-            first = findings[0]
-            row["reason"] = "forbidden_import"
-            row["finding"] = {"rule": first["rule"], "line": first["line"], "count": len(findings)}
-        elif checked.review_status == "changes_requested":
-            row["reason"] = "review_changes_requested"
-        if repair is None:
-            proposed = checked.repair(assessment_pin)
-            if proposed["status"] == "prepared":
-                repair = proposed
+        if checked.verdict == "blocked":
+            _attach_direct_finding(row, checked)
+            if repair is None:
+                proposed = checked.repair(assessment_pin)
+                if proposed["status"] == "prepared":
+                    repair = proposed
+        elif follow_imports:
+            _follow_checked_path(repository, change, checked, row)
     if not assessing:
         return rows, None, 0
     summary, code = _summarize_changes(rows, repair)
+    if follow_imports:
+        summary["indirect_import_scope"] = "same_top_level_package_static"
     return rows, summary, code
 
 
@@ -172,10 +202,13 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     if any(arg.partition("=")[0] == "--assess-change" for arg in argv):
         parser.add_argument("--assess-change", action="count", default=0,
                             help="report whole-change coverage and an optional manual correction")
+    if any(arg.partition("=")[0] == "--follow-local-imports" for arg in argv):
+        parser.add_argument("--follow-local-imports", action="count", default=0,
+                            help="trace literal imports in the same pinned local Python package")
     return parser
 
 
-def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, str, str, list[str], bool]:
+def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, str, str, list[str], bool, bool]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -191,21 +224,30 @@ def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, s
         evidence = [value[0] for value in optional]
         if not is_input_revision(evidence[1]) or not is_input_revision(evidence[3]):
             parser.error("Provide exact evidence SHA-256 pins.")
-    assess_count: int = getattr(args, "assess_change", 0)
-    if assess_count and (assess_count != 1 or not evidence):
+    assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
+    return args.repository[0], base, result, evidence, assess, follow
+
+
+def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
+                      has_evidence: bool) -> tuple[bool, bool]:
+    assess: int = getattr(args, "assess_change", 0)
+    follow: int = getattr(args, "follow_local_imports", 0)
+    if assess and (assess != 1 or not has_evidence):
         parser.error("Provide --assess-change once with both pinned evidence files.")
-    return args.repository[0], base, result, evidence, bool(assess_count)
+    if follow and (follow != 1 or not assess):
+        parser.error("Provide --follow-local-imports once with --assess-change.")
+    return bool(assess), bool(follow)
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess = _arguments(_parser(argv), argv)
+    path, base, result, evidence, assess, follow = _arguments(_parser(argv), argv)
     try:
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
-                                                assessment_pin=evidence[1] if assess else None)
+                                                assessment_pin=evidence[1] if assess else None, follow_imports=follow)
         report = {"schema_version": 1, "base_commit": base, "result_commit": result,
                   "base_tree": base_tree, "result_tree": result_tree, "changes": rows,
                   "acceptance": "not_evaluated", "authorization": "not_evaluated"}

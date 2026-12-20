@@ -140,6 +140,17 @@ class LocalGit:
                              "--ignore-submodules=none", base, result, "--"), _OUTPUT_BYTES)
         return _parse_changes(output)
 
+    def python_module(self, tree: str, module: str) -> tuple[str, str] | None:
+        """Find one unambiguous in-tree Python file, never resolving links."""
+        parts = module.split(".")
+        if (not exact_oid(tree) or not parts or len(module) > 160
+                or not all(part.isascii() and part.isidentifier() for part in parts)):
+            raise InventoryError("Invalid local module identity.")
+        stem = "/".join(parts)
+        paths = (stem + ".py", stem + "/__init__.py")
+        output = self._read(("ls-tree", "-z", "--full-tree", tree, "--", *paths), 1024)
+        return _one_python_blob(output, paths)
+
     def blob(self, oid: str, limit: int) -> bytes:
         if not exact_oid(oid):
             raise InventoryError("Expected a complete blob ID.")
@@ -150,6 +161,19 @@ class LocalGit:
         if now >= self.deadline:
             raise InventoryError("Local Git comparison deadline exceeded.")
         return _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS))
+
+
+def _one_python_blob(output: bytes, paths: tuple[str, str]) -> tuple[str, str] | None:
+    if not output:
+        return None
+    row, separator, extra = output.partition(b"\0")
+    meta, tab, raw_path = row.partition(b"\t")
+    fields = meta.decode("ascii").split(" ")
+    path = raw_path.decode("ascii")
+    if (not separator or extra or not tab or len(fields) != 3 or path not in paths
+            or fields[0] not in {"100644", "100755"} or fields[1] != "blob" or not exact_oid(fields[2])):
+        raise InventoryError("Ambiguous or unsupported in-tree Python module.")
+    return path, fields[2]
 
 
 def _parse_change(metadata: bytes, raw_path: bytes) -> ChangedPath:
