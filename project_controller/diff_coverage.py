@@ -303,11 +303,13 @@ def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: l
                      advisories: set[str]) -> None:
     complexity = "compare-complexity" in advisories
     duplicates = "compare-duplicates" in advisories
-    selected = changes if complexity or duplicates else [change for change in changes if is_test_path(change.path)]
+    test_changes = [change for change in changes if change.status != "added" and is_test_path(change.path)]
+    selected = changes if complexity or duplicates else test_changes
     files = read_function_diffs(repository, selected, with_body=duplicates)
     if complexity:
         report["complexity"] = compare_complexity(files)
     if duplicates:
         report["duplication"] = compare_duplicates(files)
     if "compare-tests" in advisories:
-        report["test_comparison"] = compare_tests(files)
+        paths = {change.path for change in test_changes}
+        report["test_comparison"] = compare_tests([file for file in files if file.path in paths])

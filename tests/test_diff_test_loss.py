@@ -86,3 +86,22 @@ class DiffTestLossTests(unittest.TestCase):
         (self.repo.root / FILE).rename(self.repo.root / "tests/test_elsewhere.py")
         evidence = self.compare(base, self.repo.commit())["test_comparison"]
         self.assertEqual(evidence["removed"], [{"file": FILE, "function": "test_old", "line": 1}])
+
+    def test_added_files_do_not_hide_a_proven_removal(self):
+        self.repo.put(FILE, b"def test_old(): pass\n")
+        base = self.repo.commit()
+        self.repo.put(FILE, b"pass\n")
+        self.repo.put("tests/test_new.py", b"def cannot_parse(:\n")
+        result = self.repo.commit()
+        for flags in ((), ("--compare-complexity", "--compare-duplicates")):
+            with self.subTest(flags=flags):
+                evidence = self.compare(base, result, *flags)["test_comparison"]
+                self.assertEqual(evidence["status"], "measured")
+                self.assertEqual(evidence["removed"], [{"file": FILE, "function": "test_old", "line": 1}])
+
+    def test_added_test_file_alone_is_not_applicable(self):
+        self.repo.put("README.md", b"start\n")
+        base = self.repo.commit()
+        self.repo.put(FILE, b"def test_new(): pass\n")
+        evidence = self.compare(base, self.repo.commit())["test_comparison"]
+        self.assertEqual(evidence["status"], "not_applicable")

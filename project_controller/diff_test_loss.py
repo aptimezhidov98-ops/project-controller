@@ -29,15 +29,14 @@ def _removed_tests(files: list[FunctionFile]) -> list[TestLocation]:
 
 
 def compare_tests(files: list[FunctionFile]) -> dict[str, object]:
-    candidates = [file for file in files if is_test_path(file.path)]
     issues = [{"file": file.path, "side": side, "reason": issue}
-              for file in candidates for side, issue in (
+              for file in files for side, issue in (
                   ("both", file.file_issue), ("before", file.before_issue), ("after", file.after_issue))
               if issue is not None]
     result: dict[str, object] = {
         "scope": "changed_conventional_python_test_files",
-        "status": "partial" if issues else "measured" if candidates else "not_applicable",
-        "unverified": issues, "removed": [] if issues else _removed_tests(candidates),
+        "status": "partial" if issues else "measured" if files else "not_applicable",
+        "unverified": issues, "removed": [] if issues else _removed_tests(files),
     }
     if len(json.dumps(result, ensure_ascii=True, separators=(",", ":"))) > _MAX_REPORT_BYTES:
         return {**result, "status": "partial", "reason": "output_limit", "unverified": [], "removed": []}
