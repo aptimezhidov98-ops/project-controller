@@ -6,8 +6,14 @@ import re
 import sqlite3
 import sys
 
-from .budget_ledger import MAX_BUDGET_UNITS, Budget, Reservation, reserve_locally
-from .task_plan import is_task_id
+from .budget_ledger import (
+    MAX_BUDGET_UNITS,
+    Budget,
+    ClaimBinding,
+    Reservation,
+    reserve_locally,
+)
+from .task_plan import is_input_revision, is_task_id
 
 _FLAGS = ("state-dir", "project", "task", "period", "attempt", "units", "task-limit", "project-limit", "period-limit")
 _DECIMAL = re.compile(r"[0-9]{1,19}")
@@ -19,14 +25,20 @@ def _parse_units(value: str) -> int:
     return int(value)
 
 
-def _parse_request(argv: list[str]) -> tuple[str, Reservation]:
+def _parse_request(argv: list[str]) -> tuple[str, Reservation, ClaimBinding | None, bool]:
     parser = argparse.ArgumentParser(prog="project_controller budget-reserve", allow_abbrev=False,
                                      description="Reserve simulated local units; never spend or launch anything.")
     for name in _FLAGS:
         parser.add_argument("--" + name, required=True, action="append")
-    values = vars(parser.parse_args(argv))
-    if any(len(part) != 1 for part in values.values()):
+    parser.add_argument("--claim-state-dir", action="append")
+    parser.add_argument("--input-revision", action="append")
+    parser.add_argument("--return", action="count", default=0, dest="return_count")
+    parser.add_argument("--confirm-stopped-no-spend", action="count", default=0)
+    args = parser.parse_args(argv)
+    values = vars(args)
+    if any(len(values[name.replace("-", "_")]) != 1 for name in _FLAGS):
         parser.error("Provide each option exactly once.")
+    binding, returning = _parse_binding(args, parser)
     project, task, period, attempt = (values[key][0] for key in ("project", "task", "period", "attempt"))
     if not all(map(is_task_id, (project, task, period, attempt))):
         parser.error("Invalid project, task, period or attempt ID.")
@@ -37,13 +49,25 @@ def _parse_request(argv: list[str]) -> tuple[str, Reservation]:
         parser.error(str(error))
     budgets = (Budget("task", project, task, task_limit), Budget("project", project, "", project_limit),
                Budget("period", "", period, period_limit))
-    return values["state_dir"][0], Reservation(project, task, period, attempt, units, budgets)
+    return values["state_dir"][0], Reservation(project, task, period, attempt, units, budgets), binding, returning
+
+
+def _parse_binding(args: argparse.Namespace, parser: argparse.ArgumentParser) -> tuple[ClaimBinding | None, bool]:
+    returning = args.return_count
+    if returning != args.confirm_stopped_no_spend or returning > 1:
+        parser.error("Return requires one explicit stopped-without-spend confirmation.")
+    if args.claim_state_dir is None and args.input_revision is None and not returning:
+        return None, False
+    if (not args.claim_state_dir or len(args.claim_state_dir) != 1 or not args.input_revision
+            or len(args.input_revision) != 1 or not is_input_revision(args.input_revision[0])):
+        parser.error("Provide one claim state directory and exact input revision.")
+    return ClaimBinding(args.claim_state_dir[0], args.input_revision[0]), bool(returning)
 
 
 def budget_reserve_command(argv: list[str]) -> int:
-    directory, request = _parse_request(argv)
+    directory, request, binding, returning = _parse_request(argv)
     try:
-        result = reserve_locally(directory, request)
+        result = reserve_locally(directory, request, binding=binding, returning=returning)
     except (OSError, sqlite3.Error, ValueError, RuntimeError):
         print("project-controller: Local budget ledger is invalid, busy or unavailable.", file=sys.stderr)
         return 1
@@ -51,4 +75,4 @@ def budget_reserve_command(argv: list[str]) -> int:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
     print(json.dumps(result, separators=(",", ":")))
-    return 0 if result["status"] in ("reserved", "already_reserved") else 4
+    return 0 if result["status"] in ("reserved", "already_reserved", "returned", "already_returned") else 4
