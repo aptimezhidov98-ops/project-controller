@@ -161,6 +161,8 @@ def _collect_ci_report(args, *, strict_evidence):
     else:
         result = pull_request_status(args.repository, args.pull_request)
     result["summary"] = summarize_runs(result["workflow_runs"])
+    if result.get("wait_reason") == "attempt_conflict" and result["summary"] == "passed":
+        result["summary"] = "inconclusive"
     optional_read = StopReadsAfterRateLimit(read_public_github)
     if args.diagnose and result.get("wait_reason", "completed") == "completed":
         result["diagnostics"] = diagnose_failures(

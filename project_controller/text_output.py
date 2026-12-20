@@ -18,6 +18,8 @@ def format_text(report):
         lines.append(f"Freshness: {report['freshness']['status']} | {report['freshness']['reason']}")
     if "wait_reason" in report:
         lines.append(f"Wait result: {report['wait_reason']}")
+    if report.get("wait_reason") == "attempt_conflict":
+        lines.append("Unverified: GitHub returned contradictory outcomes for the same attempt.")
 
     for run in report["workflow_runs"]:
         outcome = one_line(run["conclusion"] or run["status"])

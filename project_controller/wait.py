@@ -39,17 +39,42 @@ def wait_for_branch(repository, branch, sha, timeout, *, read=read_public_github
                            max_requests=max_requests, initial_head=sha)
 
 
-def _observe_attempts(runs, highest):
-    """Record each run's evidence; admit the whole poll only if none fell behind."""
-    admissible = True
-    for run in runs:
-        run_id, attempt = run["id"], run["run_attempt"]
-        if run_id in highest and (attempt is None or attempt < highest[run_id]):
-            admissible = False
-        elif attempt is not None:
-            # Even in a rejected poll, another run can establish a new lower bound.
-            highest[run_id] = attempt
-    return admissible
+class _AttemptEvidence:
+    """Track lower bounds and conflicting terminal answers for one fixed target."""
+
+    def __init__(self) -> None:
+        self.highest: dict[int, int] = {}
+        self.terminal: dict[int, str] = {}
+        self.conflicts: dict[int, int] = {}
+
+    def _record(self, run_id: int, attempt: int, conclusion: str | None) -> None:
+        if self.highest.get(run_id) != attempt:
+            self.terminal.pop(run_id, None)
+        self.highest[run_id] = attempt
+        if conclusion is None:
+            return
+        previous = self.terminal.setdefault(run_id, conclusion)
+        if previous != conclusion:
+            self.conflicts[run_id] = attempt
+
+    def observe(self, runs: list[dict]) -> bool:
+        admissible = True
+        recoveries = set()
+        for run in runs:
+            run_id, attempt = run["id"], run["run_attempt"]
+            if run_id in self.highest and (attempt is None or attempt < self.highest[run_id]):
+                admissible = False
+                continue
+            if attempt is not None:
+                conclusion = run["conclusion"] if run["status"] == "completed" else None
+                self._record(run_id, attempt, conclusion)
+                if run_id in self.conflicts and attempt > self.conflicts[run_id] and conclusion is not None:
+                    recoveries.add(run_id)
+        # A conflicting run cannot be hidden by absence or by a different run progressing.
+        return admissible and self.conflicts.keys() <= recoveries
+
+    def unconfirmed(self) -> list[dict[str, int]]:
+        return [{"run_id": key, "attempt": self.conflicts[key]} for key in sorted(self.conflicts)]
 
 
 class _PollingBudget:
@@ -114,26 +139,36 @@ def _confirmed_complete(report, last, runs, previous_admissible) -> bool:
                 and all(run["status"] == "completed" for run in runs))
 
 
+def _unfinished_report(stop: WaitStopped, budget: _PollingBudget,
+                       last: dict | None, evidence: _AttemptEvidence) -> dict:
+    if last is None:
+        raise GitHubError(f"Wait stopped before first report ({stop}).") from stop
+    if evidence.conflicts:
+        return {**last, "wait_reason": "attempt_conflict", "attempt_conflicts": evidence.unconfirmed()}
+    return {**last, "wait_reason": "rate_limited" if budget.throttled else str(stop)}
+
+
 def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initial_head=None):
     budget = _PollingBudget(timeout, read, clock, sleep, max_requests)
     last = None
-    highest_attempts: dict[int, int] = {}
+    trusted = None
+    evidence = _AttemptEvidence()
     previous_admissible = False
 
     try:
         while True:
-            read_poll = partial(budget.read, has_snapshot=bool(last))
-            report = status(read_poll, expected_head=last["head_sha"] if last else initial_head)
+            read_poll = partial(budget.read, has_snapshot=bool(trusted))
+            report = status(read_poll, expected_head=trusted["head_sha"] if trusted else initial_head)
             runs = report["workflow_runs"]
-            admissible = _observe_attempts(runs, highest_attempts)
+            admissible = evidence.observe(runs)
             if admissible:
-                budget.throttled = False  # Only an accepted poll supersedes an interrupted one.
+                budget.throttled = False
                 if _confirmed_complete(report, last, runs, previous_admissible):
                     return {**report, "wait_reason": "completed"}
                 last = report
+                if not evidence.conflicts:
+                    trusted = report
             previous_admissible = admissible
             budget.pause_between_polls()
     except WaitStopped as stop:
-        if last is None:
-            raise GitHubError(f"Wait stopped before first report ({stop}).") from stop
-        return {**last, "wait_reason": "rate_limited" if budget.throttled else str(stop)}
+        return _unfinished_report(stop, budget, trusted, evidence)
