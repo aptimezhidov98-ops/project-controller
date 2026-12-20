@@ -126,3 +126,28 @@ class WaitTransportTests(unittest.TestCase):
         self.assertEqual(report["wait_reason"], "rate_limited")
         self.assertEqual([r["id"] for r in report["workflow_runs"]], [10])
         self.assertEqual(report["next_action"]["kind"], "recheck")
+
+
+    def test_completed_transport_response_at_deadline_cannot_use_last_request(self):
+        now = 0
+        calls = 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def read(path, query=None, *, timeout):
+            nonlocal now, calls
+            calls += 1
+            if calls == 6:
+                self.assertEqual(timeout, 5)
+                now += timeout  # The response arrived at the exact wait deadline.
+            if query is None:
+                return pull_request(), False
+            run_id = 10 if calls < 4 else 99
+            return {"total_count": 1, "workflow_runs": [workflow(run_id)]}, False
+
+        report = wait_for_runs("example/project", 7, 25, read=read,
+                               clock=lambda: now, sleep=sleep, max_requests=6)
+        self.assertEqual((now, calls, report["wait_reason"]), (25, 6, "timeout"))
+        self.assertEqual([run["id"] for run in report["workflow_runs"]], [10])

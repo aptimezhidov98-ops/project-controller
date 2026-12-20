@@ -1,10 +1,16 @@
 """Bounded polling for one GitHub revision."""
 
 import time
+from collections.abc import Callable
 from functools import partial
 
 from .github import (
-    GitHubError, GitHubTimeout, RateLimited, branch_status, pull_request_status, read_public_github,
+    GitHubError,
+    GitHubTimeout,
+    RateLimited,
+    branch_status,
+    pull_request_status,
+    read_public_github,
 )
 
 
@@ -46,60 +52,88 @@ def _observe_attempts(runs, highest):
     return admissible
 
 
-def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initial_head=None):
-    deadline = clock() + timeout
-    remaining_requests = max_requests
-    last = None
-    highest_attempts = {}
-    previous_admissible = False
-    rate_limited = False
+class _PollingBudget:
+    """Track deadline, request count, and throttling for one wait."""
 
-    def bounded_read(path, query=None):
-        nonlocal remaining_requests, rate_limited
+    def __init__(self, timeout: float, read: Callable[..., object], clock: Callable[[], float],
+                 sleep: Callable[[float], None], max_requests: int):
+        self.deadline = clock() + timeout
+        self.requests = max_requests
+        self.throttled = False
+        self._read = read
+        self._clock = clock
+        self._sleep = sleep
+
+    def _time_left(self) -> float:
+        return self.deadline - self._clock()
+
+    def _reserve_request(self) -> float:
+        remaining = self._time_left()
+        if remaining <= 0:
+            raise WaitStopped("timeout")
+        if self.requests <= 0:
+            raise WaitStopped("request_limit")
+        self.requests -= 1
+        return min(15, remaining)
+
+    def _retry_throttled(self, error: RateLimited, *, has_snapshot: bool) -> None:
+        self.throttled = True
+        if self.requests <= 0:
+            raise WaitStopped("rate_limited") from error
+        delay = retry_delay(error)
+        if delay is None:
+            raise WaitStopped("rate_limited") from error
+        self._sleep(min(delay, max(0, self._time_left())))
+        if self._clock() >= self.deadline:
+            raise WaitStopped("rate_limited" if has_snapshot else "timeout") from error
+
+    def read(self, path: str, query: dict | None = None, *, has_snapshot: bool) -> object:
         while True:
-            remaining = deadline - clock()
-            if remaining <= 0:
-                raise WaitStopped("timeout")
-            if remaining_requests <= 0:
-                raise WaitStopped("request_limit")
-            remaining_requests -= 1
+            timeout = self._reserve_request()
             try:
-                response = read(path, query, timeout=min(15, remaining))
+                response = self._read(path, query, timeout=timeout)
             except GitHubTimeout as error:
-                if clock() >= deadline:
+                if self._clock() >= self.deadline:
                     raise WaitStopped("timeout") from error
                 raise
             except RateLimited as error:
-                rate_limited = True
-                if remaining_requests <= 0:
-                    raise WaitStopped("rate_limited") from error
-                delay = retry_delay(error)
-                if delay is None:
-                    raise WaitStopped("rate_limited") from error
-                sleep(min(delay, max(0, deadline - clock())))
-                if clock() >= deadline:
-                    raise WaitStopped("rate_limited" if last else "timeout") from error
+                self._retry_throttled(error, has_snapshot=has_snapshot)
                 continue
-            if clock() >= deadline:
+            if self._clock() >= self.deadline:
                 raise WaitStopped("timeout")
             return response
 
+    def pause_between_polls(self) -> None:
+        if self.requests < 3:
+            raise WaitStopped("request_limit")
+        self._sleep(min(20, max(0, self._time_left())))
+
+
+def _confirmed_complete(report, last, runs, previous_admissible) -> bool:
+    return bool(previous_admissible and report == last and runs
+                and all(run["status"] == "completed" for run in runs))
+
+
+def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initial_head=None):
+    budget = _PollingBudget(timeout, read, clock, sleep, max_requests)
+    last = None
+    highest_attempts: dict[int, int] = {}
+    previous_admissible = False
+
     try:
         while True:
-            report = status(bounded_read, expected_head=last["head_sha"] if last else initial_head)
+            read_poll = partial(budget.read, has_snapshot=bool(last))
+            report = status(read_poll, expected_head=last["head_sha"] if last else initial_head)
             runs = report["workflow_runs"]
             admissible = _observe_attempts(runs, highest_attempts)
             if admissible:
-                rate_limited = False  # Only an accepted poll supersedes an interrupted one.
-                if (previous_admissible and report == last and runs
-                        and all(run["status"] == "completed" for run in runs)):
+                budget.throttled = False  # Only an accepted poll supersedes an interrupted one.
+                if _confirmed_complete(report, last, runs, previous_admissible):
                     return {**report, "wait_reason": "completed"}
                 last = report
             previous_admissible = admissible
-            if remaining_requests < 3:
-                raise WaitStopped("request_limit")
-            sleep(min(20, max(0, deadline - clock())))
+            budget.pause_between_polls()
     except WaitStopped as stop:
         if last is None:
             raise GitHubError(f"Wait stopped before first report ({stop}).") from stop
-        return {**last, "wait_reason": "rate_limited" if rate_limited else str(stop)}
+        return {**last, "wait_reason": "rate_limited" if budget.throttled else str(stop)}
