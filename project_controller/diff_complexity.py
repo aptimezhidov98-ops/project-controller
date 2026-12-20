@@ -43,7 +43,7 @@ def _compare_functions(before: dict[str, Function], after: dict[str, Function]) 
     return rows
 
 
-def _compare_file(file: FunctionFile) -> ComplexityFile:
+def compare_function_file(file: FunctionFile) -> ComplexityFile:
     issue = file.file_issue or file.before_issue or file.after_issue
     if issue is not None:
         return {"path": file.path, "status": "unverified", "reason": issue, "functions": []}
@@ -53,7 +53,7 @@ def _compare_file(file: FunctionFile) -> ComplexityFile:
 
 def compare_complexity(files: list[FunctionFile]) -> dict[str, object]:
     """Advisory only: this result cannot promote or block a separate assessment."""
-    rows = [_compare_file(file) for file in files]
+    rows = [compare_function_file(file) for file in files]
     status = "not_applicable" if not rows else "partial" if any(row["status"] != "compared" for row in rows) else "measured"
     report: dict[str, object] = {"metric": _METRIC, "status": status, "files": rows}
     if len(json.dumps(report, ensure_ascii=True, separators=(",", ":"))) > _MAX_REPORT_BYTES:

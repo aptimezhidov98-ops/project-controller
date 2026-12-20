@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TypedDict
 
 from .admission import CheckFiles, read_quality_manifest
+from .change_context import render_change_context
 from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
 from .diff_module_calls import compare_module_calls
@@ -217,6 +218,9 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
         parser.add_argument("--follow-local-imports", action="count", default=0,
                             help="trace literal imports in the same pinned local Python package")
     supplied = {arg.partition("=")[0] for arg in argv}
+    if "--format" in supplied:
+        parser.add_argument("--format", action="append", choices=("context",),
+                            help="show a short local Git change context, without other reports")
     for name, help_text in _ADVISORY_FLAGS.items():
         flag = "--" + name
         if flag in supplied:
@@ -226,7 +230,7 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
 
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], bool, bool, set[str]]:
+) -> tuple[str, str, str, list[str], bool, bool, set[str], bool]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -243,7 +247,18 @@ def _arguments(
         if not is_input_revision(evidence[1]) or not is_input_revision(evidence[3]):
             parser.error("Provide exact evidence SHA-256 pins.")
     assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
-    return args.repository[0], base, result, evidence, assess, follow, _advisory_flags(args, parser)
+    advisories = _advisory_flags(args, parser)
+    context = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories))
+    return args.repository[0], base, result, evidence, assess, follow, advisories, context
+
+
+def _context_format(args: argparse.Namespace, parser: argparse.ArgumentParser, *, has_other_modes: bool) -> bool:
+    selected = getattr(args, "format", None)
+    if selected is None:
+        return False
+    if selected != ["context"] or has_other_modes:
+        parser.error("Use --format context once, without evidence, assessment or advisory options.")
+    return True
 
 
 def _advisory_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> set[str]:
@@ -269,11 +284,14 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow, advisories = _arguments(_parser(argv), argv)
+    path, base, result, evidence, assess, follow, advisories, context = _arguments(_parser(argv), argv)
     try:
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
+        if context:
+            print(render_change_context(repository, base, result, changes))
+            return 0
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
                                                 assessment_pin=evidence[1] if assess else None, follow_imports=follow)
