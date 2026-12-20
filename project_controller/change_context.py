@@ -63,11 +63,12 @@ def _bounded(header: list[str], details: Iterator[str]) -> str:
 def _hint_header(scan: ContextImports) -> str:
     if scan.listing_unavailable:
         return "Direct import hints: incomplete (tree listing unavailable); not calls or test coverage."
-    incomplete = scan.unverified or scan.ambiguous or scan.scanned < scan.total
+    incomplete = scan.unverified or scan.ambiguous or scan.unavailable_targets or scan.scanned < scan.total
     status = "incomplete" if incomplete else "within static scope"
     return (f"Direct import hints: {len(scan.hints)}; {status}; "
             f"{scan.scanned} of {scan.total} Python files inspected; "
-            f"unverified files: {scan.unverified}; ambiguous targets: {scan.ambiguous}; not calls or test coverage.")
+            f"unverified files: {scan.unverified}; ambiguous targets: {scan.ambiguous}; "
+            f"unavailable targets: {scan.unavailable_targets}; not calls or test coverage.")
 
 
 def _import_details(hints: list[ImportHint]) -> Iterator[str]:

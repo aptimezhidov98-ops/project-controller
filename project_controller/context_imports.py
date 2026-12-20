@@ -28,6 +28,7 @@ class ContextImports:
     total: int = 0
     unverified: int = 0
     ambiguous: int = 0
+    unavailable_targets: int = 0
     listing_unavailable: bool = False
 
 
@@ -40,21 +41,27 @@ def _module(path: str) -> str | None:
     return ".".join(parts)
 
 
-def _targets(changed: list[ComplexityFile], files: list[TreePythonFile]) -> tuple[dict[str, set[str]], int]:
+def _targets(changed: list[ComplexityFile], files: list[TreePythonFile]) -> tuple[dict[str, set[str]], int, int]:
     counts = Counter(_module(file.path) for file in files)
     targets: dict[str, set[str]] = {}
     ambiguous = 0
+    unavailable = 0
     for row in changed:
+        if row["reason"] is not None:
+            unavailable += 1
+            continue
         module = _module(row["path"])
         names = {function["name"] for function in row["functions"]
                  if "." not in function["name"] and function["change"] != "removed"}
-        if not names or module is None:
+        if not names:
             continue
-        if counts[module] == 1:
+        if module is None:
+            unavailable += 1
+        elif counts[module] == 1:
             targets[module] = names
         else:
             ambiguous += 1
-    return targets, ambiguous
+    return targets, ambiguous, unavailable
 
 
 def _inspect_file(repository: LocalGit, file: TreePythonFile, targets: dict[str, set[str]]
@@ -79,9 +86,9 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
         files = repository.python_files(tree)
     except _UNAVAILABLE:
         return ContextImports([], listing_unavailable=True)
-    targets, ambiguous = _targets(changed, files)
+    targets, ambiguous, unavailable = _targets(changed, files)
     if not targets:
-        return ContextImports([], total=len(files), ambiguous=ambiguous)
+        return ContextImports([], total=len(files), ambiguous=ambiguous, unavailable_targets=unavailable)
     selection = sorted(files, key=lambda file: (not is_test_path(file.path), file.path))[:_MAX_SCAN_FILES]
     hints: list[ImportHint] = []
     unverified = 0
@@ -89,4 +96,4 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
         found, unknown = _inspect_file(repository, file, targets)
         hints.extend(found)
         unverified += unknown
-    return ContextImports(hints, len(selection), len(files), unverified, ambiguous)
+    return ContextImports(hints, len(selection), len(files), unverified, ambiguous, unavailable)
