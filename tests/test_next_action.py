@@ -143,9 +143,10 @@ class NextActionTests(unittest.TestCase):
                 reads = pr_reads(failed) + [(JOBS, {"total_count": 1, "jobs": [place]})]
                 plain, _ = self.cli(["7", "--diagnose"], reads)
                 ordinary = json.loads(plain)
-                self.assertEqual(ordinary["diagnostics"][0]["jobs"][0]["step_status"], "found")
+                self.assertEqual(ordinary["diagnostics"][0]["jobs"][0]["step_status"], "unavailable")
                 out, _ = self.cli(["7", "--diagnose", "--next-action"], reads)
                 report = json.loads(out)
+                self.assertEqual(report["diagnostics"], ordinary["diagnostics"])
                 action = report["next_action"]
                 self.assertEqual((action["kind"], action["job_id"], action["url"]),
                                  ("inspect_job", 41, place["html_url"]))
@@ -229,10 +230,10 @@ class NextActionTests(unittest.TestCase):
         failed = workflow(conclusion="failure")  # attempt 1, which compares equal to True and 1.0
         jobs_path = f"{WORKFLOWS}/10/attempts/1/jobs"
         for fields, ordinary_status in [
-            ({"run_attempt": True}, "available"),
-            ({"run_attempt": 1.0}, "available"),
+            ({"run_attempt": True}, "unavailable"),
+            ({"run_attempt": 1.0}, "unavailable"),
             ({"run_attempt": -1}, "unavailable"),
-            ({"run_id": 10.0, "run_attempt": 1}, "available"),
+            ({"run_id": 10.0, "run_attempt": 1}, "unavailable"),
         ]:
             with self.subTest(fields=fields):
                 place = dict(job(43, "Linux", steps=[step(3, "failure")]), **fields)
@@ -240,7 +241,9 @@ class NextActionTests(unittest.TestCase):
                 plain, _ = self.cli(["7", "--diagnose"], reads)
                 self.assertEqual(json.loads(plain)["diagnostics"][0]["status"], ordinary_status)
                 out, _ = self.cli(["7", "--diagnose", "--next-action"], reads)
-                action = json.loads(out)["next_action"]
+                observed = json.loads(out)
+                self.assertEqual(observed["diagnostics"], json.loads(plain)["diagnostics"])
+                action = observed["next_action"]
                 self.assertEqual((action["kind"], action["url"]), ("inspect_run", failed["html_url"]))
                 self.assertNotIn("job_id", action)
 
@@ -250,6 +253,8 @@ class NextActionTests(unittest.TestCase):
         del place["run_attempt"]  # GitHub's job response can omit it.
         reads = pr_reads(failed) + [(JOBS, {"total_count": 1, "jobs": [place]})]
         out, _ = self.cli(["7", "--diagnose", "--next-action"], reads)
+        plain, _ = self.cli(["7", "--diagnose"], reads)
+        self.assertEqual(json.loads(plain)["diagnostics"], json.loads(out)["diagnostics"])
         action = json.loads(out)["next_action"]
         self.assertEqual((action["kind"], action["run_attempt"], action["url"]),
                          ("inspect_step", 2, place["html_url"]))
@@ -265,7 +270,7 @@ class NextActionTests(unittest.TestCase):
             (jobs_path, {"total_count": 2, "jobs": [dict(known, run_attempt=True), other]}),
         ]
         plain, _ = self.cli(["7", "--diagnose"], reads)
-        self.assertEqual(json.loads(plain)["diagnostics"][0]["status"], "available")
+        self.assertEqual(json.loads(plain)["diagnostics"][0]["status"], "unavailable")
         out, _ = self.cli(["7", "--diagnose", "--next-action"], reads)
         report = json.loads(out)
         self.assertEqual(report["diagnostics"][0]["status"], "unavailable")

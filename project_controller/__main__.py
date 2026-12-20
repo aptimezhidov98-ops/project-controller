@@ -146,7 +146,7 @@ def _parse_ci_arguments():
     return args
 
 
-def _collect_ci_report(args, *, strict_evidence):
+def _collect_ci_report(args):
     """Collect one CI report and indicate whether rate limiting blocked verification."""
     history_baseline = (
         capture_baseline(args.history, args.repository, args.pull_request, branch=args.branch)
@@ -166,8 +166,7 @@ def _collect_ci_report(args, *, strict_evidence):
         result["summary"] = "inconclusive"
     optional_read = StopReadsAfterRateLimit(read_public_github)
     if args.diagnose and result.get("wait_reason", "completed") == "completed":
-        result["diagnostics"] = diagnose_failures(
-            result, read=optional_read, strict_evidence=strict_evidence)
+        result["diagnostics"] = diagnose_failures(result, read=optional_read)
     if args.coverage:
         result["coverage"] = branch_coverage(
             result["repository"], result["branch"], result["head_sha"], read=optional_read)
@@ -236,7 +235,7 @@ def _run_ci_command() -> int:
     args = _parse_ci_arguments()
     wants_action = args.next_action or args.format == "handoff"
     try:
-        result, unverified = _collect_ci_report(args, strict_evidence=wants_action)
+        result, unverified = _collect_ci_report(args)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130

@@ -9,43 +9,45 @@ from .github import (
 from .summary import FAILURE_CONCLUSIONS
 
 
-def diagnose_failures(report, *, read=read_public_github, strict_evidence=False):
+def diagnose_failures(report, *, read=read_public_github):
     read = StopReadsAfterRateLimit.wrap(read)
 
     return [
-        diagnose_run(report["repository"], report["head_sha"], run, read,
-                     strict_evidence=strict_evidence)
+        diagnose_run(report["repository"], report["head_sha"], run, read)
         for run in report["workflow_runs"]
         if run["status"] == "completed" and run["conclusion"] in FAILURE_CONCLUSIONS
     ]
 
 
-def diagnose_run(repository, head, run, read, *, strict_evidence=False):
+def diagnose_run(repository, head, run, read):
     attempt = run["run_attempt"]
     result = {"workflow": run["name"], "run_id": run["id"], "run_attempt": attempt,
               "conclusion": run["conclusion"], "url": run["url"]}
     try:
         if attempt is None:
             raise GitHubError("GitHub did not report the run attempt number.")
-        if strict_evidence and not positive_integer(attempt):
+        if not positive_integer(attempt):
             raise GitHubError("GitHub returned an invalid run attempt number.")
-        jobs = list_attempt_jobs(repository, head, run["id"], attempt, read,
-                                 strict_evidence=strict_evidence)
+        jobs = list_attempt_jobs(repository, head, run["id"], attempt, read)
     except GitHubError as error:
         return {**result, "status": "unavailable", "reason": str(error)}
 
     failed = [
-        describe_job(job, require_unambiguous_steps=strict_evidence) for job in jobs.values()
+        describe_job(job) for job in jobs.values()
         if job["status"] == "completed" and job["conclusion"] in FAILURE_CONCLUSIONS
     ]
     return {**result, "status": "available" if failed else "no_failed_jobs", "jobs": failed}
 
 
-def _add_attempt_job(jobs: dict[int, dict[str, object]], job, head, run_id, attempt) -> bool:
-    """Validate a row and preserve any uncertainty about its typed identity."""
+def _add_attempt_job(jobs: dict[int, dict[str, object]], job, head, run_id, attempt) -> None:
+    """Reject job identity that is not exactly bound to this run and attempt."""
     if not isinstance(job, dict) or not positive_integer(job.get("id")):
         raise GitHubError("Invalid GitHub response for a workflow job.")
+    # Missing run_attempt may rely on the attempt-scoped endpoint. A present
+    # value must have its exact JSON integer type; booleans/floats can compare equal.
     job_run, job_attempt = job.get("run_id"), job.get("run_attempt", attempt)
+    if not positive_integer(job_run) or not positive_integer(job_attempt):
+        raise GitHubError("GitHub returned a job with invalid run or attempt metadata.")
     if job_run != run_id or job.get("head_sha") != head or job_attempt != attempt:
         raise GitHubError("GitHub returned a job for a different run, attempt or commit.")
     if (not all(isinstance(job.get(key), str) and job[key]
@@ -56,15 +58,12 @@ def _add_attempt_job(jobs: dict[int, dict[str, object]], job, head, run_id, atte
     previous = jobs.setdefault(job["id"], job)
     if previous is not job and not same_job_record(previous, job):
         raise GitHubError("GitHub workflow job listing changed during pagination.")
-    # Booleans and floats may compare equal to integers but do not prove identity.
-    return bool(positive_integer(job_run) and positive_integer(job_attempt))
 
 
-def list_attempt_jobs(repository, head, run_id, attempt, read, *, strict_evidence=False):
+def list_attempt_jobs(repository, head, run_id, attempt, read):
     path = f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs"
     jobs: dict[int, dict[str, object]] = {}
     total = None
-    invalid_binding = False
     for page in range(1, 11):
         data, has_next = read(path, {"per_page": 100, "page": page})
         if (not isinstance(data, dict) or type(data.get("total_count")) is not int
@@ -75,12 +74,9 @@ def list_attempt_jobs(repository, head, run_id, attempt, read, *, strict_evidenc
         if total != data["total_count"]:
             break
         for job in data["jobs"]:
-            exact = _add_attempt_job(jobs, job, head, run_id, attempt)
-            invalid_binding |= strict_evidence and not exact
+            _add_attempt_job(jobs, job, head, run_id, attempt)
         if not has_next:
             if len(jobs) == total:
-                if invalid_binding:
-                    raise GitHubError("GitHub returned a job with invalid run or attempt metadata.")
                 return jobs
             break
     raise GitHubError("GitHub workflow job listing is incomplete.")
@@ -97,12 +93,12 @@ def same_job_record(previous, current):
                for old, new in zip(steps, current["steps"]) if isinstance(old, dict))
 
 
-def describe_job(job, *, require_unambiguous_steps=False):
+def describe_job(job):
     result = {"id": job["id"], "name": job["name"], "conclusion": job["conclusion"],
               "url": job["html_url"]}
     steps = job.get("steps")
     if (not isinstance(steps, list) or not steps or not all(valid_step(step) for step in steps)
-            or (require_unambiguous_steps and not unambiguous_steps(steps))):
+            or not unambiguous_steps(steps)):
         return {**result, "step_status": "unavailable"}
 
     failed = (step for step in steps if step["status"] == "completed"
