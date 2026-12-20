@@ -39,10 +39,20 @@ def _suite(pattern: str) -> bool:
     return outcome.wasSuccessful()
 
 
-def _with_coverage(patterns: list[str], paths: list[str]) -> bool:
+def _focused(patterns: list[str]) -> bool:
+    # Each discovery of a Hypothesis test needs a fresh Python process.
+    worker = "import sys; from scripts.check_quality import _suite; sys.exit(not _suite(sys.argv[1]))"
+    ok = True
+    for pattern in patterns:
+        result = subprocess.run([sys.executable, "-B", "-c", worker, pattern], cwd=_ROOT, check=False)
+        ok = result.returncode == 0 and ok
+    return ok
+
+
+def _with_coverage(paths: list[str]) -> bool:
     if importlib.util.find_spec("coverage") is None:
         print("Coverage.py is unavailable; optional changed-file coverage was not measured.", file=sys.stderr)
-        return _run_suites(patterns)
+        return _suite("test*.py")
 
     from coverage import Coverage
     from coverage.exceptions import CoverageException
@@ -50,7 +60,7 @@ def _with_coverage(patterns: list[str], paths: list[str]) -> bool:
     # No .coverage file is needed to show the report for the current run.
     meter = Coverage(data_file=None, config_file=False, source_pkgs=["project_controller"])
     with meter.collect():
-        ok = _run_suites(patterns)
+        ok = _suite("test*.py")
     try:
         meter.report(include=paths or None, show_missing=True)
     except CoverageException as error:
@@ -61,11 +71,9 @@ def _with_coverage(patterns: list[str], paths: list[str]) -> bool:
     return ok
 
 
-def _run_suites(patterns: list[str]) -> bool:
-    ok = True
-    for pattern in patterns:
-        ok = _suite(pattern) and ok
-    return _suite("test*.py") and ok
+def _run_suites(patterns: list[str], paths: list[str] | None = None) -> bool:
+    focused_ok = _focused(patterns)
+    return _with_coverage(paths or []) and focused_ok
 
 
 def main() -> int:
@@ -88,7 +96,7 @@ def main() -> int:
     sys.path.insert(0, str(_ROOT))
     static_ok = _statics()
     paths = [str((_ROOT / path).resolve()) for path in args.coverage_file]
-    tested = _with_coverage(args.test, paths)
+    tested = _run_suites(args.test, paths)
     return 0 if static_ok and tested else 1
 
 
