@@ -12,13 +12,24 @@ from .admission import CheckFiles, read_quality_manifest
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
 from .quality import MAX_SOURCE_BYTES
+from .repair_draft import RepairReport, build_repair_draft
 from .task_plan import inspect_plan, is_input_revision, read_snapshot
 
 _MAX_REPORT_BYTES = 192 * 1024
 _EVIDENCE_FLAGS = ("reviewed-plan", "reviewed-plan-sha256", "required-quality", "required-quality-sha256")
 
 
-class ChangeReport(TypedDict):
+class FindingSummary(TypedDict):
+    rule: str
+    line: int
+    count: int
+
+
+class _FindingField(TypedDict, total=False):
+    finding: FindingSummary
+
+
+class ChangeReport(_FindingField):
     path: str
     status: str
     coverage: str
@@ -50,57 +61,121 @@ def _blob_sha(repository: LocalGit, oid: str) -> str:
     return hashlib.sha256(repository.blob(oid, MAX_SOURCE_BYTES)).hexdigest()
 
 
-def _verify_candidate(repository: LocalGit, change: ChangedPath, tree: str, proof: ScopedProof) -> str:
+@dataclass(frozen=True)
+class ScopedCheck:
+    proof: ScopedProof
+    evidence: FileGateEvidence
+    quality: dict[str, object]
+    review_status: str
+    verdict: str
+
+    def repair(self, plan_pin: str) -> RepairReport:
+        return build_repair_draft(self.proof.task, self.proof.row, {
+            "file": self.evidence.label, "tree": self.evidence.tree,
+            "reviewed_plan_sha256": plan_pin, "quality": self.quality,
+        })
+
+
+def _verify_candidate(repository: LocalGit, change: ChangedPath, tree: str, proof: ScopedProof,
+                      *, assessing: bool) -> tuple[str, ScopedCheck | None]:
     task, row, files = proof.task, proof.row, proof.files
     result, inputs = task.get("result"), task.get("inputs")
     task_id, revision = task.get("id"), row.get("input_revision")
     if (not isinstance(task_id, str) or not isinstance(revision, str)
             or not isinstance(result, dict) or not isinstance(inputs, dict)
-            or result.get("tree") != tree or row.get("stage") != "accepted"):
-        return "review_not_current"
+            or result.get("tree") != tree or row.get("result_status") != "applicable"):
+        return "review_not_current", None
+    if not assessing and row.get("stage") != "accepted":
+        return "review_not_current", None
+    if assessing and task.get("scope") != [change.path]:
+        return "file_scope_not_exact", None
     original_pin = _blob_sha(repository, change.base_blob)
     candidate_pin = _blob_sha(repository, change.result_blob)
     if (inputs.get("quality_original") != original_pin
             or result.get("artifact_sha256") != candidate_pin):
-        return "git_blob_mismatch"
+        return "git_blob_mismatch", None
     evidence = FileGateEvidence(task_id, revision, change.path, files["policy"], files["original"],
                                 files["candidate"], candidate_pin, tree)
-    _, _, verdict = evaluate_file_gate(task, row, evidence)
-    return verdict if verdict in ("verified_for_scope", "blocked") else "quality_not_verified"
+    quality, review, verdict = evaluate_file_gate(task, row, evidence)
+    reason = verdict if verdict in ("verified_for_scope", "blocked") else "quality_not_verified"
+    return reason, ScopedCheck(proof, evidence, quality, review, verdict)
 
 
-def _coverage_reason(repository: LocalGit, change: ChangedPath, tree: str,
-                     options: list[ScopedProof]) -> str:
+def _check_path(repository: LocalGit, change: ChangedPath, tree: str, options: list[ScopedProof],
+                *, assessing: bool) -> tuple[str, ScopedCheck | None]:
     if not change.supports_file_review:
-        return "change_outside_single_file_gate"
+        return "change_outside_single_file_gate", None
     if not options:
-        return "missing_file_evidence"
+        return "missing_file_evidence", None
     if len(options) != 1:
-        return "ambiguous_file_evidence"
+        return "ambiguous_file_evidence", None
     try:
-        return _verify_candidate(repository, change, tree, options[0])
+        return _verify_candidate(repository, change, tree, options[0], assessing=assessing)
     except (OSError, ValueError, subprocess.SubprocessError, TimeoutError):
-        return "file_evidence_unavailable"
+        return "file_evidence_unavailable", None
 
 
-def _report_change(repository: LocalGit, change: ChangedPath, tree: str,
-                   proofs: dict[str, list[ScopedProof]]) -> ChangeReport:
-    reason = _coverage_reason(repository, change, tree, proofs.get(change.path, []))
-    coverage = "verified_for_scope" if reason == "verified_for_scope" else "unverified"
+def _change_row(change: ChangedPath, reason: str, *, assessing: bool) -> ChangeReport:
+    coverage = reason if reason == "verified_for_scope" or (assessing and reason == "blocked") else "unverified"
     return {"path": change.path, "status": change.status, "coverage": coverage, "reason": reason}
 
 
-def _parser() -> argparse.ArgumentParser:
+def _summarize_changes(rows: list[ChangeReport], repair: RepairReport | None) -> tuple[dict[str, object], int]:
+    counts = {key: sum(row["coverage"] == key for row in rows)
+              for key in ("blocked", "unverified", "verified_for_scope")}
+    if counts["blocked"]:
+        status, next_action, code = "blocked", "review_fix" if repair else "inspect_block", 3
+    elif not rows or counts["unverified"]:
+        status, next_action, code = "recheck", "verify_remaining_changes", 4
+    else:
+        status, next_action, code = "verified_for_scope", "continue_independent_review", 0
+    return {"status": status, "counts": counts, "next_action": next_action, "repair_draft": repair}, code
+
+
+def _report_paths(
+    repository: LocalGit, changes: list[ChangedPath], tree: str,
+    proofs: dict[str, list[ScopedProof]], *, assessment_pin: str | None,
+) -> tuple[list[ChangeReport], dict[str, object] | None, int]:
+    rows: list[ChangeReport] = []
+    repair: RepairReport | None = None
+    assessing = assessment_pin is not None
+    for change in changes:
+        reason, checked = _check_path(repository, change, tree, proofs.get(change.path, []), assessing=assessing)
+        row = _change_row(change, reason, assessing=assessing)
+        rows.append(row)
+        if assessment_pin is None or checked is None or checked.verdict != "blocked":
+            continue
+        findings = checked.quality.get("findings")
+        if isinstance(findings, list) and findings:
+            first = findings[0]
+            row["reason"] = "forbidden_import"
+            row["finding"] = {"rule": first["rule"], "line": first["line"], "count": len(findings)}
+        elif checked.review_status == "changes_requested":
+            row["reason"] = "review_changes_requested"
+        if repair is None:
+            proposed = checked.repair(assessment_pin)
+            if proposed["status"] == "prepared":
+                repair = proposed
+    if not assessing:
+        return rows, None, 0
+    summary, code = _summarize_changes(rows, repair)
+    return rows, summary, code
+
+
+def _parser(argv: list[str]) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="project_controller diff-coverage", allow_abbrev=False,
                                      description="List coverage of exact local Git changes without acceptance.")
     for name in ("repository", "base", "result"):
         parser.add_argument("--" + name, required=True, action="append")
     for flag in _EVIDENCE_FLAGS:
         parser.add_argument("--" + flag, action="append")
+    if any(arg.partition("=")[0] == "--assess-change" for arg in argv):
+        parser.add_argument("--assess-change", action="count", default=0,
+                            help="report whole-change coverage and an optional manual correction")
     return parser
 
 
-def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, str, str, list[str]]:
+def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, str, str, list[str], bool]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -116,20 +191,26 @@ def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, s
         evidence = [value[0] for value in optional]
         if not is_input_revision(evidence[1]) or not is_input_revision(evidence[3]):
             parser.error("Provide exact evidence SHA-256 pins.")
-    return args.repository[0], base, result, evidence
+    assess_count: int = getattr(args, "assess_change", 0)
+    if assess_count and (assess_count != 1 or not evidence):
+        parser.error("Provide --assess-change once with both pinned evidence files.")
+    return args.repository[0], base, result, evidence, bool(assess_count)
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence = _arguments(_parser(), argv)
+    path, base, result, evidence, assess = _arguments(_parser(argv), argv)
     try:
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
         proofs = _proofs(*evidence) if evidence else {}
+        rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
+                                                assessment_pin=evidence[1] if assess else None)
         report = {"schema_version": 1, "base_commit": base, "result_commit": result,
-                  "base_tree": base_tree, "result_tree": result_tree,
-                  "changes": [_report_change(repository, change, result_tree, proofs) for change in changes],
+                  "base_tree": base_tree, "result_tree": result_tree, "changes": rows,
                   "acceptance": "not_evaluated", "authorization": "not_evaluated"}
+        if assessment is not None:
+            report["assessment"] = assessment
         encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
         if len(encoded) + 1 > _MAX_REPORT_BYTES:
             raise InventoryError("Local coverage report exceeds its output limit.")
@@ -143,4 +224,4 @@ def diff_coverage_command(argv: list[str]) -> int:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
     print(encoded)
-    return 0
+    return code
