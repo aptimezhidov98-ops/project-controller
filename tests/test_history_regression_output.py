@@ -1,9 +1,9 @@
 """A saved newer attempt changes the advice, not the sampled GitHub report."""
 
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_wait_attempt_freshness as wait_cases
@@ -122,7 +122,7 @@ class HistoryRegressionOutputTests(unittest.TestCase):
                 path, = history.glob("*.json")
                 middle = None
 
-                def newer_writer(_evidence):
+                def newer_writer(_evidence, *, history=history, run=run, path=path):
                     nonlocal middle
                     self.assertEqual(cli(history, 3, run_id=run)[0], 0)
                     middle = path.read_bytes()

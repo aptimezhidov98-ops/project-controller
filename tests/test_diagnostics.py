@@ -1,14 +1,13 @@
 import io
 import json
 import unittest
-from urllib.error import HTTPError
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from project_controller.__main__ import main
 from project_controller.diagnostics import diagnose_failures
 from project_controller.github import GitHubError
-
 
 HEAD = "a" * 40
 

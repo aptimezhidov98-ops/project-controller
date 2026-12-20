@@ -10,9 +10,10 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from project_controller.__main__ import main
 from test_branch import branch, push, runs
 from test_github import HEAD
+
+from project_controller.__main__ import main
 
 REPO = "/repos/example/project"
 BRANCH = f"{REPO}/branches/release%2Fone"
@@ -25,10 +26,9 @@ PROTECTION = f"{BRANCH}/protection/required_status_checks"
 
 
 class Response(io.BytesIO):
-    headers = {}
-
     def __init__(self, value):
         super().__init__(json.dumps(value).encode())
+        self.headers = {}
 
 
 class SharedRateLimitTests(unittest.TestCase):

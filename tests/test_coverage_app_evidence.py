@@ -7,14 +7,22 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from project_controller.__main__ import main
 from test_branch import branch, push
 from test_coverage import rules
 from test_github import HEAD
 from test_next_action import BRANCH_FLAGS, branch_reads
 from test_shared_rate_limit import (
-    BRANCH, CHECKS, PROTECTION, REPO, RULES, STATUS, WORKFLOWS, Response,
+    BRANCH,
+    CHECKS,
+    PROTECTION,
+    REPO,
+    RULES,
+    STATUS,
+    WORKFLOWS,
+    Response,
 )
+
+from project_controller.__main__ import main
 
 APP_ID = 37
 CONTEXT = "Build"

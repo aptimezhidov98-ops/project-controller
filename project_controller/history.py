@@ -2,16 +2,15 @@
 
 import hashlib
 import json
-from pathlib import Path
 import re
 import stat
 import tempfile
+from pathlib import Path
 
 from .github import positive_integer
 from .history_lock import history_lock
 from .json_input import unambiguous_loads
 from .summary import summarize_runs
-
 
 NEXT_STEPS = {
     "passed": "The observed runs passed.",

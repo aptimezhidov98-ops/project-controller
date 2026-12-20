@@ -97,7 +97,7 @@ def _assess_budget(policy: dict[str, object], budget: int, spent: object,
 def _read_model(pair: object, index: int) -> ModelPair:
     # Preserve ValueError for invalid data in the CLI policy, including bad JSON shapes.
     if not isinstance(pair, dict):
-        raise ValueError(f"model pair {index} must be an object")
+        raise ValueError(f"model pair {index} must be an object")  # noqa: TRY004 - invalid policy uses the public ValueError contract.
     model, effort, cost, available = (
         pair.get("model"), pair.get("effort"), pair.get("cost"), pair.get("available")
     )
@@ -114,13 +114,13 @@ def _read_model(pair: object, index: int) -> ModelPair:
 
 def _validate_policy(policy: object) -> tuple[dict[str, object], int, list[ModelPair]]:
     if not isinstance(policy, dict):
-        raise ValueError("policy must be an object")
+        raise ValueError("policy must be an object")  # noqa: TRY004 - invalid policy uses the public ValueError contract.
     budget = policy.get("budget")
     if type(budget) is not int or budget < 0:
         raise ValueError("budget must be a non-negative integer")
     models = policy.get("models")
     if not isinstance(models, list):
-        raise ValueError("models must be a list of model and effort pairs")
+        raise ValueError("models must be a list of model and effort pairs")  # noqa: TRY004 - invalid policy uses the public ValueError contract.
 
     pairs = []
     seen = set()

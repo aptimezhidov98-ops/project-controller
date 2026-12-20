@@ -1,11 +1,14 @@
 import io
 import unittest
 from http.client import IncompleteRead
-from urllib.error import HTTPError, URLError
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
-from project_controller.github import GitHubError, pull_request_status, read_public_github
-
+from project_controller.github import (
+    GitHubError,
+    pull_request_status,
+    read_public_github,
+)
 
 HEAD = "a" * 40
 OTHER_HEAD = "b" * 40
@@ -134,14 +137,14 @@ class ReadPublicGitHubTests(unittest.TestCase):
         ]
         for error, expected in cases:
             with self.subTest(error=type(error)):
-                with patch("project_controller.github.urlopen", side_effect=error):
-                    with self.assertRaisesRegex(GitHubError, expected) as caught:
-                        read_public_github("repos/example/project")
+                with (patch("project_controller.github.urlopen", side_effect=error),
+                      self.assertRaisesRegex(GitHubError, expected) as caught):
+                    read_public_github("repos/example/project")
                 self.assertNotIn("private detail", str(caught.exception))
 
     def test_bad_json_does_not_echo_response(self):
         response = io.BytesIO(b"private detail")
         response.headers = {}
-        with patch("project_controller.github.urlopen", return_value=response):
-            with self.assertRaisesRegex(GitHubError, "Invalid JSON"):
-                read_public_github("repos/example/project")
+        with (patch("project_controller.github.urlopen", return_value=response),
+              self.assertRaisesRegex(GitHubError, "Invalid JSON")):
+            read_public_github("repos/example/project")
