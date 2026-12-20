@@ -15,6 +15,7 @@ from .history_attempts import (
     ATTEMPT_REGRESSION,
     AttemptEvidenceError,
     AttemptMemory,
+    TerminalObservation,
 )
 from .history_lock import history_lock
 from .json_input import unambiguous_loads
@@ -117,7 +118,8 @@ def _snapshot_memory(stored):
     return memory
 
 
-def _classify_history(path, current, report, *, baseline, contents, conflicts_only=False):
+def _classify_history(path, current, report, *, baseline, contents, conflicts_only,
+                      terminal_observations: tuple[TerminalObservation, ...]):
     stored, generation, archive = _decode_snapshot(contents, current["identity"])
     previous = stored if stored is not None and "workflow_runs" in stored else None
     head = current["head_sha"]
@@ -126,8 +128,8 @@ def _classify_history(path, current, report, *, baseline, contents, conflicts_on
     memory = stored_memory if same_head else AttemptMemory()
     if not same_head:
         _restore_other_head(memory, archive, head, bool(stored and stored.get("archive_saturated")))
-    memory.note_conflicts(report)
-    reason = memory.blocking_reason(report)
+    memory.note_conflicts(report, terminal_observations)
+    reason = (ATTEMPT_CONFLICT if conflicts_only and memory.conflicts else memory.blocking_reason(report))
     if reason == ATTEMPT_CONFLICT:
         _persist_conflict(path, stored, current, generation, memory, archive)
     if reason is not None or conflicts_only:
@@ -170,7 +172,8 @@ def _save_complete(path, stored, current, memory, archive, generation):
     return {**result, "next_step": NEXT_STEPS[current["summary"]]}
 
 
-def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED, conflicts_only=False):
+def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED, conflicts_only=False,
+                     terminal_observations: tuple[TerminalObservation, ...] = ()):
     """Compare atomically; partial observations can preserve conflicts, not replace reports."""
     wait = report.get("wait_reason", "completed")
     incomplete_wait = wait in ("timeout", "request_limit")
@@ -191,7 +194,8 @@ def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED, conflicts_onl
             return _resume_wait() if incomplete_wait else _not_saved(None)
         with history_lock(path):
             result = _classify_history(path, current, report, baseline=baseline,
-                                       contents=_read_bytes(path), conflicts_only=conflicts_only)
+                                       contents=_read_bytes(path), conflicts_only=conflicts_only,
+                                       terminal_observations=terminal_observations)
             return _resume_wait() if incomplete_wait and "reason" not in result else result
     except AttemptEvidenceError:
         return {"status": "unavailable", "reason": ATTEMPT_EVIDENCE_ERROR,
