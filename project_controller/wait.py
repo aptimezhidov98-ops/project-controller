@@ -136,6 +136,7 @@ class _PollingBudget:
 
 def _confirmed_complete(report, last, runs, previous_admissible) -> bool:
     return bool(previous_admissible and report == last and runs
+                and not report.get("pr_link_uncertainty")
                 and all(run["status"] == "completed" for run in runs))
 
 

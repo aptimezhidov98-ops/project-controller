@@ -233,21 +233,32 @@ def pull_request_status(repository, number, read=read_public_github, *, expected
     if current_state != "open" or current_head != head:
         raise GitHubError("Pull request changed during the check. Run the command again.")
 
+    linked, ambiguous = _classify_pr_runs(runs, number, head)
+    report = {"repository": repository, "pull_request": number,
+              "head_sha": head, "workflow_runs": linked}
+    if ambiguous:
+        report["pr_link_uncertainty"] = {"ambiguous_runs": ambiguous}
+    return report
+
+
+def _classify_pr_runs(runs, number, head):
     linked = []
+    ambiguous = 0
     for run in sorted(runs.values(), key=lambda run: run["id"], reverse=True):
         if run["head_sha"] != head:
             continue
         event = run["event"]
         if event != "pull_request" and not event.isspace():
             continue
-        if not any(link["number"] == number and link["head"]["sha"] == head
-                   for link in run["pull_requests"]):
-            continue
-        if event != "pull_request":
-            raise GitHubError(_INVALID_RUN_EVENT)
-        linked.append(workflow_report(run))
-    return {"repository": repository, "pull_request": number,
-            "head_sha": head, "workflow_runs": linked}
+        links = run["pull_requests"]
+        target_links = [link for link in links if link["number"] == number]
+        if any(link["head"]["sha"] == head for link in target_links):
+            if event != "pull_request":
+                raise GitHubError(_INVALID_RUN_EVENT)
+            linked.append(workflow_report(run))
+        elif event == "pull_request" and (not links or target_links):
+            ambiguous += 1
+    return linked, ambiguous
 
 
 def validate_repository(repository):

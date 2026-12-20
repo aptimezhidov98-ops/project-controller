@@ -123,7 +123,18 @@ def check(url: str, *, read=read_public_github) -> CheckView:
         return CheckView("Не удалось проверить", "Проверьте ссылку и доступность репозитория или попробуйте ещё раз.",
                          "GitHub не подтвердил нужные данные. Результат проверок неизвестен.")
 
+    return _result_view(repository, label, report)
+
+
+def _result_view(repository: str, label: str, report: dict) -> CheckView:
     runs = report["workflow_runs"]
-    title, message = _SUMMARIES[summarize_runs(runs)]
+    summary = summarize_runs(runs)
+    title, message = _SUMMARIES[summary]
     details = f"Репозиторий: {repository}\nЦель: {label}\nКоммит: {report['head_sha']}\nЗапусков: {len(runs)}"
+    if linkage := report.get("pr_link_uncertainty"):
+        if summary != "failed":
+            title = "Привязка проверок не подтверждена"
+            message = "Показаны только результаты, которые удалось связать с этим PR."
+        message += " Некоторые запуски не удалось связать с этим PR. Перепроверьте их на GitHub."
+        details += f"\nЗапусков с неясной привязкой: {linkage['ambiguous_runs']}"
     return CheckView(title, message, details)

@@ -181,13 +181,16 @@ def _collect_ci_report(args, *, strict_evidence):
             result["summary"] = "inconclusive"
     if args.history is not None:
         unverified = _compare_history(args.history, result, history_baseline, unverified)
-    return result, unverified
+    return result, unverified or bool(result.get("pr_link_uncertainty"))
 
 
 def _compare_history(path, result, baseline, rate_limited):
     if rate_limited:
         result["comparison"] = {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
         return True
+    if result.get("pr_link_uncertainty") and result.get("wait_reason") != "attempt_conflict":
+        result["comparison"] = {"status": "not_saved", "next_step": "Recheck the ambiguous PR run linkage."}
+        return False
     result["comparison"] = compare_and_save(path, result, baseline=baseline)
     unverified = result["comparison"].get("reason") in ATTEMPT_DETAILS
     if unverified and result["summary"] == "passed":
