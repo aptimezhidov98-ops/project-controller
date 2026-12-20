@@ -252,12 +252,14 @@ def _classify_pr_runs(runs, number, head):
             continue
         links = run["pull_requests"]
         target_links = [link for link in links if link["number"] == number]
-        if any(link["head"]["sha"] == head for link in target_links):
-            if event != "pull_request":
+        if event != "pull_request":
+            if any(link["head"]["sha"] == head for link in target_links):
                 raise GitHubError(_INVALID_RUN_EVENT)
-            linked.append(workflow_report(run))
-        elif event == "pull_request" and (not links or target_links):
+            continue
+        if not links or any(link["head"]["sha"] != head for link in target_links):
             ambiguous += 1
+        elif target_links:
+            linked.append(workflow_report(run))
     return linked, ambiguous
 
 

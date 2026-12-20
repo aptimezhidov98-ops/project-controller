@@ -53,7 +53,9 @@ class PRLinkUncertaintyTests(unittest.TestCase):
 
     def test_unlinked_only_is_not_a_confirmed_empty_listing_and_wrong_sha_link_is_ambiguous(self):
         cases = (dict(workflow(11, conclusion="failure"), pull_requests=[]),
-                 dict(workflow(11, conclusion="failure"), pull_requests=workflow(head=OTHER_HEAD)["pull_requests"]))
+                 dict(workflow(11, conclusion="failure"), pull_requests=workflow(head=OTHER_HEAD)["pull_requests"]),
+                 dict(workflow(11, conclusion="failure"), pull_requests=(
+                     workflow()["pull_requests"] + workflow(head=OTHER_HEAD)["pull_requests"])))
         for item in cases:
             with self.subTest(item=item), tempfile.TemporaryDirectory() as history:
                 code, report = self.invoke([item], "json", history)
