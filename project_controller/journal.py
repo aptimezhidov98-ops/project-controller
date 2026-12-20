@@ -12,7 +12,7 @@ from pathlib import Path, PureWindowsPath
 from .dispatch import inspect_dispatch
 from .history_lock import history_lock
 from .json_input import decode_local_json
-from .local_file import read_local_bytes, validate_local_path
+from .local_file import is_windows_reserved, read_local_bytes, validate_local_path
 from .task_plan import inspect_plan, is_task_id, read_snapshot
 
 _PHASES = ("unknown", "sent", "accepted", "result_received")
@@ -60,7 +60,7 @@ def _journal_path(raw):
         parts = windows_path.parts[int(bool(windows_path.anchor)):]
         if (windows_path.drive and not windows_path.root) or any(
                 part not in (".", "..") and
-                (part.rstrip(" .") != part or ":" in part or PureWindowsPath(part).is_reserved())
+                (part.rstrip(" .") != part or ":" in part or is_windows_reserved(part))
                 for part in parts):
             raise ValueError("Unsafe journal path.")
     path = Path(raw)

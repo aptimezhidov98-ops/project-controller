@@ -10,7 +10,7 @@ from pathlib import Path, PureWindowsPath
 
 from .history_lock import history_lock
 from .json_input import decode_local_json
-from .local_file import read_local_bytes, validate_local_path
+from .local_file import is_windows_reserved, read_local_bytes, validate_local_path
 from .task_plan import is_input_revision, is_task_id
 
 _STATE_NAME = "claims-v1.json"
@@ -32,7 +32,7 @@ def _state_directory(raw):
         parts = windows_path.parts[int(bool(windows_path.anchor)):]
         if (windows_path.drive and not windows_path.root) or any(
                 part not in (".", "..") and
-                (part.rstrip(" .") != part or ":" in part or PureWindowsPath(part).is_reserved())
+                (part.rstrip(" .") != part or ":" in part or is_windows_reserved(part))
                 for part in parts):
             raise ValueError("Unsafe state directory.")
     path = Path(raw)

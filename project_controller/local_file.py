@@ -1,6 +1,7 @@
 """Read a single bounded regular file through a verified local descriptor."""
 
 import hashlib
+import ntpath
 import os
 import stat
 from pathlib import PureWindowsPath
@@ -15,10 +16,19 @@ class LocalFileError(ValueError):
         self.reason = reason
 
 
+def is_windows_reserved(path: str) -> bool:
+    """Check device names across supported Python versions, including 3.15."""
+    check = getattr(ntpath, "isreserved", None)
+    if check is not None:
+        return bool(check(path))
+    legacy = getattr(PureWindowsPath(path), "is_reserved", None)
+    return bool(legacy()) if legacy is not None else True
+
+
 def validate_local_path(path: str) -> None:
     local_path = path.replace("\\", "/")
     if (local_path.startswith("//") or "://" in local_path
-            or (os.name == "nt" and PureWindowsPath(path).is_reserved())):
+            or (os.name == "nt" and is_windows_reserved(path))):
         raise LocalFileError("unsafe_path")
 
 
