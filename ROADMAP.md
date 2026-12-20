@@ -45,7 +45,15 @@ python -B -m project_controller aptimezhidov98-ops/project-controller 17 --diagn
 
 До и после команды GitHub показывал один и тот же HEAD: `0394110e191d60995f5950921fc83e3ee9b9f63a`. CLI вернул этот SHA, код `0`, `summary=passed` и `next_action.kind=continue_review`, не делая вывода о готовности к слиянию. Наблюдаемый запуск [Tests №50291969763](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50291969763) завершился успешно с первой попытки. Все три задания CI прошли: Ubuntu с Python 3.10 и 3.12, Windows с Python 3.12.
 
-Сбой проверили отдельно на обезличенных фикстурах: подменили только HTTP и вызвали точку входа CLI с диагностикой. Отчёт вернул `summary=failed` и попытку 2; из упавших шагов 8 и 2 для задания `test (Linux)` выбрал шаг 2. Код `0` означает, что отчёт сформирован. Реальный PR с упавшим CI и ручной запуск CLI на Windows с обращением к GitHub пока не проверялись.
+Сбой проверили отдельно на обезличенных фикстурах: подменили только HTTP и вызвали точку входа CLI с диагностикой. Отчёт вернул `summary=failed` и попытку 2; из упавших шагов 8 и 2 для задания `test (Linux)` выбрал шаг 2. Код `0` означает, что отчёт сформирован. Реальный PR с упавшим CI в этой приёмке не проверялся.
+
+**Живая проверка на Windows 20 декабря 2026 года.** Из чистой копии коммита `0ed9fa8b4600f98700d1016539b43c1248ae14d8` в Windows PowerShell с Python 3.15.3 выполнили разовую проверку публичного GitHub без входа:
+
+```powershell
+python -E -s -B -m project_controller aptimezhidov98-ops/project-controller --branch main --sha 0ed9fa8b4600f98700d1016539b43c1248ae14d8 --format text
+```
+
+Команда вернула код `0` и `passed`. SHA, ссылка, результат и номер попытки совпали с [Tests №50613429013](https://github.com/aptimezhidov98-ops/project-controller/actions/runs/50613429013): попытка 1, `completed/success`. Это подтверждает разовый текстовый отчёт основной ветки на этой конфигурации, но не ожидание в Windows, не работу с закрытым проектом и не ручную проверку графического окна на этом коммите.
 
 ## Что входит в первую рабочую версию
 
