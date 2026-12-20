@@ -38,46 +38,55 @@ def _text(data):
     return source
 
 
-def _within_limits(source):
-    tokens = indent = grouping = 0
+class _FStringTooLong(Exception):
+    """Stop before parsing a formatted string beyond the source budget."""
+
+
+def _bounded_tokens(source):
+    """Emit one token per outer f-string, consistently across Python versions."""
     offsets = [0]
     for line in source.split("\n")[:-1]:
         offsets.append(offsets[-1] + len(line) + 1)
     fstrings: list[int] = []
     for part in tokenize.generate_tokens(io.StringIO(source).readline):
-        # Older tokenizers emit the entire f-string as one STRING. Count the
-        # same span as one token on newer versions and cap it before AST work.
+        # Older tokenizers emit the entire f-string as one STRING.
         if part.type == _FSTRING_START:
             if not fstrings:
-                tokens += 1
-                if tokens > MAX_TOKENS:
-                    return False
+                yield part
             line, column = part.start
             fstrings.append(offsets[line - 1] + column)
-            continue
-        if fstrings:
+        elif fstrings:
             line, column = part.end
             if offsets[line - 1] + column - fstrings[0] > MAX_FSTRING_CHARS:
-                return False
+                raise _FStringTooLong
             if part.type == _FSTRING_END:
                 fstrings.pop()
-            continue
-        if (part.type == tokenize.STRING and len(part.string) > MAX_FSTRING_CHARS
-                and _FSTRING_PREFIX.match(part.string)):
-            return False
-        if part.type not in _IGNORED:
-            tokens += 1
-        if part.type == tokenize.INDENT:
-            indent += 1
-        elif part.type == tokenize.DEDENT:
-            indent -= 1
-        elif part.type == tokenize.OP:
-            if part.string in ("(", "[", "{"):
-                grouping += 1
-            elif part.string in (")", "]", "}"):
-                grouping -= 1
-        if tokens > MAX_TOKENS or indent + grouping > MAX_NESTING:
-            return False
+        else:
+            if (part.type == tokenize.STRING and len(part.string) > MAX_FSTRING_CHARS
+                    and _FSTRING_PREFIX.match(part.string)):
+                raise _FStringTooLong
+            yield part
+
+
+def _nesting_change(part: tokenize.TokenInfo) -> int:
+    if part.type == tokenize.INDENT or (part.type == tokenize.OP and part.string in ("(", "[", "{")):
+        return 1
+    if part.type == tokenize.DEDENT or (part.type == tokenize.OP and part.string in (")", "]", "}")):
+        return -1
+    return 0
+
+
+def _within_limits(source):
+    tokens = nesting = 0
+    try:
+        for part in _bounded_tokens(source):
+            if part.type not in _IGNORED:
+                tokens += 1
+            nesting += _nesting_change(part)
+            if tokens > MAX_TOKENS or nesting > MAX_NESTING:
+                return False
+    except _FStringTooLong:
+        return False
     return True
 
 
@@ -100,23 +109,32 @@ def collect_imports(data, label):
     except (RecursionError, MemoryError):
         return [], {"source_too_complex"}
 
-    package = label.split("/")[:-1]
+    return _scan_imports(tree, label.split("/")[:-1])
+
+
+def _relative_reference(node: ast.ImportFrom, package: list[str]) -> ImportRef | None:
+    if node.level > len(package):
+        return None
+    module = node.module or ""
+    if node.level:
+        anchor = package[:len(package) - node.level + 1]
+        module = ".".join([*anchor, module]) if module else ".".join(anchor)
+    return ImportRef(module, tuple(alias.name for alias in node.names), node.lineno)
+
+
+def _scan_imports(tree: ast.AST, package: list[str]) -> tuple[list[ImportRef], set[str]]:
     imports: list[ImportRef] = []
     issues: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imports.extend(ImportRef(alias.name, (), node.lineno) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            if node.level > len(package):
+            reference = _relative_reference(node, package)
+            if reference is None:
                 issues.add("relative_import_unresolved")
                 continue
-            module = node.module or ""
-            if node.level:
-                anchor = package[:len(package) - node.level + 1]
-                module = ".".join([*anchor, module]) if module else ".".join(anchor)
-            members = tuple(alias.name for alias in node.names)
-            imports.append(ImportRef(module, members, node.lineno))
-            if module == "importlib" and "import_module" in members:
+            imports.append(reference)
+            if reference.module == "importlib" and "import_module" in reference.members:
                 issues.add("dynamic_import_unresolved")
         elif ((isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMES)
               or (isinstance(node, ast.Attribute) and node.attr in _DYNAMIC_NAMES)):
