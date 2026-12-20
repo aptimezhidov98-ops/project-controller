@@ -21,6 +21,9 @@ def format_text(report):
     if report.get("wait_reason") == "attempt_conflict":
         lines.append("Unverified: GitHub returned contradictory outcomes for the same attempt.")
 
+    if linkage := report.get("pr_link_uncertainty"):
+        lines.append(f"Unverified: {linkage['ambiguous_runs']} ambiguous PR run(s); excluded from the summary.")
+
     for run in report["workflow_runs"]:
         outcome = one_line(run["conclusion"] or run["status"])
         attempt = run["run_attempt"] or "unknown"

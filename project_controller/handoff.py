@@ -145,6 +145,8 @@ def format_handoff(report):
     limited = (report.get("wait_reason") == "rate_limited"
                or report.get("freshness", {}).get("status") == "unverified")
     lines.append(_verification(report, limited))
+    if linkage := report.get("pr_link_uncertainty"):
+        lines.append(f"Unverified: {linkage['ambiguous_runs']} ambiguous PR run(s) excluded from summary.")
     reason = report.get("comparison", {}).get("reason")
     detail = ATTEMPT_DETAILS.get(reason)
     if detail is not None:

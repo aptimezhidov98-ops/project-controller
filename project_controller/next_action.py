@@ -23,6 +23,8 @@ def _freshness_action(report):
     if wait == "attempt_conflict":
         return _action("recheck", "GitHub returned contradictory outcomes for the same attempt. "
                        "Confirm a newer attempt before trusting a passing result.")
+    if report.get("pr_link_uncertainty"):
+        return _action("recheck", "Verify ambiguous workflow run linkage on GitHub before relying on this PR report.")
     if wait != "completed" or freshness not in (None, "verified"):
         return _action("recheck", "Repeat the check; the sampled result was not confirmed.")
 
