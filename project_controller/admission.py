@@ -5,6 +5,7 @@ from typing import Literal, TypedDict
 from .gate import FileGateEvidence, evaluate_file_gate
 from .json_input import decode_local_json
 from .local_file import read_local_bytes
+from .quality import PreparationRule, preparation_rule
 from .task_plan import MAX_BYTES, MAX_DEPTH, MAX_TASKS, is_task_id
 
 Status = Literal["stop", "recheck", "no_local_veto"]
@@ -68,11 +69,15 @@ def _relevant(task_id: str, tasks: dict) -> set[str]:
     return seen
 
 
+def _not_required(task: dict) -> tuple[Status, str]:
+    if {"quality_policy", "quality_original"} & task["inputs"].keys():
+        return "recheck", "quality_requirement_conflict"
+    return "no_local_veto", "not_required_in_pinned_manifest"
+
+
 def _check_task(task: dict, row: dict, files: CheckFiles | None) -> tuple[Status, str]:
     if files is None:
-        if {"quality_policy", "quality_original"} & task["inputs"].keys():
-            return "recheck", "quality_requirement_conflict"
-        return "no_local_veto", "not_required_in_pinned_manifest"
+        return _not_required(task)
     result = task.get("result")
     if result is None or row["input_revision"] is None or row["result_status"] != "applicable":
         return "recheck", "current_result_unconfirmed"
@@ -95,30 +100,60 @@ def recheck(task: str, reason: str) -> Admission:
     return {"status": "recheck", "findings": [{"task": task, "status": "recheck", "reason": reason}]}
 
 
-def evaluate_admission(document: dict, plan_report: dict, task_id: str,
-                       manifest: str, manifest_pin: str) -> Admission:
-    """Use only the already verified plan snapshot and fresh local gate evaluations."""
-    tasks = {task["id"]: task for task in document["tasks"]}
-    if task_id not in tasks:
-        return recheck(task_id, "task_not_found")
+def _before_result(task: dict, files: CheckFiles | None) -> tuple[Status, str, PreparationRule | None]:
+    if files is None:
+        status, reason = _not_required(task)
+        return status, reason, None
     try:
-        checks = read_quality_manifest(manifest, manifest_pin, document["project"])
+        rule = preparation_rule(task, files["label"], files["policy"], files["original"])
     except (OSError, ValueError):
-        return recheck(task_id, "quality_manifest_unconfirmed")
-    if checks.keys() - tasks.keys():
-        return recheck(task_id, "quality_manifest_unconfirmed")
+        return "recheck", "preparation_inputs_unconfirmed", None
+    return "no_local_veto", "preparation_inputs_verified", rule
 
-    rows = {row["id"]: row for row in plan_report["tasks"]}
+
+def _check_relevant(task_id: str, tasks: dict, rows: dict, checks: dict[str, CheckFiles | None],
+                    *, before_dispatch: bool) -> tuple[Admission, PreparationRule | None]:
     findings: list[Finding] = []
     summary: Status = "no_local_veto"
+    deferred = None
     status: Status
     for current in sorted(_relevant(task_id, tasks)):
         if current not in checks:
             status, reason = "recheck", "mandatory_quality_unknown"
+        elif before_dispatch and current == task_id:
+            status, reason, deferred = _before_result(tasks[current], checks[current])
         else:
             status, reason = _check_task(tasks[current], rows[current], checks[current])
         if status != "no_local_veto":
             findings.append({"task": current, "status": status, "reason": reason})
         if status == "stop" or (status == "recheck" and summary != "stop"):
             summary = status
-    return {"status": summary, "findings": findings}
+    return {"status": summary, "findings": findings}, deferred
+
+
+def _evaluate(document: dict, plan_report: dict, task_id: str, manifest: str, manifest_pin: str,
+              *, before_dispatch: bool) -> tuple[Admission, PreparationRule | None]:
+    tasks = {task["id"]: task for task in document["tasks"]}
+    if task_id not in tasks:
+        return recheck(task_id, "task_not_found"), None
+    try:
+        checks = read_quality_manifest(manifest, manifest_pin, document["project"])
+    except (OSError, ValueError):
+        return recheck(task_id, "quality_manifest_unconfirmed"), None
+    if checks.keys() - tasks.keys():
+        return recheck(task_id, "quality_manifest_unconfirmed"), None
+    rows = {row["id"]: row for row in plan_report["tasks"]}
+    return _check_relevant(task_id, tasks, rows, checks, before_dispatch=before_dispatch)
+
+
+def evaluate_admission(document: dict, plan_report: dict, task_id: str,
+                       manifest: str, manifest_pin: str) -> Admission:
+    """Use only the already verified plan snapshot and fresh local gate evaluations."""
+    verdict, _ = _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=False)
+    return verdict
+
+
+def evaluate_preparation(document: dict, plan_report: dict, task_id: str, manifest: str,
+                         manifest_pin: str) -> tuple[Admission, PreparationRule | None]:
+    """Check all ancestors, but only pinned pre-work inputs for the selected task."""
+    return _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=True)

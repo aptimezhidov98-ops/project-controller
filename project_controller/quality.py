@@ -7,6 +7,7 @@ import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import TypedDict
 
 from .local_file import LocalFileError, read_local_bytes
 from .python_imports import collect_imports
@@ -177,9 +178,34 @@ def _validate_file_args(args):
         raise QualityError("Invalid task identity, file label or SHA-256 pin.")
 
 
+class PreparationRule(TypedDict):
+    file: str
+    kind: str
+    rule: str
+    module: str
+    policy_sha256: str
+    original_sha256: str
+
+
+def _read_baseline(policy_path: str, original_path: str, policy_sha: str,
+                   original_sha: str) -> tuple[Rule, bytes]:
+    return (_read_rule(policy_path, policy_sha),
+            _read_pinned(original_path, original_sha, MAX_SOURCE_BYTES))
+
+
+def preparation_rule(task: dict[str, object], label: str, policy_path: str,
+                     original_path: str) -> PreparationRule:
+    """Verify the pinned pre-work inputs; do not read or evaluate a future result."""
+    if not _label(label) or task.get("scope") != [label]:
+        raise QualityError("Preparation requires an exact single-file scope.")
+    policy_sha, original_sha = _quality_pins(task)
+    rule, _ = _read_baseline(policy_path, original_path, policy_sha, original_sha)
+    return {"file": label, "kind": "python_forbidden_import", "rule": rule.id, "module": rule.module,
+            "policy_sha256": policy_sha, "original_sha256": original_sha}
+
+
 def _check_files(args, policy_sha, original_sha):
-    rule = _read_rule(args.policy, policy_sha)
-    original = _read_pinned(args.original, original_sha, MAX_SOURCE_BYTES)
+    rule, original = _read_baseline(args.policy, args.original, policy_sha, original_sha)
     candidate = _read_pinned(args.candidate, args.candidate_sha256, MAX_SOURCE_BYTES)
     return _report(rule, args, policy_sha, original_sha, original, candidate)
 
