@@ -64,6 +64,13 @@ class AttemptMemory:
         return {"known": [[identifier, *self.known[identifier]] for identifier in sorted(self.known)],
                 "conflicts": [[identifier, self.conflicts[identifier]] for identifier in sorted(self.conflicts)]}
 
+    def conflict_rows(self) -> list[list[int]]:
+        return [[identifier, self.conflicts[identifier]] for identifier in sorted(self.conflicts)]
+
+    def restore_conflicts(self, raw: object) -> None:
+        self.conflicts = dict(_validated(raw, 2))
+        self.known = {identifier: (attempt, None) for identifier, attempt in self.conflicts.items()}
+
     def note_conflicts(self, report: dict) -> None:
         for conflict in report.get("attempt_conflicts", []):
             identifier, attempt = conflict["run_id"], conflict["attempt"]
