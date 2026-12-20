@@ -220,7 +220,7 @@ class ConcurrentHistoryTests(unittest.TestCase):
         older = self.start(2, pause="commit")
         self.message(older, "paused")
         self.assertEqual(self.attempt(), 1)
-        blocked = self.completed(self.start(3))
+        blocked = self.completed(self.start(3), code=3)
         self.assertEqual(blocked["comparison"]["status"], "unavailable")
         self.assertEqual(self.attempt(), 1)
         # Both independent targets must complete even while PR 7's actual write is staged.

@@ -156,29 +156,29 @@ class UnambiguousJSONTests(unittest.TestCase):
                 path, = Path(history).glob("*.json")
                 initial = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual(initial["identity"], expected)
-                path.write_text(raw_object_with_repeated_member(initial, "identity", *pair),
-                                encoding="utf-8")
+                damaged = raw_object_with_repeated_member(initial, "identity", *pair)
+                path.write_text(damaged, encoding="utf-8")
                 new = workflow(conclusion="failure")
                 new["run_attempt"] = 2
                 code, out, err = self.invoke(flags, pr_reads(new))
-                self.assertEqual((code, err), (0, ""))
+                self.assertEqual((code, err), (3, ""))
                 result = json.loads(out)
-                self.assertEqual((result["summary"], result["comparison"]["status"]), ("failed", "first"))
+                self.assertEqual((result["summary"], result["comparison"]["status"]), ("failed", "unavailable"))
                 self.assertEqual(list(Path(history).glob("*.json")), [path])
-                stored = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual((stored["identity"], stored["workflow_runs"][0]["run_attempt"]),
-                                 (expected, 2))
+                self.assertEqual(path.read_text(encoding="utf-8"), damaged)
 
-    def test_deep_history_payload_is_still_only_an_invalid_baseline(self):
+    def test_deep_history_payload_is_preserved_and_not_confirmed(self):
         with tempfile.TemporaryDirectory() as history:
             flags = ["example/project", "7", "--history", history]
             self.assertEqual(self.invoke(flags, pr_reads(workflow()))[0], 0)
             path, = Path(history).glob("*.json")
             before = path.read_text(encoding="utf-8")
-            path.write_text(before.rstrip()[:-1] + ',"extra":' + too_deep() + "}", encoding="utf-8")
+            damaged = before.rstrip()[:-1] + ',"extra":' + too_deep() + "}"
+            path.write_text(damaged, encoding="utf-8")
             code, out, err = self.invoke(flags, pr_reads(workflow()))
-            self.assertEqual((code, err), (0, ""))
-            self.assertEqual(json.loads(out)["comparison"]["status"], "first")
+            self.assertEqual((code, err), (3, ""))
+            self.assertEqual(json.loads(out)["comparison"]["status"], "unavailable")
+            self.assertEqual(path.read_text(encoding="utf-8"), damaged)
             self.assertEqual(list(Path(history).glob("*.json")), [path])
 
     def test_unique_keys_still_produce_recommendation_and_observation(self):
