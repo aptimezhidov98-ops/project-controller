@@ -11,6 +11,7 @@ from typing import TypedDict
 from .admission import CheckFiles, read_quality_manifest
 from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
+from .diff_test_loss import compare_tests, is_test_path
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
 from .indirect_imports import ImportAssessment, assess_indirect_imports
@@ -21,6 +22,11 @@ from .task_plan import inspect_plan, is_input_revision, read_snapshot
 
 _MAX_REPORT_BYTES = 192 * 1024
 _EVIDENCE_FLAGS = ("reviewed-plan", "reviewed-plan-sha256", "required-quality", "required-quality-sha256")
+_ADVISORY_FLAGS = {
+    "compare-complexity": "report advisory Python function branch counts across both commits",
+    "compare-duplicates": "report new exact function-body repeats in the changed Python files",
+    "compare-tests": "report removed conventional Python test definitions at their old locations",
+}
 
 
 class FindingSummary(TypedDict):
@@ -208,18 +214,17 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     if any(arg.partition("=")[0] == "--follow-local-imports" for arg in argv):
         parser.add_argument("--follow-local-imports", action="count", default=0,
                             help="trace literal imports in the same pinned local Python package")
-    if any(arg.partition("=")[0] == "--compare-complexity" for arg in argv):
-        parser.add_argument("--compare-complexity", action="count", default=0,
-                            help="report advisory Python function branch counts across both commits")
-    if any(arg.partition("=")[0] == "--compare-duplicates" for arg in argv):
-        parser.add_argument("--compare-duplicates", action="count", default=0,
-                            help="report new exact function-body repeats in the changed Python files")
+    supplied = {arg.partition("=")[0] for arg in argv}
+    for name, help_text in _ADVISORY_FLAGS.items():
+        flag = "--" + name
+        if flag in supplied:
+            parser.add_argument(flag, action="count", default=0, help=help_text)
     return parser
 
 
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], bool, bool, bool, bool]:
+) -> tuple[str, str, str, list[str], bool, bool, set[str]]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -236,18 +241,18 @@ def _arguments(
         if not is_input_revision(evidence[1]) or not is_input_revision(evidence[3]):
             parser.error("Provide exact evidence SHA-256 pins.")
     assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
-    complexity, duplicates = _advisory_flags(args, parser)
-    return args.repository[0], base, result, evidence, assess, follow, complexity, duplicates
+    return args.repository[0], base, result, evidence, assess, follow, _advisory_flags(args, parser)
 
 
-def _advisory_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> tuple[bool, bool]:
-    complexity: int = getattr(args, "compare_complexity", 0)
-    duplicates: int = getattr(args, "compare_duplicates", 0)
-    if complexity > 1:
-        parser.error("Provide --compare-complexity at most once.")
-    if duplicates > 1:
-        parser.error("Provide --compare-duplicates at most once.")
-    return bool(complexity), bool(duplicates)
+def _advisory_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> set[str]:
+    selected: set[str] = set()
+    for name in _ADVISORY_FLAGS:
+        count = getattr(args, name.replace("-", "_"), 0)
+        if count > 1:
+            parser.error(f"Provide --{name} at most once.")
+        if count:
+            selected.add(name)
+    return selected
 
 
 def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -262,7 +267,7 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow, complexity, duplicates = _arguments(_parser(argv), argv)
+    path, base, result, evidence, assess, follow, advisories = _arguments(_parser(argv), argv)
     try:
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
@@ -278,8 +283,8 @@ def diff_coverage_command(argv: list[str]) -> int:
         encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
         if len(encoded) + 1 > _MAX_REPORT_BYTES:
             raise InventoryError("Local coverage report exceeds its output limit.")
-        if complexity or duplicates:
-            _attach_advisory(report, repository, changes, complexity=complexity, duplicates=duplicates)
+        if advisories:
+            _attach_advisory(report, repository, changes, advisories)
             encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
     except InventoryError as error:
         print(f"project-controller: {error}", file=sys.stderr)
@@ -294,10 +299,17 @@ def diff_coverage_command(argv: list[str]) -> int:
     return code
 
 
-def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: list[ChangedPath], *,
-                     complexity: bool, duplicates: bool) -> None:
-    files = read_function_diffs(repository, changes, with_body=duplicates)
+def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: list[ChangedPath],
+                     advisories: set[str]) -> None:
+    complexity = "compare-complexity" in advisories
+    duplicates = "compare-duplicates" in advisories
+    test_changes = [change for change in changes if change.status != "added" and is_test_path(change.path)]
+    selected = changes if complexity or duplicates else test_changes
+    files = read_function_diffs(repository, selected, with_body=duplicates)
     if complexity:
         report["complexity"] = compare_complexity(files)
     if duplicates:
         report["duplication"] = compare_duplicates(files)
+    if "compare-tests" in advisories:
+        paths = {change.path for change in test_changes}
+        report["test_comparison"] = compare_tests([file for file in files if file.path in paths])
