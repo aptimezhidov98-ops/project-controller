@@ -1,8 +1,9 @@
 import unittest
+from queue import Queue
 from threading import Event
 from unittest.mock import Mock
 
-from project_controller.beginner_signin import SignInRequest
+from project_controller.beginner_signin import SignInController, SignInRequest
 from project_controller.device_signin import SignInError
 
 
@@ -55,3 +56,26 @@ class SignInRequestTests(unittest.TestCase):
         self.request.start()
         self.assertEqual(self.request.events.get(timeout=2), ("error", None))
         self.assertTrue(self.done.wait(2))
+
+
+class SignInControllerTests(unittest.TestCase):
+    def test_cancelled_callback_never_dequeues_code_or_opens_browser(self):
+        later = []
+        open_page = Mock()
+        stale, fresh = Mock(events=Queue()), Mock(events=Queue())
+        requests = Mock(side_effect=(stale, fresh))
+        controller = SignInController(requests, later.append, Mock(), Mock(), open_page)
+        controller.toggle(check_running=False)
+        stale.events.put(("code", ("OLD", "https://github.com/login/device")))
+        controller.toggle(check_running=False)
+        stale.cancel.assert_called_once_with()
+        controller.toggle(check_running=False)
+        later.pop(0)()
+        open_page.assert_not_called()
+        self.assertIsNone(controller.token)
+        self.assertTrue(controller.in_progress)
+        fresh.events.put(("connected", "fresh token"))
+        later.pop(0)()
+        self.assertEqual(controller.token, "fresh token")
+        self.assertFalse(controller.in_progress)
+        self.assertEqual(later, [])
