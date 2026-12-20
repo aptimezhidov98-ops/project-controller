@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TypedDict
 
 from .admission import CheckFiles, read_quality_manifest
+from .diff_complexity import compare_complexity
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
 from .indirect_imports import ImportAssessment, assess_indirect_imports
@@ -205,10 +206,13 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     if any(arg.partition("=")[0] == "--follow-local-imports" for arg in argv):
         parser.add_argument("--follow-local-imports", action="count", default=0,
                             help="trace literal imports in the same pinned local Python package")
+    if any(arg.partition("=")[0] == "--compare-complexity" for arg in argv):
+        parser.add_argument("--compare-complexity", action="count", default=0,
+                            help="report advisory Python function branch counts across both commits")
     return parser
 
 
-def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, str, str, list[str], bool, bool]:
+def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, str, str, list[str], bool, bool, bool]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -225,7 +229,10 @@ def _arguments(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, s
         if not is_input_revision(evidence[1]) or not is_input_revision(evidence[3]):
             parser.error("Provide exact evidence SHA-256 pins.")
     assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
-    return args.repository[0], base, result, evidence, assess, follow
+    complexity: int = getattr(args, "compare_complexity", 0)
+    if complexity > 1:
+        parser.error("Provide --compare-complexity at most once.")
+    return args.repository[0], base, result, evidence, assess, follow, bool(complexity)
 
 
 def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -240,7 +247,7 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow = _arguments(_parser(argv), argv)
+    path, base, result, evidence, assess, follow, complexity = _arguments(_parser(argv), argv)
     try:
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
@@ -256,6 +263,9 @@ def diff_coverage_command(argv: list[str]) -> int:
         encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
         if len(encoded) + 1 > _MAX_REPORT_BYTES:
             raise InventoryError("Local coverage report exceeds its output limit.")
+        if complexity:
+            report["complexity"] = compare_complexity(repository, changes)
+            encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
     except InventoryError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1

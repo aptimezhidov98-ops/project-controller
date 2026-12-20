@@ -90,11 +90,12 @@ def _within_limits(source):
     return True
 
 
-def collect_imports(data, label):
+def parse_python_source(data: bytes) -> tuple[ast.Module | None, set[str]]:
+    """Parse bounded Python 3.10 syntax without executing source or printing diagnostics."""
     try:
         source = _text(data)
     except UnicodeError:
-        return [], {"unsupported_source"}
+        return None, {"unsupported_source"}
     try:
         # Keep source-derived parser diagnostics out of stderr. Warning flags
         # must not turn a successfully parsed input into a syntax failure.
@@ -102,13 +103,20 @@ def collect_imports(data, label):
             warnings.simplefilter("ignore", DeprecationWarning)
             warnings.simplefilter("ignore", SyntaxWarning)
             if not _within_limits(source):
-                return [], {"source_too_complex"}
+                return None, {"source_too_complex"}
             tree = ast.parse(source, feature_version=(3, 10))
     except (SyntaxError, ValueError, tokenize.TokenError):
-        return [], {"unparseable_source"}
+        return None, {"unparseable_source"}
     except (RecursionError, MemoryError):
-        return [], {"source_too_complex"}
+        return None, {"source_too_complex"}
 
+    return tree, set()
+
+
+def collect_imports(data, label):
+    tree, issues = parse_python_source(data)
+    if tree is None:
+        return [], issues
     return _scan_imports(tree, label.split("/")[:-1])
 
 
