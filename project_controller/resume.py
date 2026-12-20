@@ -5,17 +5,16 @@ import json
 import sys
 from collections import defaultdict
 
-from .draft import _REPOSITORY
 from .github import positive_integer
-from .plan import (
-    _SHA256,
-    _TREE,
+from .report_target import is_report_repository
+from .task_plan import (
     MAX_ENTRIES,
     MAX_TASKS,
-    _evaluation_order,
-    _identifier,
-    _matches,
-    _read_plan,
+    dependency_order,
+    is_input_revision,
+    is_task_id,
+    is_tree_sha,
+    read_snapshot,
 )
 
 _ENVELOPE = {"schema_version", "project", "tasks"}
@@ -28,7 +27,7 @@ _CHECKPOINT = _OBSERVATION | {"completed", "depends_on"}
 def _index(document, *, checkpoint):
     if (not isinstance(document, dict) or document.keys() != _ENVELOPE
             or type(document["schema_version"]) is not int or document["schema_version"] != 1
-            or not _identifier(document["project"]) or not isinstance(document["tasks"], list)
+            or not is_task_id(document["project"]) or not isinstance(document["tasks"], list)
             or len(document["tasks"]) > MAX_TASKS):
         raise ValueError("Invalid resume envelope.")
 
@@ -38,16 +37,15 @@ def _index(document, *, checkpoint):
         if not isinstance(row, dict) or row.keys() != fields:
             raise ValueError("Invalid resume task fields.")
         key, repo = row["id"], row["repository"]
-        if (not _identifier(key) or key in indexed
-                or not _matches(_REPOSITORY, repo) or len(repo) > 128
-                or repo.split("/")[1] in (".", "..")
+        if (not is_task_id(key) or key in indexed
+                or not is_report_repository(repo)
                 or not all(positive_integer(row[field]) for field in ("pull_request", "run_id", "run_attempt"))
-                or not _matches(_TREE, row["head_sha"]) or not _matches(_SHA256, row["input_revision"])):
+                or not is_tree_sha(row["head_sha"]) or not is_input_revision(row["input_revision"])):
             raise ValueError("Invalid resume task identity.")
         if checkpoint:
             deps = row["depends_on"]
             if (type(row["completed"]) is not bool or not isinstance(deps, list)
-                    or len(deps) > MAX_ENTRIES or not all(map(_identifier, deps))
+                    or len(deps) > MAX_ENTRIES or not all(map(is_task_id, deps))
                     or len(deps) != len(set(deps))):
                 raise ValueError("Invalid checkpoint task state.")
         indexed[key] = row
@@ -92,7 +90,7 @@ def inspect_resume(checkpoint, observation):
     conflicts = _conflicting_observations(observed)
     rows = []
     verified_chain = set()
-    for key in _evaluation_order(saved):
+    for key in dependency_order(saved):
         task = saved[key]
         evidence, reason = _evidence(task, observed.get(key), conflicting=key in conflicts)
         deps_verified = all(dep in verified_chain for dep in task["depends_on"])
@@ -126,7 +124,7 @@ def resume_command(argv):
         args = parser.parse_args(argv)
         if len(args.checkpoint) != 1 or len(args.observation) != 1:
             parser.error("ambiguous path")
-        report = inspect_resume(_read_plan(args.checkpoint[0]), _read_plan(args.observation[0]))
+        report = inspect_resume(read_snapshot(args.checkpoint[0]), read_snapshot(args.observation[0]))
         print(json.dumps(report, indent=2))
     except (OSError, ValueError):
         print("project-controller: Invalid or unreadable local resume input.", file=sys.stderr)

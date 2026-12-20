@@ -22,7 +22,7 @@ class PlanCoordinationTests(unittest.TestCase):
             payload = json.dumps(snapshot).encode()
             path.write_bytes(payload)
             before = path.stat().st_mtime_ns
-            with patch.object(planner, "_read_plan", wraps=planner._read_plan) as read, \
+            with patch.object(planner, "read_snapshot", wraps=planner.read_snapshot) as read, \
                  patch.object(planner, "inspect_plan", wraps=planner.inspect_plan) as inspect:
                 status, out, err = run_cli("plan", "--file", path, *flags)
             self.assertEqual(status, code, err)

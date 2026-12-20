@@ -180,7 +180,7 @@ class GateCoordinationTests(unittest.TestCase):
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.case.paths.values()}
         forbidden = AssertionError("offline gate must not use a network, write, or launch a process")
         with (
-            patch.object(gate, "_read_plan", wraps=gate._read_plan) as read,
+            patch.object(gate, "read_snapshot", wraps=gate.read_snapshot) as read,
             patch.object(quality, "inspect_plan", wraps=quality.inspect_plan) as inspect,
             patch("socket.socket.connect", side_effect=forbidden),
             patch("subprocess.Popen", side_effect=forbidden),
@@ -208,7 +208,7 @@ class GateCoordinationTests(unittest.TestCase):
 
     def test_duplicate_coordination_flag_is_rejected_before_io(self):
         self.prepare(gates.CLEAR)
-        with patch.object(gate, "_read_plan", side_effect=AssertionError("unexpected plan I/O")):
+        with patch.object(gate, "read_snapshot", side_effect=AssertionError("unexpected plan I/O")):
             code, out, err = self.case.invoke(extra=("--with-coordination", "--with-coordination"))
         self.assertEqual((code, out), (2, ""))
         self.assertIn("Invalid gate arguments", err)

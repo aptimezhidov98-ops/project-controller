@@ -3,6 +3,7 @@
 import re
 from email.message import Message
 from http.client import HTTPException
+from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -122,10 +123,16 @@ def _next_page_in_link(field: str, current_url: str) -> tuple[bool, bool]:
 
 
 def read_public_github(path, query=None, *, timeout=15):
-    return _read_github_api(path, query, opener=urlopen, timeout=timeout)
+    return read_api_json(path, query, opener=urlopen, timeout=timeout)
 
 
-def _read_github_api(path, query, *, opener, timeout, token=None):
+class GitHubRead(Protocol):
+    def __call__(self, path: str, query: dict | None = None) -> tuple[object, bool]: ...
+
+
+def read_api_json(path: str, query: dict | None, *, opener, timeout: float,
+                  token: str | None = None) -> tuple[object, bool]:
+    """Decode one GitHub API response; authenticated callers must bind routes and disable redirects."""
     url = f"https://api.github.com/{path}"
     if query:
         url += "?" + urlencode(query)
@@ -254,7 +261,7 @@ def workflow_report(run):
             "id": run["id"], "run_attempt": run.get("run_attempt")}
 
 
-def _valid_literal_branch_ref(name):
+def is_literal_branch_ref(name: str) -> bool:
     """Check the syntax of refs/heads/<name>, without Git's shorthand expansion."""
     if (name.endswith(".") or ".." in name or "@{" in name
             or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", name)):
@@ -284,7 +291,7 @@ def branch_status(repository, branch, read=read_public_github, *, expected_head)
         # Only an explicit null or a valid foreign branch proves non-membership.
         if run_branch is None and "head_branch" in run:
             continue
-        literal_branch = isinstance(run_branch, str) and _valid_literal_branch_ref(run_branch)
+        literal_branch = isinstance(run_branch, str) and is_literal_branch_ref(run_branch)
         if literal_branch and run_branch != branch:
             continue
         if event != "push":

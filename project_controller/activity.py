@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 
-from .plan import MAX_ENTRIES, MAX_TASKS, _identifier, _read_plan
+from .task_plan import MAX_ENTRIES, MAX_TASKS, is_task_id, read_snapshot
 
 _MAX_EPOCH = 253402300799
 _FRESH_SECONDS = 300
@@ -31,12 +31,12 @@ def _fields(value, expected):
 
 def _validate_task(task):
     if (not _fields(task, {"id", "revision", "observations"})
-            or not _identifier(task["id"]) or not _identifier(task["revision"])
+            or not is_task_id(task["id"]) or not is_task_id(task["revision"])
             or not isinstance(task["observations"], list) or len(task["observations"]) > MAX_ENTRIES):
         raise ValueError("Invalid activity task.")
     for row in task["observations"]:
         if (not _fields(row, {"kind", "revision", "at"})
-                or row["kind"] not in _ALL_KINDS or not _identifier(row["revision"])
+                or row["kind"] not in _ALL_KINDS or not is_task_id(row["revision"])
                 or not _epoch(row["at"])):
             raise ValueError("Invalid activity observation.")
 
@@ -63,7 +63,7 @@ def _status(task, as_of):
 def inspect_activity(document, as_of):
     if (not _fields(document, {"schema_version", "project", "tasks"})
             or type(document["schema_version"]) is not int or document["schema_version"] != 1
-            or not _identifier(document["project"]) or not isinstance(document["tasks"], list)
+            or not is_task_id(document["project"]) or not isinstance(document["tasks"], list)
             or len(document["tasks"]) > MAX_TASKS or not _epoch(as_of)):
         raise ValueError("Invalid activity snapshot or reference time.")
     rows = {}
@@ -97,7 +97,7 @@ def activity_command(argv):
         args = parser.parse_args(argv)
         if len(args.file) != 1 or len(args.as_of) != 1:
             parser.error("ambiguous argument")
-        report = inspect_activity(_read_plan(args.file[0]), args.as_of[0])
+        report = inspect_activity(read_snapshot(args.file[0]), args.as_of[0])
         print(json.dumps(report, indent=2))
     except (OSError, ValueError):
         print("project-controller: Invalid or unreadable local activity input.", file=sys.stderr)

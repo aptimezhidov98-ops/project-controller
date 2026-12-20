@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 
-from .plan import _SHA256, _identifier, _matches, _read_plan
+from .task_plan import is_input_revision, is_task_id, read_snapshot
 
 _MAX_OBSERVATIONS = 128
 _TARGET_FIELDS = ("task_id", "input_revision", "attempt_id")
@@ -23,8 +23,8 @@ _NEXT_ACTION = {
 
 
 def _valid_identity(row):
-    return (_identifier(row["task_id"]) and _identifier(row["attempt_id"])
-            and _matches(_SHA256, row["input_revision"]))
+    return (is_task_id(row["task_id"]) and is_task_id(row["attempt_id"])
+            and is_input_revision(row["input_revision"]))
 
 
 def _validate_event(row):
@@ -32,15 +32,15 @@ def _validate_event(row):
         raise ValueError("Invalid dispatch event.")
     has_result = row["kind"] in _RESULT_KINDS
     expected = _EVENT | {"result_sha256"} if has_result else _EVENT
-    if (row.keys() != expected or not _valid_identity(row) or not _identifier(row["event_id"])
-            or (has_result and not _matches(_SHA256, row["result_sha256"]))):
+    if (row.keys() != expected or not _valid_identity(row) or not is_task_id(row["event_id"])
+            or (has_result and not is_input_revision(row["result_sha256"]))):
         raise ValueError("Invalid dispatch event.")
 
 
 def _classify(target, observations):
     # Event IDs identify events across attempts. Filtering out stale rows first
     # would hide a reused ID when just one of its conflicting rows is current.
-    by_id = {}
+    by_id: dict[str, dict[str, object]] = {}
     conflicts = set()
     current_ids = set()
     for row in observations:
@@ -98,7 +98,7 @@ def dispatch_command(argv):
         args = parser.parse_args(argv)
         if len(args.file) != 1:
             parser.error("ambiguous argument")
-        report = inspect_dispatch(_read_plan(args.file[0]))
+        report = inspect_dispatch(read_snapshot(args.file[0]))
         print(json.dumps(report, indent=2))
     except (OSError, ValueError):
         print("project-controller: Invalid or unreadable local dispatch input.", file=sys.stderr)

@@ -12,8 +12,8 @@ from pathlib import Path, PureWindowsPath
 from .dispatch import inspect_dispatch
 from .history_lock import history_lock
 from .json_input import decode_local_json
-from .local_file import _read_local_bytes, _validate_local_path
-from .plan import _identifier, _read_plan, inspect_plan
+from .local_file import read_local_bytes, validate_local_path
+from .task_plan import inspect_plan, is_task_id, read_snapshot
 
 _PHASES = ("unknown", "sent", "accepted", "result_received")
 _MAX_BYTES = 256 * 1024
@@ -50,7 +50,7 @@ def _inspect_journal(document):
 
 
 def _journal_path(raw):
-    _validate_local_path(raw)
+    validate_local_path(raw)
     is_windows = os.name == "nt"
     raw_leaf = (raw.replace("\\", "/") if is_windows else raw).rsplit("/", 1)[-1]
     if raw_leaf in ("", ".", "..") or raw_leaf.casefold().startswith(_TEMP_PREFIX):
@@ -73,7 +73,7 @@ def _journal_path(raw):
     path = parent / path.name
     if any(part.casefold() == ".locks" for part in path.parts):
         raise ValueError("The lock directory is not a journal destination.")
-    _validate_local_path(str(path))
+    validate_local_path(str(path))
     return path
 
 
@@ -104,7 +104,7 @@ def _read_journal(path, *, allow_missing=False):
         raise ValueError("Expected a regular journal file with a single link.")
     if os.name == "nt" and os.path.normcase(str(path.resolve(strict=True))) != os.path.normcase(str(path)):
         raise ValueError("Expected the canonical Windows journal file name.")
-    raw = _read_local_bytes(str(path), _MAX_BYTES)
+    raw = read_local_bytes(str(path), _MAX_BYTES)
     return _inspect_journal(decode_local_json(raw, max_depth=_MAX_DEPTH))
 
 
@@ -205,13 +205,13 @@ def journal_command(argv):
         if any(check_options) and (any(write_options) or not all(
                 value is not None and len(value) == 1 for value in check_options)):
             parser.error("ambiguous or incomplete journal check arguments")
-        if args.expect_attempt is not None and not _identifier(args.expect_attempt[0]):
+        if args.expect_attempt is not None and not is_task_id(args.expect_attempt[0]):
             parser.error("invalid expected attempt")
         path = _journal_path(args.file[0])
         if args.through is None:
             report, _ = _read_journal(path)
             if args.plan is not None:
-                report = _inspect_journal_plan(report, _read_plan(args.plan[0]), args.expect_attempt[0])
+                report = _inspect_journal_plan(report, read_snapshot(args.plan[0]), args.expect_attempt[0])
         else:
             target = {"task_id": args.task_id[0], "input_revision": args.input_revision[0],
                       "attempt_id": args.attempt_id[0]}

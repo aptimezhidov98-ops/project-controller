@@ -48,7 +48,7 @@ class PlanManualDraftTests(unittest.TestCase):
         revision = self.rows(document)["A"]["input_revision"]
         denied = AssertionError("manual draft must not perform an external or write operation")
         with (
-            patch.object(planner, "_read_plan", wraps=planner._read_plan) as read,
+            patch.object(planner, "read_snapshot", wraps=planner.read_snapshot) as read,
             patch.object(planner, "inspect_plan", wraps=planner.inspect_plan) as inspect,
             patch("socket.socket.connect", side_effect=denied),
             patch("subprocess.Popen", side_effect=denied),
@@ -127,7 +127,7 @@ class PlanManualDraftTests(unittest.TestCase):
 
     def test_invalid_args_leave_plan_unread_and_malformed_plan_keeps_error(self):
         rev = "c" * 64
-        with patch.object(planner, "_read_plan", side_effect=AssertionError("invalid options must not read")):
+        with patch.object(planner, "read_snapshot", side_effect=AssertionError("invalid options must not read")):
             for flags in (
                 ("--draft-task", "A"), ("--input-revision", rev),
                 ("--draft-task", "A", "--input-revision", rev, "--coordination"),
