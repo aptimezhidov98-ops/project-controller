@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .git_change_inventory import ChangedPath, LocalGit
-from .python_imports import parse_python_source
+from .python_imports import MAX_TOKENS, parse_python_source
 from .quality import MAX_SOURCE_BYTES
 
 _REGULAR = {"100644", "100755"}
@@ -105,12 +105,12 @@ class _Definitions(ast.NodeVisitor):
         self.visit_FunctionDef(node)
 
 
-def _definitions(repository: LocalGit, oid: str | None, *, with_body: bool
+def _definitions(repository: LocalGit, oid: str | None, *, with_body: bool, max_tokens: int
                  ) -> tuple[dict[str, Function], str | None]:
     if oid is None:
         return {}, None
     try:
-        tree, issues = parse_python_source(repository.blob(oid, MAX_SOURCE_BYTES))
+        tree, issues = parse_python_source(repository.blob(oid, MAX_SOURCE_BYTES), max_tokens=max_tokens)
         if tree is None:
             return {}, min(issues, default="source_unavailable")
         result = _Definitions(with_body=with_body)
@@ -141,16 +141,19 @@ class FunctionFile:
     file_issue: str | None = None
 
 
-def _read_file(repository: LocalGit, change: ChangedPath, *, with_body: bool) -> FunctionFile:
+def _read_file(repository: LocalGit, change: ChangedPath, *, with_body: bool, max_tokens: int) -> FunctionFile:
     if not _supported_modes(change):
         return FunctionFile(change.path, {}, {}, file_issue="unsupported_file_change")
     old, old_issue = _definitions(
-        repository, None if change.status == "added" else change.base_blob, with_body=with_body)
+        repository, None if change.status == "added" else change.base_blob,
+        with_body=with_body, max_tokens=max_tokens)
     new, new_issue = _definitions(
-        repository, None if change.status == "deleted" else change.result_blob, with_body=with_body)
+        repository, None if change.status == "deleted" else change.result_blob,
+        with_body=with_body, max_tokens=max_tokens)
     return FunctionFile(change.path, old, new, old_issue, new_issue)
 
 
-def read_function_diffs(repository: LocalGit, changes: list[ChangedPath], *, with_body: bool) -> list[FunctionFile]:
-    return [_read_file(repository, change, with_body=with_body)
+def read_function_diffs(repository: LocalGit, changes: list[ChangedPath], *, with_body: bool,
+                        max_tokens: int = MAX_TOKENS) -> list[FunctionFile]:
+    return [_read_file(repository, change, with_body=with_body, max_tokens=max_tokens)
             for change in changes if change.path.endswith(".py")]

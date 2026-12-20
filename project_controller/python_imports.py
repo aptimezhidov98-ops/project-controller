@@ -76,21 +76,21 @@ def _nesting_change(part: tokenize.TokenInfo) -> int:
     return 0
 
 
-def _within_limits(source):
+def _within_limits(source: str, max_tokens: int) -> bool:
     tokens = nesting = 0
     try:
         for part in _bounded_tokens(source):
             if part.type not in _IGNORED:
                 tokens += 1
             nesting += _nesting_change(part)
-            if tokens > MAX_TOKENS or nesting > MAX_NESTING:
+            if tokens > max_tokens or nesting > MAX_NESTING:
                 return False
     except _FStringTooLong:
         return False
     return True
 
 
-def parse_python_source(data: bytes) -> tuple[ast.Module | None, set[str]]:
+def parse_python_source(data: bytes, *, max_tokens: int = MAX_TOKENS) -> tuple[ast.Module | None, set[str]]:
     """Parse bounded Python 3.10 syntax without executing source or printing diagnostics."""
     try:
         source = _text(data)
@@ -102,7 +102,7 @@ def parse_python_source(data: bytes) -> tuple[ast.Module | None, set[str]]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             warnings.simplefilter("ignore", SyntaxWarning)
-            if not _within_limits(source):
+            if not _within_limits(source, max_tokens):
                 return None, {"source_too_complex"}
             tree = ast.parse(source, feature_version=(3, 10))
     except (SyntaxError, ValueError, tokenize.TokenError):
@@ -113,8 +113,8 @@ def parse_python_source(data: bytes) -> tuple[ast.Module | None, set[str]]:
     return tree, set()
 
 
-def collect_imports(data, label):
-    tree, issues = parse_python_source(data)
+def collect_imports(data: bytes, label: str, *, max_tokens: int = MAX_TOKENS) -> tuple[list[ImportRef], set[str]]:
+    tree, issues = parse_python_source(data, max_tokens=max_tokens)
     if tree is None:
         return [], issues
     return _scan_imports(tree, label.split("/")[:-1])

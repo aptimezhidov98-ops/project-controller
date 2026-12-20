@@ -64,12 +64,13 @@ def _targets(changed: list[ComplexityFile], files: list[TreePythonFile]) -> tupl
     return targets, ambiguous, unavailable
 
 
-def _inspect_file(repository: LocalGit, file: TreePythonFile, targets: dict[str, set[str]]
+def _inspect_file(repository: LocalGit, file: TreePythonFile, targets: dict[str, set[str]], *, max_tokens: int
                   ) -> tuple[list[ImportHint], bool]:
     if file.blob is None:
         return [], True
     try:
-        refs, issues = collect_imports(repository.blob(file.blob, MAX_SOURCE_BYTES), file.path)
+        refs, issues = collect_imports(repository.blob(file.blob, MAX_SOURCE_BYTES), file.path,
+                                       max_tokens=max_tokens)
     except _UNAVAILABLE:
         return [], True
     matched: dict[str, int] = {}
@@ -81,7 +82,8 @@ def _inspect_file(repository: LocalGit, file: TreePythonFile, targets: dict[str,
         "*" in ref.members for ref in refs)
 
 
-def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile]) -> ContextImports:
+def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
+                           max_tokens: int) -> ContextImports:
     try:
         files = repository.python_files(tree)
     except _UNAVAILABLE:
@@ -93,7 +95,7 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
     hints: list[ImportHint] = []
     unverified = 0
     for file in selection:
-        found, unknown = _inspect_file(repository, file, targets)
+        found, unknown = _inspect_file(repository, file, targets, max_tokens=max_tokens)
         hints.extend(found)
         unverified += unknown
     return ContextImports(hints, len(selection), len(files), unverified, ambiguous, unavailable)
