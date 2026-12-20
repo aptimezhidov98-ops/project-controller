@@ -8,6 +8,14 @@ import tempfile
 from pathlib import Path
 
 from .github import positive_integer
+from .history_attempts import (
+    ATTEMPT_CONFLICT,
+    ATTEMPT_DETAILS,
+    ATTEMPT_EVIDENCE_ERROR,
+    ATTEMPT_REGRESSION,
+    AttemptEvidenceError,
+    AttemptMemory,
+)
 from .history_lock import history_lock
 from .json_input import unambiguous_loads
 from .summary import summarize_runs
@@ -23,10 +31,7 @@ NEXT_STEPS = {
 
 _UNREADABLE = object()
 _NOT_CAPTURED = object()
-ATTEMPT_REGRESSION = "attempt_regression"
-ATTEMPT_REGRESSION_DETAIL = (
-    "The observation contains an older attempt than local history records for the same run."
-)
+ATTEMPT_REGRESSION_DETAIL = ATTEMPT_DETAILS[ATTEMPT_REGRESSION]
 _CONFLICT_STEP = "Recheck the target before updating history."
 _MAX_GENERATION = (1 << 63) - 1
 
@@ -67,8 +72,57 @@ def _capture_token(path):
         return _UNREADABLE
 
 
+def _next_generation(generation: int) -> int:
+    if generation == _MAX_GENERATION:
+        raise OSError("History generation is exhausted.")
+    return generation + 1
+
+
+def _persist_state(path, previous, current, generation, memory, old_payload):
+    payload = memory.payload(previous)
+    if payload == old_payload:
+        return
+    # A conflict before any trustworthy observation has metadata but no report.
+    record = (dict(previous) if previous is not None else
+              {key: current[key] for key in ("identity", "head_sha")})
+    record.update(version=1 if previous is not None else 2, generation=_next_generation(generation))
+    record["attempt_evidence"] = payload
+    write_snapshot(path, record)
+
+
+def _classify_history(path, current, report, *, baseline, contents):
+    previous, generation, stored_head, old_payload = _decode_snapshot(contents, current["identity"])
+    same_head = stored_head == current["head_sha"]
+    memory = AttemptMemory.from_runs(previous["workflow_runs"] if same_head and previous else [])
+    if same_head and old_payload is not None:
+        memory.decode(old_payload)
+    stale_writer = baseline != _snapshot_token(contents)
+    wait = report.get("wait_reason", "completed")
+    # Never carry a conflict across revisions or overwrite newer concurrent evidence.
+    if (stored_head is not None and not same_head) and (stale_writer or wait != "completed"):
+        return {"status": "not_saved", "next_step": _CONFLICT_STEP}
+    memory.note_conflicts(report)
+    reason = ATTEMPT_CONFLICT if wait == "attempt_conflict" else memory.blocking_reason(report)
+    if reason is not None:
+        if reason == ATTEMPT_CONFLICT:
+            _persist_state(path, previous if same_head else None, current, generation, memory, old_payload)
+        return {"status": "not_saved", "reason": reason, "next_step": _CONFLICT_STEP}
+    if stale_writer and not _dominates(current, previous):
+        return {"status": "not_saved", "next_step": _CONFLICT_STEP}
+
+    result = compare_snapshots(previous, current)
+    memory.accept(current["workflow_runs"])
+    payload = memory.payload(current)
+    if result["status"] != "unchanged" or payload != old_payload:
+        record = {**current, "generation": _next_generation(generation)}
+        if payload is not None:
+            record["attempt_evidence"] = payload
+        write_snapshot(path, record)
+    return {**result, "next_step": NEXT_STEPS[current["summary"]]}
+
+
 def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED):
-    if report.get("wait_reason", "completed") != "completed":
+    if report.get("wait_reason", "completed") not in ("completed", "attempt_conflict"):
         return {"status": "not_saved", "next_step": "Resume the check to confirm the outcome."}
 
     identity = _target(report["repository"], report.get("pull_request"), report.get("branch"))
@@ -81,54 +135,60 @@ def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED):
         if baseline is _UNREADABLE:
             raise OSError("Could not read the initial history baseline.")
         with history_lock(path):
-            contents = _read_bytes(path)
-            previous, generation = _decode_snapshot(contents, identity)
-            # Classify a proven rollback even if another writer changed the baseline.
-            if _has_attempt_regression(current, previous):
-                return {"status": "not_saved", "reason": ATTEMPT_REGRESSION,
-                        "next_step": _CONFLICT_STEP}
-            if baseline != _snapshot_token(contents) and not _dominates(current, previous):
-                return {"status": "not_saved", "next_step": _CONFLICT_STEP}
-            result = compare_snapshots(previous, current)
-            if result["status"] != "unchanged":
-                if generation == _MAX_GENERATION:
-                    raise OSError("History generation is exhausted.")
-                write_snapshot(path, {**current, "generation": generation + 1})
+            return _classify_history(path, current, report, baseline=baseline, contents=_read_bytes(path))
+    except AttemptEvidenceError:
+        return {"status": "unavailable", "reason": ATTEMPT_EVIDENCE_ERROR, "next_step": _CONFLICT_STEP}
     except OSError:
         return {"status": "unavailable", "next_step": "Check access to the history directory."}
-    return {**result, "next_step": NEXT_STEPS[current["summary"]]}
 
 
 def _decode_snapshot(contents, identity):
     if contents is None:
-        return None, 0
+        return None, 0, None, None
     try:
         data = unambiguous_loads(contents.decode("utf-8"))
     except (ValueError, RecursionError):
-        return None, 0
-    generation = 0
-    if isinstance(data, dict) and "generation" in data:
-        generation = data["generation"]
-        if not positive_integer(generation) or generation > _MAX_GENERATION:
-            raise OSError("Invalid history generation.")
-    if (not isinstance(data, dict) or type(data.get("version")) is not int
-            or data["version"] != 1 or data.get("identity") != identity
-            or not isinstance(data.get("head_sha"), str)
-            or re.fullmatch(r"[0-9a-f]{40}", data["head_sha"]) is None
-            or not isinstance(data.get("workflow_runs"), list)):
-        return None, generation
-    # Python considers True and 1.0 equal to 1, but a saved PR number is an integer.
-    if type(data["identity"][-1]) is not type(identity[-1]):
-        return None, generation
-    runs = data["workflow_runs"]
-    if not all(valid_saved_run(run) for run in runs):
-        return None, generation
-    if len({run["id"] for run in runs}) != len(runs):
-        return None, generation
-    # Compare only against snapshots that agree with the shared summary rules.
-    if data.get("summary") != summarize_runs(runs):
-        return None, generation
-    return data, generation
+        return None, 0, None, None
+    generation = _snapshot_generation(data)
+    if not _valid_envelope(data, identity):
+        return None, generation, None, None
+    payload = data.get("attempt_evidence")
+    if "attempt_evidence" in data and not isinstance(payload, dict):
+        raise AttemptEvidenceError()
+    head = data["head_sha"]
+    if data["version"] == 2:
+        if set(data) != {"identity", "head_sha", "generation", "version", "attempt_evidence"}:
+            raise AttemptEvidenceError()
+        return None, generation, head, payload
+    if not _valid_snapshot(data):
+        if payload is not None:
+            raise AttemptEvidenceError()
+        return None, generation, None, None
+    return data, generation, head, payload
+
+
+def _snapshot_generation(data) -> int:
+    if not isinstance(data, dict) or "generation" not in data:
+        return 0
+    value = data["generation"]
+    if not positive_integer(value) or value > _MAX_GENERATION:
+        raise OSError("Invalid history generation.")
+    return value
+
+
+def _valid_envelope(data, identity) -> bool:
+    return (isinstance(data, dict) and type(data.get("version")) is int
+            and data["version"] in (1, 2) and data.get("identity") == identity
+            and type(data["identity"][-1]) is type(identity[-1])
+            and isinstance(data.get("head_sha"), str)
+            and re.fullmatch(r"[0-9a-f]{40}", data["head_sha"]) is not None)
+
+
+def _valid_snapshot(data) -> bool:
+    runs = data.get("workflow_runs")
+    return (isinstance(runs, list) and all(valid_saved_run(run) for run in runs)
+            and len({run["id"] for run in runs}) == len(runs)
+            and data.get("summary") == summarize_runs(runs))
 
 
 def valid_saved_run(run):
@@ -157,25 +217,6 @@ def _same_revision(candidate, other):
     return (candidate is not None and other is not None
             and candidate["identity"] == other["identity"]
             and candidate["head_sha"] == other["head_sha"])
-
-
-def _known_attempts(snapshot):
-    attempts = {}
-    for run in snapshot["workflow_runs"]:
-        run_id = run["id"]
-        if positive_integer(run_id):
-            # A duplicate ID cannot identify one attempt unambiguously.
-            attempts[run_id] = None if run_id in attempts else run["run_attempt"]
-    return {key: value for key, value in attempts.items() if positive_integer(value)}
-
-
-def _has_attempt_regression(candidate, previous):
-    """One matched run can prove a rollback even when its peers have progressed."""
-    if not _same_revision(candidate, previous):
-        return False
-    before = _known_attempts(previous)
-    return any(key in before and attempt < before[key]
-               for key, attempt in _known_attempts(candidate).items())
 
 
 def _dominates(candidate, other):

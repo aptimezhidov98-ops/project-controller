@@ -1,6 +1,6 @@
 """Render a compact report for interactive CLI use."""
 
-from .history import ATTEMPT_REGRESSION, ATTEMPT_REGRESSION_DETAIL
+from .history_attempts import ATTEMPT_DETAILS
 
 
 def one_line(value):
@@ -77,8 +77,9 @@ def format_coverage(coverage):
 
 def format_comparison(comparison, head):
     lines = [f"History: {comparison['status']}"]
-    if comparison.get("reason") == ATTEMPT_REGRESSION:
-        lines.append(f"  {ATTEMPT_REGRESSION_DETAIL}")
+    detail = ATTEMPT_DETAILS.get(comparison.get("reason"))
+    if detail is not None:
+        lines.append(f"  {detail}")
     previous_head = comparison.get("previous_head_sha")
     if previous_head and previous_head != head:
         lines.append(f"  Previous SHA: {one_line(previous_head)}")

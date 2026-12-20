@@ -1,8 +1,12 @@
 """Optional generated checks; production and default tests need only stdlib."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
-from test_history_freshness import check_transition, run
+from test_history_freshness import check_transition, report, run
+
+from project_controller.history import compare_and_save
 
 try:
     from hypothesis import given, settings
@@ -27,13 +31,43 @@ observations = st.dictionaries(
 class HistoryFreshnessProperties(unittest.TestCase):
     @settings(max_examples=250, derandomize=True, deadline=None)
     @given(before=observations, after=observations)
-    def test_only_a_proven_local_rollback_blocks_a_current_same_sha_update(self, before, after):
+    def test_number_loss_or_rollback_blocks_a_current_same_sha_update(self, before, after):
         # Oracle operates on input facts rather than a production comparator.
-        rollbacks = [key for key, (old, _) in before.items() if old is not None
-                     and key in after and after[key][0] is not None and after[key][0] < old]
-        expected = "not_saved" if rollbacks else "unchanged" if before == after else "changed"
+        cannot_confirm = any(old is not None and key in after
+                             and (after[key][0] is None or after[key][0] < old)
+                             for key, (old, _) in before.items())
+        terminal_conflict = any(
+            old is not None and key in after and after[key][0] == old
+            and state[0] == after[key][1][0] == "completed" and state[1] != after[key][1][1]
+            for key, (old, state) in before.items()
+        )
+        expected = "not_saved" if cannot_confirm else "unchanged" if before == after else "changed"
 
         def rows(facts):
             return [run(key, attempt, *state) for key, (attempt, state) in facts.items()]
 
-        check_transition(self, rows(before), rows(after), expected)
+        if not terminal_conflict:
+            check_transition(self, rows(before), rows(after), expected)
+            return
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            self.assertEqual(compare_and_save(path, report(rows(before)))["status"], "first")
+            outcome = compare_and_save(path, report(rows(after)))
+            self.assertEqual((outcome["status"], outcome["reason"]), ("not_saved", "attempt_conflict"))
+
+    @settings(max_examples=100, derandomize=True, deadline=None)
+    @given(highest=st.integers(2, 20), gap=st.lists(st.booleans(), min_size=1, max_size=5))
+    def test_lower_attempt_cannot_pass_after_arbitrary_unknown_and_absent_observations(self, highest, gap):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            peer = run(20, 1)
+            first = report([run(10, highest, conclusion="failure"), peer])
+            self.assertEqual(compare_and_save(path, first)["status"], "first")
+            for unknown in gap:
+                runs = [peer, run(10, None)] if unknown else [peer]
+                check = compare_and_save(path, report(runs))
+                self.assertEqual(check.get("reason"), "attempt_unknown" if unknown else None)
+            old = compare_and_save(path, report([run(10, highest - 1), peer]))
+            self.assertEqual((old["status"], old["reason"]), ("not_saved", "attempt_regression"))
+            self.assertEqual(compare_and_save(path, report([run(10, highest + 1), peer]))["status"],
+                             "changed")

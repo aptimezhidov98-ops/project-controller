@@ -50,10 +50,10 @@ class HistoryRegressionOutputTests(unittest.TestCase):
                     before = path.read_bytes()
                     stale = [row(2)]
                     code, output = self.wait(history, stale, stale, target=target, fmt=fmt)
-                    self.assertEqual((code, path.read_bytes()), (0, before))
+                    self.assertEqual((code, path.read_bytes()), (3, before))
                     if fmt == "json":
                         self.assertEqual((output["summary"], output["wait_reason"]),
-                                         ("passed", "completed"))
+                                         ("inconclusive", "completed"))
                         self.assertEqual(output["workflow_runs"][0]["run_attempt"], 2)
                         self.assertEqual(output["comparison"]["status"], "not_saved")
                         self.assertEqual(output["comparison"].get("reason"), "attempt_regression")
@@ -61,7 +61,8 @@ class HistoryRegressionOutputTests(unittest.TestCase):
                         self.assertEqual(output["next_action"]["head_sha"], output["head_sha"])
                         self.assertNotIn("next_step", output["comparison"])
                     else:
-                        self.assertIn("passed", output)
+                        self.assertIn("inconclusive", output)
+                        self.assertNotIn("Observed completion confirmed", output)
                         if fmt == "text":
                             self.assertIn("Wait result: completed", output)
                             self.assertIn("success | attempt 2", output)
@@ -81,7 +82,7 @@ class HistoryRegressionOutputTests(unittest.TestCase):
             for fmt in ("json", "text"):
                 with self.subTest(fmt=fmt), patch.object(wait_cases, "main", without_next_action):
                     code, output = self.wait(history, stale, stale, fmt=fmt)
-                    self.assertEqual((code, path.read_bytes()), (0, before))
+                    self.assertEqual((code, path.read_bytes()), (3, before))
                     if fmt == "json":
                         self.assertNotIn("next_action", output)
                         self.assertEqual(output["comparison"].get("reason"), "attempt_regression")
@@ -131,7 +132,7 @@ class HistoryRegressionOutputTests(unittest.TestCase):
                 # workflow page. Real writer B commits during that read.
                 code, result, stderr, _ = cli(history, 2, gate=("read", newer_writer))
                 self.assertIsNotNone(middle)
-                self.assertEqual((code, stderr, path.read_bytes()), (0, "", middle))
+                self.assertEqual((code, stderr, path.read_bytes()), (3 if reason else 0, "", middle))
                 self.assertEqual(result["comparison"]["status"], "not_saved")
                 if reason is None:
                     self.assertNotEqual(result["comparison"].get("reason"), "attempt_regression")
