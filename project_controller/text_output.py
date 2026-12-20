@@ -25,7 +25,21 @@ def format_text(report):
         lines.append(f"- {one_line(run['name'])} | {outcome} | "
                      f"attempt {attempt} | {one_line(run['url'])}")
 
-    for entry in report.get("diagnostics", []):
+    lines.extend(format_diagnostics(report.get("diagnostics", [])))
+
+    if "coverage" in report:
+        lines.extend(format_coverage(report["coverage"]))
+    comparison = report.get("comparison")
+    if comparison:
+        lines.extend(format_comparison(comparison, report["head_sha"]))
+    if "next_action" in report:
+        lines.append(format_next_action(report["next_action"]))
+    return "\n".join(lines)
+
+
+def format_diagnostics(entries):
+    lines = []
+    for entry in entries:
         lines.append(f"Diagnostics for run {entry['run_id']} | {entry['status']}")
         if "reason" in entry:
             lines.append(f"  {one_line(entry['reason'])}")
@@ -38,15 +52,7 @@ def format_text(report):
                              f"{one_line(step['conclusion'])}")
             else:
                 lines.append(f"    Step {job['step_status']}")
-
-    if "coverage" in report:
-        lines.extend(format_coverage(report["coverage"]))
-    comparison = report.get("comparison")
-    if comparison:
-        lines.extend(format_comparison(comparison, report["head_sha"]))
-    if "next_action" in report:
-        lines.append(format_next_action(report["next_action"]))
-    return "\n".join(lines)
+    return lines
 
 
 def format_next_action(action):

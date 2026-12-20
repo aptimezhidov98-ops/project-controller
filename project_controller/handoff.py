@@ -7,7 +7,6 @@ from .github import positive_integer
 from .history import ATTEMPT_REGRESSION, ATTEMPT_REGRESSION_DETAIL
 from .summary import summarize_runs
 
-
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
 _BRANCH = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*")
 _PROVIDER_MARKER = re.compile(
@@ -81,9 +80,7 @@ def _verification(report, limited):
     return "Sampled only; final results, newer attempts and merge readiness are not confirmed."
 
 
-def format_handoff(report):
-    # Budget by construction: two <=128-byte targets, full SHA, <=64 digits per
-    # reference, at most one matching link, and fixed-size counters/messages.
+def _handoff_target(report):
     repository = _safe_target(report["repository"], _REPOSITORY)
     if repository is not None and repository.split("/")[1] in (".", ".."):
         repository = None
@@ -96,6 +93,33 @@ def format_handoff(report):
     else:
         target_id = _reference(report["pull_request"])
         target = f"PR #{target_id or '[number omitted]'}"
+    return repository, target_id, target
+
+
+def _handoff_location(action, repository, target_id):
+    lines = []
+    values = {"run": action.get("run_id"), "attempt": action.get("run_attempt"),
+              "job": action.get("job_id"), "step": action.get("step", {}).get("number")}
+    references = {label: _reference(value) for label, value in values.items()}
+    if "run_id" in action:
+        location = [f"{label} {number}" for label, number in references.items() if number is not None]
+        if action["run_attempt"] is None:
+            location.append("attempt unknown")
+        if any(value is not None and references[label] is None for label, value in values.items()):
+            location.append("oversized reference omitted")
+        lines.append("Location: " + "; ".join(location) + ".")
+        # A run/job page may reveal a branch or PR identity omitted from the block.
+        if target_id is not None and (values["job"] is None or references["job"] is not None):
+            link = _verified_link(action, repository, references["run"], references["job"])
+            if link is not None:
+                lines.append(f"Link: {link}")
+    return lines
+
+
+def format_handoff(report):
+    # Budget by construction: two <=128-byte targets, full SHA, <=64 digits per
+    # reference, at most one matching link, and fixed-size counters/messages.
+    repository, target_id, target = _handoff_target(report)
 
     runs = report["workflow_runs"]
     counts = Counter(summarize_runs([run]) for run in runs)
@@ -120,21 +144,7 @@ def format_handoff(report):
     if report.get("comparison", {}).get("reason") == ATTEMPT_REGRESSION:
         lines.append(f"History not saved. {ATTEMPT_REGRESSION_DETAIL}")
     action = report["next_action"]
-    values = {"run": action.get("run_id"), "attempt": action.get("run_attempt"),
-              "job": action.get("job_id"), "step": action.get("step", {}).get("number")}
-    references = {label: _reference(value) for label, value in values.items()}
-    if "run_id" in action:
-        location = [f"{label} {number}" for label, number in references.items() if number is not None]
-        if action["run_attempt"] is None:
-            location.append("attempt unknown")
-        if any(value is not None and references[label] is None for label, value in values.items()):
-            location.append("oversized reference omitted")
-        lines.append("Location: " + "; ".join(location) + ".")
-        # A run/job page may reveal a branch or PR identity omitted from the block.
-        if target_id is not None and (values["job"] is None or references["job"] is not None):
-            link = _verified_link(action, repository, references["run"], references["job"])
-            if link is not None:
-                lines.append(f"Link: {link}")
+    lines.extend(_handoff_location(action, repository, target_id))
     message = ("Recheck after GitHub's retry delay or rate limit reset." if limited
                else _ACTIONS[action["kind"]])
     lines.append(f"Next action: {message}")
