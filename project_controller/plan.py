@@ -73,6 +73,9 @@ def _plan_parser(argv: list[str]) -> _PlanParser:
     if any(arg.partition("=")[0] in _QUALITY_DRAFT_FLAGS for arg in argv):
         for flag in _QUALITY_DRAFT_FLAGS:
             parser.add_argument(flag, action="append")
+    if any(arg.partition("=")[0] == "--before-dispatch" for arg in argv):
+        parser.add_argument("--before-dispatch", action="count", default=0,
+                            help="verify prerequisites before preparing the first manual draft")
     return parser
 
 
@@ -85,8 +88,9 @@ def plan_command(argv: list[str]) -> int:
         parser.error("ambiguous coordination flag")
     draft_request = _draft_request(args, parser)
     strict_request = _strict_request(args, parser, draft_request)
+    before_dispatch = _preparation_requested(args, parser, has_strict_request=strict_request is not None)
     if strict_request is not None and draft_request is not None:
-        return _strict_draft(args.file[0], *draft_request, *strict_request)
+        return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch)
     try:
         document = read_snapshot(args.file[0])
         report = inspect_plan(document)
@@ -108,6 +112,14 @@ def plan_command(argv: list[str]) -> int:
             row["coordination"] = coordination_advice(row)
     print(json.dumps(report, indent=2))
     return 0
+
+
+def _preparation_requested(args: argparse.Namespace, parser: _PlanParser, *,
+                           has_strict_request: bool) -> bool:
+    count: int = getattr(args, "before_dispatch", 0)
+    if count > 1 or (count and not has_strict_request):
+        parser.error("before-dispatch requires an exact strict draft request")
+    return bool(count)
 
 
 def _draft_request(args: argparse.Namespace, parser: _PlanParser) -> tuple[str, str] | None:
@@ -136,15 +148,18 @@ def _strict_request(args: argparse.Namespace, parser: _PlanParser,
 
 
 def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str,
-                  manifest_pin: str, plan_pin: str) -> int:
-    from .admission import evaluate_admission, recheck
+                  manifest_pin: str, plan_pin: str, *, before_dispatch: bool = False) -> int:
+    from .admission import evaluate_admission, evaluate_preparation, recheck
 
+    deferred = None
     try:
         document = read_snapshot(path, expected_sha256=plan_pin)
         report = inspect_plan(document)
         draft = _manual_draft(document, report, task_id, expected_revision)
         if draft["reason"] == "input_revision_mismatch":
             admission = recheck(task_id, "input_revision_mismatch")
+        elif before_dispatch:
+            admission, deferred = evaluate_preparation(document, report, task_id, manifest, manifest_pin)
         else:
             admission = evaluate_admission(document, report, task_id, manifest, manifest_pin)
     except (OSError, ValueError):
@@ -159,5 +174,31 @@ def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str
             draft["reason"] = "mandatory_quality_" + admission["status"]
         draft.update(status="not_prepared", draft=None)
     draft["admission"] = admission
+    if before_dispatch:
+        _mark_preparation(draft, deferred)
     print(_compact_json(draft))
     return 0 if draft["status"] == "prepared" else 4
+
+
+def _mark_preparation(draft, deferred):
+    payload = draft["draft"]
+    if payload is not None and deferred is not None:
+        payload["quality_after_result"] = deferred
+        if len(_compact_json(payload).encode("utf-8")) > _DRAFT_MAX_BYTES:
+            draft.update(status="not_prepared", reason="draft_too_large", draft=None)
+    draft["mode"] = "before_dispatch"
+    draft["next_action"] = _preparation_action(draft)
+
+
+def _preparation_action(draft) -> str:
+    if draft["status"] == "prepared":
+        return "review_and_copy"
+    admission = draft["admission"]
+    if admission["status"] == "stop":
+        return "resolve_quality_block"
+    if draft["reason"] == "dependency_unaccepted" and all(
+            item["reason"] == "current_result_unconfirmed" for item in admission["findings"]):
+        return "wait_for_predecessor"
+    if draft["reason"] == "accepted_in_plan" and admission["status"] == "no_local_veto":
+        return "none"
+    return "recheck"
