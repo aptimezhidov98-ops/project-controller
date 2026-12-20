@@ -294,15 +294,17 @@ class NextActionTests(unittest.TestCase):
             not_a_directory = Path(directory, "history")
             not_a_directory.write_bytes(b"untouched")
             flags = ["7", "--diagnose", "--history", str(not_a_directory)]
-            plain, _ = self.cli(flags, reads)
-            opted, _ = self.cli([*flags, "--next-action"], reads)
+            plain, _ = self.cli(flags, reads, code=3)
+            opted, _ = self.cli([*flags, "--next-action"], reads, code=3)
             self.assertEqual(not_a_directory.read_bytes(), b"untouched")
         self.assertEqual(json.loads(plain)["comparison"], {
-            "status": "unavailable", "next_step": "Check access to the history directory.",
+            "status": "unavailable", "reason": "attempt_evidence_unavailable", "next_step": "Check access to the history directory.",
         })
         report = json.loads(opted)
-        self.assertEqual(report["comparison"], {"status": "unavailable"})
-        self.assertEqual(report["next_action"]["kind"], "inspect_step")
+        self.assertEqual(report["comparison"], {"status": "unavailable", "reason": "attempt_evidence_unavailable"})
+        self.assertEqual(report["summary"], "failed")
+        self.assertEqual(report["diagnostics"][0]["jobs"][0]["step"]["number"], 3)
+        self.assertEqual(report["next_action"]["kind"], "recheck")
 
     def test_json_keeps_history_comparison_facts_and_snapshot_without_its_old_advice(self):
         failed = dict(workflow(conclusion="failure"), run_attempt=2)

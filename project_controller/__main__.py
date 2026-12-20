@@ -184,18 +184,21 @@ def _collect_ci_report(args):
 
 
 def _compare_history(path, result, baseline, rate_limited):
-    if rate_limited:
-        result["comparison"] = {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
-        return True
-    if result.get("pr_link_uncertainty") and result.get("wait_reason") != "attempt_conflict":
-        result["comparison"] = {"status": "not_saved", "next_step": "Recheck the ambiguous PR run linkage."}
-        return False
-    result["comparison"] = compare_and_save(path, result, baseline=baseline)
-    unverified = result["comparison"].get("reason") in ATTEMPT_DETAILS
+    ambiguous = bool(result.get("pr_link_uncertainty"))
+    conflicts_only = (rate_limited or ambiguous) and result.get("wait_reason") != "attempt_conflict"
+    comparison = compare_and_save(path, result, baseline=baseline, conflicts_only=conflicts_only)
+    if conflicts_only and comparison.get("reason") not in ATTEMPT_DETAILS:
+        comparison = (
+            {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}
+            if rate_limited else
+            {"status": "not_saved", "next_step": "Recheck the ambiguous PR run linkage."}
+        )
+    result["comparison"] = comparison
+    unverified = comparison.get("reason") in ATTEMPT_DETAILS
     if unverified and result["summary"] == "passed":
         result["observed_summary"] = result["summary"]
         result["summary"] = "inconclusive"
-    return unverified
+    return rate_limited or unverified
 
 
 def _run_budget_reserve(argv: list[str]) -> int:

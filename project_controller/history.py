@@ -90,7 +90,7 @@ def _persist_state(path, previous, current, generation, memory, old_payload):
     write_snapshot(path, record)
 
 
-def _classify_history(path, current, report, *, baseline, contents):
+def _classify_history(path, current, report, *, baseline, contents, conflicts_only=False):
     previous, generation, stored_head, old_payload = _decode_snapshot(contents, current["identity"])
     same_head = stored_head == current["head_sha"]
     memory = AttemptMemory.from_runs(previous["workflow_runs"] if same_head and previous else [])
@@ -98,18 +98,28 @@ def _classify_history(path, current, report, *, baseline, contents):
         memory.decode(old_payload)
     stale_writer = baseline != _snapshot_token(contents)
     wait = report.get("wait_reason", "completed")
-    # Never carry a conflict across revisions or overwrite newer concurrent evidence.
-    if (stored_head is not None and not same_head) and (stale_writer or wait != "completed"):
+    # Partial reports never advance history to another SHA or clear old evidence.
+    if not same_head and (conflicts_only or (
+            stored_head is not None and (stale_writer or wait != "completed"))):
         return {"status": "not_saved", "next_step": _CONFLICT_STEP}
     memory.note_conflicts(report)
     reason = ATTEMPT_CONFLICT if wait == "attempt_conflict" else memory.blocking_reason(report)
-    if reason is not None:
-        if reason == ATTEMPT_CONFLICT:
+    if reason is not None or conflicts_only:
+        if reason == ATTEMPT_CONFLICT or (conflicts_only and memory.conflicts):
             _persist_state(path, previous if same_head else None, current, generation, memory, old_payload)
-        return {"status": "not_saved", "reason": reason, "next_step": _CONFLICT_STEP}
+            reason = ATTEMPT_CONFLICT
+        return _not_saved(reason)
     if stale_writer and not _dominates(current, previous):
-        return {"status": "not_saved", "next_step": _CONFLICT_STEP}
+        return _not_saved(None)
+    return _save_complete(path, previous, current, memory, old_payload, generation)
 
+
+def _not_saved(reason):
+    result = {"status": "not_saved", "next_step": _CONFLICT_STEP}
+    return {**result, "reason": reason} if reason is not None else result
+
+
+def _save_complete(path, previous, current, memory, old_payload, generation):
     result = compare_snapshots(previous, current)
     memory.accept(current["workflow_runs"])
     payload = memory.payload(current)
@@ -121,8 +131,9 @@ def _classify_history(path, current, report, *, baseline, contents):
     return {**result, "next_step": NEXT_STEPS[current["summary"]]}
 
 
-def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED):
-    if report.get("wait_reason", "completed") not in ("completed", "attempt_conflict"):
+def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED, conflicts_only=False):
+    """Compare atomically; partial observations can preserve conflicts, not replace reports."""
+    if not conflicts_only and report.get("wait_reason", "completed") not in ("completed", "attempt_conflict"):
         return {"status": "not_saved", "next_step": "Resume the check to confirm the outcome."}
 
     identity = _target(report["repository"], report.get("pull_request"), report.get("branch"))
@@ -134,12 +145,17 @@ def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED):
     try:
         if baseline is _UNREADABLE:
             raise OSError("Could not read the initial history baseline.")
+        if conflicts_only and _read_bytes(path) is None:
+            return _not_saved(None)  # No baseline comparison; do not create the lock or history.
         with history_lock(path):
-            return _classify_history(path, current, report, baseline=baseline, contents=_read_bytes(path))
+            return _classify_history(path, current, report, baseline=baseline, contents=_read_bytes(path),
+                                     conflicts_only=conflicts_only)
     except AttemptEvidenceError:
-        return {"status": "unavailable", "reason": ATTEMPT_EVIDENCE_ERROR, "next_step": _CONFLICT_STEP}
+        return {"status": "unavailable", "reason": ATTEMPT_EVIDENCE_ERROR,
+                "next_step": "Check or recover the existing history snapshot before using this result."}
     except OSError:
-        return {"status": "unavailable", "next_step": "Check access to the history directory."}
+        return {"status": "unavailable", "reason": ATTEMPT_EVIDENCE_ERROR,
+                "next_step": "Check access to the history directory."}
 
 
 def _decode_snapshot(contents, identity):
@@ -147,11 +163,11 @@ def _decode_snapshot(contents, identity):
         return None, 0, None, None
     try:
         data = unambiguous_loads(contents.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return None, 0, None, None
+    except (ValueError, RecursionError) as error:
+        raise AttemptEvidenceError() from error
     generation = _snapshot_generation(data)
     if not _valid_envelope(data, identity):
-        return None, generation, None, None
+        raise AttemptEvidenceError()
     payload = data.get("attempt_evidence")
     if "attempt_evidence" in data and not isinstance(payload, dict):
         raise AttemptEvidenceError()
@@ -161,9 +177,7 @@ def _decode_snapshot(contents, identity):
             raise AttemptEvidenceError()
         return None, generation, head, payload
     if not _valid_snapshot(data):
-        if payload is not None:
-            raise AttemptEvidenceError()
-        return None, generation, None, None
+        raise AttemptEvidenceError()
     return data, generation, head, payload
 
 

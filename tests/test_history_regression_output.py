@@ -110,7 +110,7 @@ class HistoryRegressionOutputTests(unittest.TestCase):
             invalid_directory.write_bytes(b"not a directory")
             code, result = self.wait(invalid_directory, current, current)
             self.assertEqual((code, result["comparison"]["status"], result["next_action"]["kind"]),
-                             (0, "unavailable", "continue_review"))
+                             (3, "unavailable", "recheck"))
             self.assertNotEqual(result["comparison"].get("reason"), "attempt_regression")
             self.assertEqual(invalid_directory.read_bytes(), b"not a directory")
 

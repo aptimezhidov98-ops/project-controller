@@ -36,13 +36,13 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(result["changed_runs"][0]["run"]["run_attempt"], 2)
         self.assertEqual(compare_and_save(self.directory, updated)["status"], "unchanged")
 
-    def test_corrupt_storage_is_replaced_using_current_report(self):
+    def test_corrupt_storage_is_preserved_and_reported_unavailable(self):
         compare_and_save(self.directory, report())
         path, = self.directory.glob("*.json")
         for broken in ("{", '{"version": 1, "workflow_runs": [{}]}'):
             path.write_text(broken, encoding="utf-8")
-            self.assertEqual(compare_and_save(self.directory, report())["status"], "first")
-            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["head_sha"], "a" * 40)
+            self.assertEqual(compare_and_save(self.directory, report())["status"], "unavailable")
+            self.assertEqual(path.read_text(encoding="utf-8"), broken)
 
     def test_inconsistent_snapshot_is_not_used_as_previous_baseline(self):
         compare_and_save(self.directory, report())
@@ -53,12 +53,11 @@ class HistoryTests(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 snapshot = json.loads(original)
                 snapshot[field] = value
-                path.write_text(json.dumps(snapshot), encoding="utf-8")
+                damaged = json.dumps(snapshot).encode()
+                path.write_bytes(damaged)
                 result = compare_and_save(self.directory, report())
-                self.assertEqual(result["status"], "first")
-                expected = json.loads(original)
-                expected["generation"] += 1
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), expected)
+                self.assertEqual(result["status"], "unavailable")
+                self.assertEqual(path.read_bytes(), damaged)
 
     def test_generation_is_private_and_identical_observations_do_not_rewrite(self):
         first = compare_and_save(self.directory, report())
@@ -156,10 +155,10 @@ class HistoryTests(unittest.TestCase):
             with self.subTest(value=value):
                 snapshot = json.loads(original)
                 snapshot["identity"][-1] = value
-                path.write_text(json.dumps(snapshot), encoding="utf-8")
-                self.assertEqual(compare_and_save(self.directory, data)["status"], "first")
-                repaired = json.loads(path.read_text(encoding="utf-8"))
-                self.assertIs(type(repaired["identity"][-1]), int)
+                damaged = json.dumps(snapshot).encode()
+                path.write_bytes(damaged)
+                self.assertEqual(compare_and_save(self.directory, data)["status"], "unavailable")
+                self.assertEqual(path.read_bytes(), damaged)
 
     def test_empty_status_in_saved_run_invalidates_snapshot(self):
         compare_and_save(self.directory, report())
@@ -167,8 +166,10 @@ class HistoryTests(unittest.TestCase):
         snapshot = json.loads(path.read_text(encoding="utf-8"))
         snapshot["workflow_runs"][0]["status"] = ""
         snapshot["summary"] = "inconclusive"
-        path.write_text(json.dumps(snapshot), encoding="utf-8")
-        self.assertEqual(compare_and_save(self.directory, report())["status"], "first")
+        damaged = json.dumps(snapshot).encode()
+        path.write_bytes(damaged)
+        self.assertEqual(compare_and_save(self.directory, report())["status"], "unavailable")
+        self.assertEqual(path.read_bytes(), damaged)
 
     def test_new_nonempty_workflow_status_remains_a_valid_observation(self):
         data = dict(report(), summary="inconclusive")
