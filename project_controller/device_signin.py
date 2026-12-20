@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from time import monotonic
+from typing import TypeGuard
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -57,11 +58,11 @@ class _Pending:
     next_poll: float
 
 
-def _match(pattern, value):
+def _match(value: object, pattern: str | re.Pattern[str]) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
-def _bounded_int(value, minimum, maximum):
+def _bounded_int(value: object, minimum: int, maximum: int) -> TypeGuard[int]:
     return type(value) is int and minimum <= value <= maximum
 
 
@@ -69,14 +70,14 @@ class DeviceSignIn:
     """One device challenge. Call poll serially from one worker, never from Tk."""
 
     def __init__(self, client_id, *, post=post_device_form, clock=monotonic):
-        if not _match(_CLIENT_ID, client_id):
+        if not _match(client_id, _CLIENT_ID):
             raise SignInError("GitHub sign-in is not configured.")
         self._client_id = client_id
         self._post = post
         self._clock = clock
-        self._pending = None
+        self._pending: _Pending | None = None
 
-    def start(self):
+    def start(self) -> tuple[str, str]:
         self.cancel()
         started = self._clock()
         data = self._post(_DEVICE_CODE, {"client_id": self._client_id, "scope": ""})
@@ -84,8 +85,8 @@ class DeviceSignIn:
         user_code = data.get("user_code")
         expires = data.get("expires_in")
         interval = data.get("interval", 5)
-        if (not _match(r"[A-Za-z0-9]{40}", code)
-                or not _match(r"[A-Z0-9]{4}-[A-Z0-9]{4}", user_code)
+        if (not _match(code, r"[A-Za-z0-9]{40}")
+                or not _match(user_code, r"[A-Z0-9]{4}-[A-Z0-9]{4}")
                 or data.get("verification_uri") != _ACTIVATE
                 or not _bounded_int(expires, 1, 900)
                 or not _bounded_int(interval, 1, 900)):
@@ -96,17 +97,20 @@ class DeviceSignIn:
         self._pending = _Pending(code, started + expires, interval, now + interval)
         return user_code, _ACTIVATE
 
-    def cancel(self):
+    def cancel(self) -> None:
         self._pending = None
 
-    def poll(self):
+    def _expire_if_late(self, pending: _Pending, now: float) -> None:
+        if now >= pending.deadline:
+            self.cancel()
+            raise SignInError("GitHub sign-in code expired.")
+
+    def poll(self) -> str | None:
         pending = self._pending
         if pending is None:
             return None
         now = self._clock()
-        if now >= pending.deadline:
-            self.cancel()
-            raise SignInError("GitHub sign-in code expired.")
+        self._expire_if_late(pending, now)
         if now < pending.next_poll:
             return None
         try:
@@ -121,9 +125,7 @@ class DeviceSignIn:
         if self._pending is not pending:
             return None
         now = self._clock()
-        if now >= pending.deadline:
-            self.cancel()
-            raise SignInError("GitHub sign-in code expired.")
+        self._expire_if_late(pending, now)
         error = data.get("error")
         if error in ("authorization_pending", "slow_down"):
             if error == "slow_down":
@@ -134,13 +136,18 @@ class DeviceSignIn:
             pending.next_poll = now + pending.interval
             return None
         self.cancel()
-        if error == "access_denied":
-            raise SignInError("GitHub authorization was denied.")
-        if error in ("expired_token", "device_code_expired"):
-            raise SignInError("GitHub sign-in code expired.")
-        token = data.get("access_token")
-        # GitHub App (ghu_) tokens can carry permissions even with an empty scope.
-        if ("error" not in data and data.get("token_type") == "bearer"
-                and data.get("scope") == "" and _match(_TOKEN_VALUE, token)):
-            return token
-        raise SignInError("GitHub did not confirm a public-read-only OAuth session.")
+        return _token_from_reply(data)
+
+
+def _token_from_reply(data: dict[str, object]) -> str:
+    error = data.get("error")
+    if error == "access_denied":
+        raise SignInError("GitHub authorization was denied.")
+    if error in ("expired_token", "device_code_expired"):
+        raise SignInError("GitHub sign-in code expired.")
+    token = data.get("access_token")
+    # GitHub App (ghu_) tokens can carry permissions even with an empty scope.
+    if ("error" not in data and data.get("token_type") == "bearer"
+            and data.get("scope") == "" and _match(token, _TOKEN_VALUE)):
+        return token
+    raise SignInError("GitHub did not confirm a public-read-only OAuth session.")

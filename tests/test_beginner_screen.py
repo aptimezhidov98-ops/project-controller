@@ -8,10 +8,13 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from project_controller.beginner_check import CheckView
 from project_controller.beginner_screen import (
     ScreenRequest,
+    _build_window,
+    _ScreenController,
     bind_paste,
     link_from_clipboard,
 )
@@ -132,3 +135,36 @@ class BeginnerScreenTests(unittest.TestCase):
         self.assertTrue(request.start("new"))
         self.assertTrue(completed.wait(5))
         self.assertEqual(request.result().message, "new")
+
+
+    def test_anonymous_layout_has_no_auth_button_and_reconnect_message_is_safe(self):
+        tk, ttk = Mock(), Mock()
+        tk.StringVar.side_effect = lambda **_kwargs: Mock()
+        ttk.Button.side_effect = lambda *_args, **_kwargs: Mock()
+        view = _build_window(tk, ttk, sign_in_enabled=False)
+        self.assertIsNone(view.sign_in)
+        self.assertNotIn("Подключить GitHub", [call.kwargs["text"] for call in ttk.Button.call_args_list])
+        controller = _ScreenController(view, RuntimeError, None)
+        controller.bind(windows=False)
+        self.assertIsNone(controller.auth)
+        controller._check = Mock(running=False)
+        view.link.get.return_value = "https://github.com/owner/repo"
+        controller._check.result.return_value = CheckView("Подключение истекло", "Снова без входа.", "", True)
+        controller.poll()
+        view.title.set.assert_called_once_with("Подключение истекло")
+        view.check_button.configure.assert_called_with(state="normal")
+
+    def test_authentication_checker_captures_token_when_check_begins(self):
+        tk, ttk = Mock(), Mock()
+        view = _build_window(tk, ttk, sign_in_enabled=True)
+        controller = _ScreenController(view, RuntimeError, "test-client")
+        self.assertIsNotNone(controller.auth)
+        view.link.get.return_value = "https://github.com/owner/repo"
+        controller.auth.token = "initial"
+        controller._check = Mock(running=False)
+        with patch("project_controller.beginner_screen.authenticated_check") as check:
+            controller.start()
+            checker = controller._check.start.call_args.kwargs["checker"]
+            controller.auth.token = "new"
+            checker(view.link.get())
+        check.assert_called_once_with("https://github.com/owner/repo", token="initial")
