@@ -169,6 +169,35 @@ os._exit(73)
         self.assertEqual(self.report(4, units=71)["blocked_scopes"], ["task", "project", "period"])
         self.assertEqual(self.snapshot(), {})
 
+    def test_manual_estimate_for_work_and_review_is_not_reported_spending(self):
+        policy = {"budget": 70, "models": [
+            {"model": "fixture", "effort": "low", "cost": 45, "available": True},
+        ], "project_budget": {"budget": 70, "spent": 0}, "period_budget": {"budget": 70, "spent": 0}}
+        policy_path = self.directory / "policy.json"
+        policy_path.write_text(json.dumps(policy), encoding="utf-8")
+        command = (sys.executable, "-B", "-m", "project_controller", "recommend", "routine",
+                   "--policy", str(policy_path), "--all-budgets")
+
+        def recommend(spent):
+            run = subprocess.run((*command, "--spent", str(spent)), cwd=ROOT, capture_output=True,
+                                 timeout=15, check=False)
+            self.assertEqual((run.returncode, run.stderr), (0, b""))
+            return json.loads(run.stdout)
+
+        known = recommend(0)
+        self.assertEqual((known["status"], known["cost"], known["spent"]), ("suggested", 45, 0))
+        before = self.snapshot()
+        too_expensive = self.report(4, units=known["cost"] + 30)
+        self.assertEqual(too_expensive["blocked_scopes"], ["task", "project", "period"])
+        self.assertEqual(self.snapshot(), before)
+        enough = self.report(0, units=known["cost"] + 25)
+        self.assertEqual(enough["remaining"], {"task": 0, "project": 0, "period": 0})
+
+        # The two commands have no implicit synchronization; a reservation is not measured spend.
+        self.assertEqual(recommend(0), known)
+        unknown = recommend("unknown")
+        self.assertEqual((unknown["status"], unknown["spent"], unknown["cost"]), ("manual", None, None))
+
     def test_reserved_filename_is_not_overwritten_if_existing_state_is_invalid(self):
         path = self.directory / "budget-reservations-v1.sqlite3"
         path.write_bytes(b"not a database")
