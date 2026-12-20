@@ -19,11 +19,13 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.directory = Path(directory.name)
         self.invoke(0, "init")
 
-    def command(self, *args):
-        return [sys.executable, "-B", str(EXAMPLE), "--directory", str(self.directory), *args]
+    def command(self, *args, directory=None):
+        root = self.directory if directory is None else directory
+        return [sys.executable, "-B", str(EXAMPLE), "--directory", str(root), *args]
 
-    def invoke(self, code, *args):
-        result = subprocess.run(self.command(*args), capture_output=True, check=False, timeout=15)
+    def invoke(self, code, *args, directory=None):
+        result = subprocess.run(self.command(*args, directory=directory),
+                                capture_output=True, check=False, timeout=15)
         self.assertEqual(result.returncode, code, result.stderr)
         if code == 75:
             self.assertEqual((result.stdout, result.stderr), (b"", b""))
@@ -102,6 +104,28 @@ class RestartCoordinatorTests(unittest.TestCase):
                 self.assertIn(process.returncode, (0, 4), err)
                 self.assertEqual(json.loads(out)["authorization"], "not_evaluated")
         self.assertEqual(self.invoke(0, "inspect", "D")["submissions"], 1)
+
+    def test_private_directories_do_not_share_same_identity_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            other = Path(directory)
+            self.invoke(0, "init", directory=other)
+            self.invoke(75, "submit", "A", "--interrupt-after-accept")
+
+            unaffected = self.invoke(3, "inspect", "A", directory=other)
+            self.assertEqual((unaffected["reason"], unaffected["submissions"]), ("claim_not_active", 0))
+            restarted = self.invoke(0, "submit", "A")
+            other_attempt = self.invoke(0, "submit", "A", directory=other)
+            for report in (restarted, other_attempt):
+                self.assertEqual((report["status"], report["submissions"]), ("accepted", 1))
+            self.assertEqual((restarted["revision"], restarted["attempt"]),
+                             (other_attempt["revision"], other_attempt["attempt"]))
+
+            self.invoke(0, "complete", "A")
+            self.assertEqual(self.invoke(0, "review", "A")["status"], "verified")
+            self.assertEqual(self.invoke(0, "submit", "B")["submissions"], 1)
+            blocked = self.invoke(3, "submit", "B", directory=other)
+            self.assertEqual((blocked["reason"], blocked["submissions"]), ("plan_not_ready", 0))
+            self.assertEqual(self.invoke(0, "inspect", "A", directory=other), other_attempt)
 
     def test_missing_and_contradictory_receipts_never_retry(self):
         self.invoke(75, "submit", "A", "--interrupt-before-fake")
