@@ -12,6 +12,7 @@ from .github import (
     pull_request_status,
     read_public_github,
 )
+from .history_attempts import TerminalObservation
 
 
 class WaitStopped(Exception):
@@ -39,35 +40,40 @@ def wait_for_branch(repository, branch, sha, timeout, *, read=read_public_github
                            max_requests=max_requests, initial_head=sha)
 
 
+class WaitReport(dict):
+    """Normal report mapping with in-process evidence kept out of its public fields."""
+
+    def __init__(self, report: dict, reason: str, evidence: "_AttemptEvidence"):
+        super().__init__(report, wait_reason=reason)
+        self.terminal_observations = evidence.observations()
+
+
 class _AttemptEvidence:
     """Track lower bounds and conflicting terminal answers for one fixed target."""
 
     def __init__(self) -> None:
         self.highest: dict[int, int] = {}
-        self.terminal: dict[int, str] = {}
+        self.terminal: dict[tuple[int, int], str] = {}
         self.conflicts: dict[int, int] = {}
 
-    def _record(self, run_id: int, attempt: int, conclusion: str | None) -> None:
-        if self.highest.get(run_id) != attempt:
-            self.terminal.pop(run_id, None)
-        self.highest[run_id] = attempt
-        if conclusion is None:
-            return
-        previous = self.terminal.setdefault(run_id, conclusion)
+    def _record_terminal(self, run_id: int, attempt: int, conclusion: str) -> None:
+        previous = self.terminal.setdefault((run_id, attempt), conclusion)
         if previous != conclusion:
-            self.conflicts[run_id] = attempt
+            self.conflicts[run_id] = max(attempt, self.conflicts.get(run_id, 0))
 
     def observe(self, runs: list[dict]) -> bool:
         admissible = True
         recoveries = set()
         for run in runs:
             run_id, attempt = run["id"], run["run_attempt"]
+            conclusion = run["conclusion"] if run["status"] == "completed" else None
+            if attempt is not None and conclusion is not None:
+                self._record_terminal(run_id, attempt, conclusion)
             if run_id in self.highest and (attempt is None or attempt < self.highest[run_id]):
                 admissible = False
                 continue
             if attempt is not None:
-                conclusion = run["conclusion"] if run["status"] == "completed" else None
-                self._record(run_id, attempt, conclusion)
+                self.highest[run_id] = attempt
                 if run_id in self.conflicts and attempt > self.conflicts[run_id] and conclusion is not None:
                     recoveries.add(run_id)
         # A conflicting run cannot be hidden by absence or by a different run progressing.
@@ -75,6 +81,11 @@ class _AttemptEvidence:
 
     def unconfirmed(self) -> list[dict[str, int]]:
         return [{"run_id": key, "attempt": self.conflicts[key]} for key in sorted(self.conflicts)]
+
+    def observations(self) -> tuple[TerminalObservation, ...]:
+        # Deduplicated by run/attempt and bounded by the validated poll and request limits.
+        return tuple(TerminalObservation(run_id, attempt, outcome)
+                     for (run_id, attempt), outcome in self.terminal.items())
 
 
 class _PollingBudget:
@@ -145,8 +156,10 @@ def _unfinished_report(stop: WaitStopped, budget: _PollingBudget,
     if last is None:
         raise GitHubError(f"Wait stopped before first report ({stop}).") from stop
     if evidence.conflicts:
-        return {**last, "wait_reason": "attempt_conflict", "attempt_conflicts": evidence.unconfirmed()}
-    return {**last, "wait_reason": "rate_limited" if budget.throttled else str(stop)}
+        result = WaitReport(last, "attempt_conflict", evidence)
+        result["attempt_conflicts"] = evidence.unconfirmed()
+        return result
+    return WaitReport(last, "rate_limited" if budget.throttled else str(stop), evidence)
 
 
 def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initial_head=None):
@@ -165,7 +178,7 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
             if admissible:
                 budget.throttled = False
                 if _confirmed_complete(report, last, runs, previous_admissible):
-                    return {**report, "wait_reason": "completed"}
+                    return WaitReport(report, "completed", evidence)
                 last = report
                 if not evidence.conflicts:
                     trusted = report

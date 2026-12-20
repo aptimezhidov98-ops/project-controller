@@ -32,7 +32,7 @@ from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .resume import resume_command
 from .summary import summarize_runs
 from .text_output import format_text
-from .wait import wait_for_branch, wait_for_runs
+from .wait import WaitReport, wait_for_branch, wait_for_runs
 
 
 def _parse_spent(value):
@@ -186,7 +186,9 @@ def _collect_ci_report(args):
 def _compare_history(path, result, baseline, rate_limited):
     ambiguous = bool(result.get("pr_link_uncertainty"))
     conflicts_only = (rate_limited or ambiguous) and result.get("wait_reason") != "attempt_conflict"
-    comparison = compare_and_save(path, result, baseline=baseline, conflicts_only=conflicts_only)
+    terminal = result.terminal_observations if isinstance(result, WaitReport) else ()
+    comparison = compare_and_save(path, result, baseline=baseline, conflicts_only=conflicts_only,
+                                  terminal_observations=terminal)
     if conflicts_only and comparison.get("reason") not in ATTEMPT_DETAILS:
         comparison = (
             {"status": "unavailable", "next_step": "Retry after the GitHub rate limit resets."}

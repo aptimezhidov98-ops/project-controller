@@ -1,6 +1,8 @@
 """Bounded same-revision evidence kept separately from accepted report contents."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from .github import positive_integer
 
@@ -15,6 +17,14 @@ ATTEMPT_DETAILS = {
     ATTEMPT_EVIDENCE_ERROR: "Local attempt evidence could not be verified.",
 }
 _MAX_TRACKED = 4096
+
+
+class TerminalObservation(NamedTuple):
+    """A linked terminal answer for a numbered attempt on the report's pinned SHA."""
+
+    run_id: int
+    attempt: int
+    conclusion: str
 
 
 class AttemptEvidenceError(ValueError):
@@ -71,18 +81,22 @@ class AttemptMemory:
         self.conflicts = dict(_validated(raw, 2))
         self.known = {identifier: (attempt, None) for identifier, attempt in self.conflicts.items()}
 
-    def note_conflicts(self, report: dict) -> None:
+    def note_conflicts(self, report: dict, terminal_observations: Iterable[TerminalObservation] = ()) -> None:
         for conflict in report.get("attempt_conflicts", []):
             identifier, attempt = conflict["run_id"], conflict["attempt"]
             highest, _ = self.known.get(identifier, (0, None))
             if attempt > highest:
                 self.known[identifier] = (attempt, None)
             self.conflicts[identifier] = max(attempt, self.conflicts.get(identifier, 0))
+        for observation in terminal_observations:
+            self._compare_terminal(*observation)
         for run in report["workflow_runs"]:
-            identifier, attempt, terminal = run["id"], run["run_attempt"], _terminal(run)
-            old, prior = self.known.get(identifier, (None, None))
-            if attempt is not None and attempt == old and prior is not None and terminal not in (None, prior):
-                self.conflicts[identifier] = attempt
+            self._compare_terminal(run["id"], run["run_attempt"], _terminal(run))
+
+    def _compare_terminal(self, run_id: int, attempt: int | None, conclusion: str | None) -> None:
+        old, prior = self.known.get(run_id, (None, None))
+        if attempt is not None and attempt == old and prior is not None and conclusion not in (None, prior):
+            self.conflicts[run_id] = max(attempt, self.conflicts.get(run_id, 0))
 
     def blocking_reason(self, report: dict) -> str | None:
         rows = {run["id"]: run for run in report["workflow_runs"]}
