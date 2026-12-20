@@ -49,8 +49,8 @@ class ClaimBudgetRestartTests(unittest.TestCase):
         self.assertEqual(receipt["authorization"], "not_evaluated")
         return receipt
 
-    def budget_options(self, attempt=_ATTEMPT):
-        return ["budget-reserve", "--state-dir", str(self.budgets), "--project", _PROJECT,
+    def budget_options(self, attempt=_ATTEMPT, project=_PROJECT):
+        return ["budget-reserve", "--state-dir", str(self.budgets), "--project", project,
                 "--task", "A", "--period", "dec", "--attempt", attempt, "--units", "45",
                 "--task-limit", "70", "--project-limit", "70", "--period-limit", "70"]
 
@@ -96,3 +96,27 @@ class ClaimBudgetRestartTests(unittest.TestCase):
         self.assertEqual(self.cli(args(self.claims, close=True))["status"], "closed")
         self.assertEqual(self.resume_exact(), ("closed", None))
         self.assertEqual(list(self.budgets.iterdir()), [])
+
+    def test_confirmed_close_and_its_replay_do_not_change_either_projects_budget(self):
+        second_project = "second-project"
+        other_claims = self.claims.parent / second_project
+        other_claims.mkdir(mode=0o700)
+        self.stop_after(args(self.claims), self.budget_options())
+        self.cli(args(other_claims))
+        self.assertEqual(self.cli(self.budget_options(project=second_project), 4)["blocked_scopes"], ["period"])
+        ledger, = self.budgets.iterdir()
+        before = ledger.read_bytes()
+
+        closed = self.cli(args(self.claims, close=True))
+        self.assertEqual(closed["status"], "closed")
+        self.assertEqual(self.cli(args(self.claims, close=True))["status"], "already_closed")
+        self.assertEqual(self.cli(args(other_claims, inspect=True))["status"], "active")
+        replay = self.cli(self.budget_options())
+        self.assertEqual((replay["status"], replay["remaining"]), ("already_reserved", _LEFT))
+        self.assertEqual(self.cli(self.budget_options(project=second_project), 4)["blocked_scopes"], ["period"])
+        self.assertEqual(ledger.read_bytes(), before)
+
+        # The serialized close result alone cannot identify its project's budget.
+        other_closed = self.cli(args(other_claims, close=True))
+        self.assertEqual(other_closed, closed)
+        self.assertEqual(ledger.read_bytes(), before)
