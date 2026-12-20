@@ -179,27 +179,29 @@ def _collect_ci_report(args, *, strict_evidence):
     return result, unverified
 
 
-def main():
-    if sys.argv[1:2] == ["claim"]:
-        return claim_command(sys.argv[2:])
-    if sys.argv[1:2] == ["journal"]:
-        return journal_command(sys.argv[2:])
-    if sys.argv[1:2] == ["dispatch"]:
-        return dispatch_command(sys.argv[2:])
-    if sys.argv[1:2] == ["activity"]:
-        return activity_command(sys.argv[2:])
-    if sys.argv[1:2] == ["resume"]:
-        return resume_command(sys.argv[2:])
-    if sys.argv[1:2] == ["gate"]:
-        return gate_command(sys.argv[2:])
-    if sys.argv[1:2] == ["quality"]:
-        return quality_command(sys.argv[2:])
-    if sys.argv[1:2] == ["plan"]:
-        return plan_command(sys.argv[2:])
-    if sys.argv[1:2] == ["draft"]:
-        return draft_command(sys.argv[2:])
-    if sys.argv[1:2] == ["recommend"]:
-        return recommend_command(sys.argv[2:])
+_LOCAL_COMMANDS = {
+    "activity": activity_command,
+    "claim": claim_command,
+    "dispatch": dispatch_command,
+    "draft": draft_command,
+    "gate": gate_command,
+    "journal": journal_command,
+    "plan": plan_command,
+    "quality": quality_command,
+    "recommend": recommend_command,
+    "resume": resume_command,
+}
+
+
+def _render_ci_report(result: dict[str, object], output_format: str) -> str:
+    if output_format == "text":
+        return format_text(result)
+    if output_format == "handoff":
+        return format_handoff(result)
+    return json.dumps(result, indent=2)
+
+
+def _run_ci_command() -> int:
     args = _parse_ci_arguments()
     wants_action = args.next_action or args.format == "handoff"
     try:
@@ -215,13 +217,15 @@ def main():
         if "comparison" in result:
             # Keep the history facts, not a second recommendation.
             result["comparison"].pop("next_step", None)
-    if args.format == "text":
-        print(format_text(result))
-    elif args.format == "handoff":
-        print(format_handoff(result))
-    else:
-        print(json.dumps(result, indent=2))
+    print(_render_ci_report(result, args.format))
     return 0 if not unverified and result.get("wait_reason", "completed") == "completed" else 3
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv and (command := _LOCAL_COMMANDS.get(argv[0])) is not None:
+        return command(argv[1:])
+    return _run_ci_command()
 
 
 if __name__ == "__main__":

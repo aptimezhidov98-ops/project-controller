@@ -15,7 +15,7 @@ from test_plan_local import run_cli
 from test_shared_rate_limit import BRANCH, RULES, Response
 
 ENV = {"COLUMNS": "80", "LINES": "24", "LC_ALL": "C", "LANGUAGE": "C", "NO_COLOR": "1"}
-COMMANDS = ("draft", "plan", "quality", "recommend")
+COMMANDS = ("activity", "claim", "dispatch", "draft", "gate", "journal", "plan", "quality", "recommend", "resume")
 
 USAGE = """usage: pc [-h] [--branch BRANCH] [--sha SHA] [--format {json,text,handoff}]
           [--history DIR] [--coverage] [--diagnose] [--next-action] [--wait]
