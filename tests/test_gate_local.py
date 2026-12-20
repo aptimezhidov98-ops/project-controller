@@ -132,6 +132,61 @@ class GateLocalTests(unittest.TestCase):
         self.assertEqual(self.invoke(), report)
         self.assertEqual({p: p.read_bytes() for p in self.directory.iterdir()}, before)
 
+    def test_opt_in_repair_draft_preserves_gate_rejection_and_excludes_private_source(self):
+        candidate = b"# PRIVATE do not copy\n" + FORBIDDEN + FORBIDDEN
+        self.fixture(candidate)
+        baseline = self.invoke()
+        code, out, err = self.invoke(extra=("--draft-fix",))
+        self.assertEqual((code, err), (3, ""))
+        self.assertNotIn("PRIVATE", out)
+        self.assertNotIn("from pkg.ui import render", out)
+        report = json.loads(out)
+        draft = report.pop("repair_draft")
+        self.assertEqual(report, json.loads(baseline[1]))
+        self.assertEqual((draft["status"], draft["authorization"]), ("prepared", "not_evaluated"))
+        content = draft["draft"]
+        self.assertEqual((content["file"], content["lines"], content["rule"]), (FILE, [2, 3], POLICY["rule"]["id"]))
+        self.assertEqual((content["tree"], content["candidate_sha256"]), (TREE, sha(candidate)))
+        self.assertEqual(content["input_revision"], self.flags["--input-revision"])
+        self.assertEqual(content["reviewed_plan_sha256"], self.flags["--reviewed-plan-sha256"])
+        self.assertIn("independent review", content["recheck"])
+        self.assertEqual(self.invoke(extra=("--draft-fix",)), (code, out, err))
+
+    def test_repair_draft_is_withheld_without_proven_current_file_violation(self):
+        for candidate, decision, tree, code, reason in (
+            (CLEAR, "accepted", TREE, 0, "no_proven_file_violation"),
+            (CLEAR, "changes_requested", TREE, 3, "no_proven_file_violation"),
+            (b"from pkg import *\n", "accepted", TREE, 4, "no_proven_file_violation"),
+            (FORBIDDEN, "accepted", "a" * 40, 3, "result_not_current_for_file"),
+        ):
+            with self.subTest(candidate=candidate, decision=decision, tree=tree):
+                self.fixture(candidate)
+                self.task["review"]["decision"] = decision
+                self.flags["--reviewed-plan-sha256"] = self.write_plan()
+                actual, out, err = self.invoke(extra=("--draft-fix",), tree=tree)
+                self.assertEqual((actual, err), (code, ""))
+                self.assertEqual(json.loads(out)["repair_draft"], {
+                    "status": "not_prepared", "reason": reason, "authorization": "not_evaluated", "draft": None,
+                })
+
+    def test_repair_draft_bounds_and_pins_do_not_hide_gate_findings(self):
+        self.fixture(FORBIDDEN * 64)
+        code, out, err = self.invoke(extra=("--draft-fix",))
+        self.assertEqual((code, err), (3, ""))
+        draft = json.loads(out)["repair_draft"]["draft"]
+        self.assertEqual(draft["lines"], list(range(1, 65)))
+
+        self.fixture(FORBIDDEN * 65)
+        code, out, err = self.invoke(extra=("--draft-fix",))
+        self.assertEqual((code, err), (3, ""))
+        report = json.loads(out)
+        self.assertEqual(len(report["quality"]["findings"]), 65)
+        self.assertEqual((report["repair_draft"]["reason"], report["repair_draft"]["draft"]),
+                         ("too_many_findings", None))
+        self.assert_invalid(self.invoke(extra=("--draft-fix",), candidate_sha256="0" * 64))
+        self.assert_invalid(self.invoke(extra=("--draft-fix", "--with-coordination")), code=2)
+        self.assert_invalid(self.invoke(extra=("--draft-fix", "--draft-fix")), code=2)
+
     def test_quality_and_review_evidence_have_independent_precedence(self):
         for candidate, quality in ((CLEAR, "clear"), (FORBIDDEN, "rejected"),
                                    (b"from pkg import *\n", "unverified")):

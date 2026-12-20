@@ -14,6 +14,7 @@ from .quality import (
     _trusted_task,
     _validate_file_args,
 )
+from .repair_draft import build_repair_draft
 from .task_plan import (
     PlanError,
     coordination_advice,
@@ -94,6 +95,8 @@ def _gate_report(args):
               "file": args.label, "tree": args.tree, "reviewed_plan_sha256": args.reviewed_plan_sha256,
               "quality": quality, "review_status": review, "verdict": verdict,
               "acceptance": "not_evaluated"}
+    if args.draft_fix:
+        report["repair_draft"] = build_repair_draft(task, row, report)
     if args.with_dependents or args.with_coordination:
         status = {"blocked": "stop", "unverified": "recheck", "verified_for_scope": "no_local_veto"}[verdict]
         scope = "evaluated_task_only"
@@ -120,8 +123,11 @@ def gate_command(argv):
         argv, "gate", "Check one pinned Python file and its exact local review.",
         ("reviewed-plan-sha256", "tree"),
         flags=(("with-dependents", "show downstream impact for this evaluated task only"),
-               ("with-coordination", argparse.SUPPRESS)),
+               ("with-coordination", argparse.SUPPRESS), ("draft-fix", argparse.SUPPRESS)),
     )
+    if args.draft_fix and (args.with_dependents or args.with_coordination):
+        print("project-controller: A correction draft cannot be combined with coordination reports.", file=sys.stderr)
+        return 2
     try:
         report = _gate_report(args)
     except (PlanError, QualityError) as error:
