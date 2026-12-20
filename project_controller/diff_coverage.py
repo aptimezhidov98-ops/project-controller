@@ -221,6 +221,9 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     if "--format" in supplied:
         parser.add_argument("--format", action="append", choices=("context",),
                             help="show a short local Git change context, without other reports")
+    if "--with-direct-imports" in supplied:
+        parser.add_argument("--with-direct-imports", action="count", default=0,
+                            help="include bounded literal Python import hints in context")
     for name, help_text in _ADVISORY_FLAGS.items():
         flag = "--" + name
         if flag in supplied:
@@ -230,7 +233,7 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
 
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], bool, bool, set[str], bool]:
+) -> tuple[str, str, str, list[str], bool, bool, set[str], bool, bool]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -249,7 +252,10 @@ def _arguments(
     assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
     advisories = _advisory_flags(args, parser)
     context = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories))
-    return args.repository[0], base, result, evidence, assess, follow, advisories, context
+    imports = getattr(args, "with_direct_imports", 0)
+    if imports and (not context or imports != 1):
+        parser.error("Use --with-direct-imports once with --format context.")
+    return args.repository[0], base, result, evidence, assess, follow, advisories, context, bool(imports)
 
 
 def _context_format(args: argparse.Namespace, parser: argparse.ArgumentParser, *, has_other_modes: bool) -> bool:
@@ -284,13 +290,13 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow, advisories, context = _arguments(_parser(argv), argv)
+    path, base, result, evidence, assess, follow, advisories, context, imports = _arguments(_parser(argv), argv)
     try:
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
         if context:
-            print(render_change_context(repository, base, result, changes))
+            print(render_change_context(repository, base, result, changes, import_tree=result_tree if imports else None))
             return 0
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
