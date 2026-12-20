@@ -7,7 +7,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from project_controller.__main__ import main
 from test_branch import branch, push
 from test_coverage import rules
 from test_github import HEAD
@@ -22,6 +21,8 @@ from test_shared_rate_limit import (
     WORKFLOWS,
     Response,
 )
+
+from project_controller.__main__ import main
 
 SUITES = f"{REPO}/commits/{HEAD}/check-suites"
 SUITE_ID = 3601

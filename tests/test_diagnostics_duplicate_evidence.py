@@ -7,11 +7,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from project_controller.__main__ import main
 from test_diagnostics import job, step
 from test_github import HEAD, workflow
 from test_next_action import pr_reads
 from test_shared_rate_limit import JOBS, WORKFLOWS, Response
+
+from project_controller.__main__ import main
 
 FAILED = dict(workflow(conclusion="failure"), run_attempt=2)
 VALID_STEP = step(1, "failure")

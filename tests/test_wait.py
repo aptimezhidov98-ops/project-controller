@@ -6,10 +6,11 @@ from functools import partial
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
+from test_github import OTHER_HEAD, pull_request, workflow
+
 from project_controller.__main__ import main
 from project_controller.github import GitHubError, RateLimited
 from project_controller.wait import wait_for_runs
-from test_github import OTHER_HEAD, pull_request, workflow
 
 
 class WaitTests(unittest.TestCase):
@@ -80,7 +81,7 @@ class WaitTests(unittest.TestCase):
             with self.subTest(error=type(error)):
                 self.now = 0
 
-                def expire(request, *, timeout):
+                def expire(request, *, timeout, error=error):
                     self.sleep(timeout)
                     raise error
 
@@ -159,9 +160,8 @@ class WaitTests(unittest.TestCase):
 
     def test_server_delay_cannot_exceed_budget(self):
         error = HTTPError("url", 429, "busy", {"Retry-After": "45"}, None)
-        with patch("project_controller.github.urlopen", side_effect=error) as request:
-            with self.assertRaisesRegex(GitHubError, "timeout"):
-                wait_for_runs("example/project", 7, 30, clock=lambda: self.now,
-                              sleep=self.sleep)
+        with (patch("project_controller.github.urlopen", side_effect=error) as request,
+              self.assertRaisesRegex(GitHubError, "timeout")):
+            wait_for_runs("example/project", 7, 30, clock=lambda: self.now, sleep=self.sleep)
         self.assertEqual(self.now, 30)
         self.assertEqual(request.call_count, 1)

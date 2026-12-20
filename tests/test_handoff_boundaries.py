@@ -5,13 +5,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 from urllib.parse import quote, urlsplit
 
-from project_controller.__main__ import main
-from project_controller.handoff import format_handoff
-from project_controller.next_action import next_action
 from test_branch import push, runs
 from test_diagnostics import job, step
 from test_github import HEAD
 from test_shared_rate_limit import Response
+
+from project_controller.__main__ import main
+from project_controller.handoff import format_handoff
+from project_controller.next_action import next_action
 
 
 class HandoffBoundaryTests(unittest.TestCase):

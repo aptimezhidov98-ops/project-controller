@@ -12,13 +12,23 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
-from project_controller.__main__ import main
-from project_controller.wait import wait_for_runs
 from test_branch import branch, push
 from test_diagnostics import job, step
 from test_github import HEAD, OTHER_HEAD, pull_request, workflow
 from test_next_action import BRANCH_FLAGS, PR, branch_reads, pr_reads
-from test_shared_rate_limit import BRANCH, CHECKS, JOBS, PROTECTION, RULES, STATUS, WORKFLOWS, Response
+from test_shared_rate_limit import (
+    BRANCH,
+    CHECKS,
+    JOBS,
+    PROTECTION,
+    RULES,
+    STATUS,
+    WORKFLOWS,
+    Response,
+)
+
+from project_controller.__main__ import main
+from project_controller.wait import wait_for_runs
 
 REPOSITORY = "example/project"
 FAILED = dict(workflow(conclusion="failure"), run_attempt=2)

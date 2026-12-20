@@ -8,10 +8,11 @@ from functools import partial
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from project_controller.__main__ import main
-from project_controller.wait import wait_for_runs
 from test_github import HEAD, OTHER_HEAD, pull_request, workflow
 from test_shared_rate_limit import REPO, WORKFLOWS, Response
+
+from project_controller.__main__ import main
+from project_controller.wait import wait_for_runs
 
 PR = f"{REPO}/pulls/1"
 RUNS = (WORKFLOWS, {"total_count": 1, "workflow_runs": [workflow(number=1)]})

@@ -13,7 +13,11 @@ from .dispatch import dispatch_command
 from .draft import draft_command
 from .gate import gate_command
 from .github import (
-    GitHubError, StopReadsAfterRateLimit, branch_status, pull_request_status, read_public_github,
+    GitHubError,
+    StopReadsAfterRateLimit,
+    branch_status,
+    pull_request_status,
+    read_public_github,
 )
 from .handoff import format_handoff
 from .history import capture_baseline, compare_and_save

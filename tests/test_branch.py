@@ -4,10 +4,11 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
+from test_github import HEAD, OTHER_HEAD, workflow
+
 from project_controller.__main__ import main
 from project_controller.github import GitHubError, branch_status
 from project_controller.wait import wait_for_branch
-from test_github import HEAD, OTHER_HEAD, workflow
 
 
 def branch(sha=HEAD):

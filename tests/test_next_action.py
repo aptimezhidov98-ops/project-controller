@@ -11,15 +11,23 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-from project_controller.__main__ import main
-from project_controller.wait import wait_for_runs
 from test_branch import branch, push, runs
 from test_diagnostics import job, step
 from test_github import HEAD, pull_request, workflow
 from test_shared_rate_limit import (
-    BRANCH, CHECKS, JOBS, PROTECTION, REPO, RULES, STATUS, WORKFLOWS, Response,
+    BRANCH,
+    CHECKS,
+    JOBS,
+    PROTECTION,
+    REPO,
+    RULES,
+    STATUS,
+    WORKFLOWS,
+    Response,
 )
 
+from project_controller.__main__ import main
+from project_controller.wait import wait_for_runs
 
 PR = f"{REPO}/pulls/7"
 BRANCH_FLAGS = ["--branch", "release/one", "--sha", HEAD]
@@ -359,21 +367,24 @@ class NextActionTests(unittest.TestCase):
     def test_timeout_and_request_budget_override_a_passing_observation(self):
         for reason, max_requests in (("timeout", 45), ("request_limit", 3)):
             with self.subTest(reason=reason):
-                now = 0
+                self.assert_unconfirmed_wait(reason, max_requests)
 
-                def sleep(seconds):
-                    nonlocal now
-                    now += seconds
+    def assert_unconfirmed_wait(self, reason, max_requests):
+            now = 0
 
-                wait = partial(wait_for_runs, clock=lambda: now, sleep=sleep, max_requests=max_requests)
-                with patch("project_controller.__main__.wait_for_runs", wait):
-                    out, _ = self.cli(["7", "--next-action", "--wait", "--timeout", "1", "--diagnose"],
-                                      pr_reads(workflow()), code=3)
-                report = json.loads(out)
-                self.assertEqual((report["summary"], report["wait_reason"]), ("passed", reason))
-                self.assertNotIn("diagnostics", report)
-                self.assertEqual(report["next_action"]["kind"], "recheck")
-                self.assertIn("not confirmed", report["next_action"]["message"])
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            wait = partial(wait_for_runs, clock=lambda: now, sleep=sleep, max_requests=max_requests)
+            with patch("project_controller.__main__.wait_for_runs", wait):
+                out, _ = self.cli(["7", "--next-action", "--wait", "--timeout", "1", "--diagnose"],
+                                  pr_reads(workflow()), code=3)
+            report = json.loads(out)
+            self.assertEqual((report["summary"], report["wait_reason"]), ("passed", reason))
+            self.assertNotIn("diagnostics", report)
+            self.assertEqual(report["next_action"]["kind"], "recheck")
+            self.assertIn("not confirmed", report["next_action"]["message"])
 
     def test_limit_during_or_after_wait_requires_recheck(self):
         limited = HTTPError("url", 429, "busy", {}, None)
