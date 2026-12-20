@@ -11,6 +11,8 @@ from .handoff import looks_sensitive
 from .python_function_inventory import read_function_diffs
 
 _MAX_BYTES = 4096
+# The brief is advisory; stricter assessment and quality parsers keep their default budget.
+_MAX_SOURCE_TOKENS = 4096
 _MAX_LABEL_CHARS = 512
 
 
@@ -81,7 +83,7 @@ def render_change_context(repository: LocalGit, base: str, result: str, changes:
                           import_tree: str | None = None) -> str:
     """List file changes and bounded Python definitions without printing or running source."""
     files = {file.path: compare_function_file(file)
-             for file in read_function_diffs(repository, changes, with_body=False)}
+             for file in read_function_diffs(repository, changes, with_body=False, max_tokens=_MAX_SOURCE_TOKENS)}
     unverified = sum(file["reason"] is not None for file in files.values())
     header = [
         "Local change context (Git). CI not checked.",
@@ -93,7 +95,7 @@ def render_change_context(repository: LocalGit, base: str, result: str, changes:
     ]
     if import_tree is None:
         return _bounded(header, _details(changes, files))
-    scan = locate_context_imports(repository, import_tree, list(files.values()))
+    scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS)
     header.append(_hint_header(scan))
     return _bounded(header, _combined_details(changes, files, scan.hints))
 

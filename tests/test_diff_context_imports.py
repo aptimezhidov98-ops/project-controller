@@ -49,6 +49,36 @@ class DiffContextImportsTests(unittest.TestCase):
         self.assertIn("incomplete", text)
         self.assertIn("not calls or test coverage", text)
 
+    def test_context_reads_larger_targets_and_consumers_without_changing_other_modes(self):
+        padding = b"pass\n" * 1500
+        self.repo.put("pkg/api.py", b"def parse(value):\n    return value\n" + padding)
+        self.repo.put("tests/test_large_consumer.py", b"from pkg.api import parse\n" + padding)
+        base = self.repo.commit()
+        self.repo.put("pkg/api.py", b"def parse(value):\n    return value.strip()\n" + padding)
+        result = self.repo.commit()
+        plain = self.brief(base, result)
+        self.assertIn('"parse" (modified;', plain)
+        hints = self.brief(base, result, "--with-direct-imports")
+        self.assertIn('Possible test: "tests/test_large_consumer.py":1 -> "pkg.api.parse".', hints)
+        advisory = self.repo.call(base, result, "--compare-complexity")
+        self.assertEqual(advisory.returncode, 0)
+        self.assertIn(b"source_too_complex", advisory.stdout)
+
+    def test_context_token_cap_is_bounded_for_both_roles(self):
+        base = self.repo.commit()
+        prefix = b"from pkg.api import parse\n"  # Six significant tokens.
+        self.repo.put("pkg/at_cap.py", b"pass\n" * 4096)
+        self.repo.put("pkg/beyond_cap.py", b"pass\n" * 4097)
+        self.repo.put("tests/test_at_cap.py", prefix + b"pass\n" * 4090)
+        self.repo.put("tests/test_beyond_cap.py", prefix + b"pass\n" * 4091)
+        result = self.change_api()
+        text = self.brief(base, result, "--with-direct-imports")
+        self.assertIn('"pkg/at_cap.py" (added): 0 changed function definitions.', text)
+        self.assertIn('"pkg/beyond_cap.py" (added): unverified (source_too_complex).', text)
+        self.assertIn('Possible test: "tests/test_at_cap.py":1', text)
+        self.assertNotIn('Possible test: "tests/test_beyond_cap.py":1', text)
+        self.assertIn("incomplete", text)
+
     def test_ambiguous_module_has_no_hints(self):
         self.repo.put("pkg/api/__init__.py", b"def parse(value): pass\n")
         self.repo.put("pkg/use.py", b"from pkg.api import parse\n")
