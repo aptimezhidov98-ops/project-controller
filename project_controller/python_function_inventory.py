@@ -1,0 +1,156 @@
+"""Read and describe bounded Python definitions from two pinned Git versions."""
+
+import ast
+import hashlib
+import subprocess
+from dataclasses import dataclass
+
+from .git_change_inventory import ChangedPath, LocalGit
+from .python_imports import parse_python_source
+from .quality import MAX_SOURCE_BYTES
+
+_REGULAR = {"100644", "100755"}
+_MAX_FUNCTIONS = 64
+_MIN_DUPLICATE_STATEMENTS = 5
+_BRANCHES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp, ast.ExceptHandler)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_UNAVAILABLE = (OSError, ValueError, subprocess.SubprocessError)
+
+
+@dataclass(frozen=True)
+class Function:
+    line: int
+    score: int
+    syntax: str
+    body_signature: str | None
+
+
+def _branches(node: ast.AST) -> int:
+    if isinstance(node, _BRANCHES):
+        return 1
+    if isinstance(node, ast.BoolOp):
+        return len(node.values) - 1
+    if isinstance(node, ast.comprehension):
+        return 1 + len(node.ifs)
+    if isinstance(node, ast.match_case):
+        return 1 + bool(node.guard)
+    return 0
+
+
+def _score(body: list[ast.stmt]) -> int:
+    total = 1
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, _SCOPES):
+            total += _branches(node)
+            stack.extend(ast.iter_child_nodes(node))
+    return total
+
+
+def _syntax_digest(tree: ast.AST) -> str:
+    return hashlib.sha256(ast.dump(tree).encode("utf-8")).hexdigest()
+
+
+def _body_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    body = node.body
+    first = body[0] if body else None
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        body = body[1:]
+    if len(body) < _MIN_DUPLICATE_STATEMENTS or any(
+            isinstance(child, _SCOPES) for statement in body for child in ast.walk(statement)):
+        return None
+    mode = "async" if isinstance(node, ast.AsyncFunctionDef) else "sync"
+    return mode + ":" + _syntax_digest(ast.Module(body=body, type_ignores=[]))
+
+
+class _Definitions(ast.NodeVisitor):
+    def __init__(self, *, with_body: bool) -> None:
+        self._with_body = with_body
+        self.functions: dict[str, Function] = {}
+        self._scope: tuple[str, ...] = ()
+        self._seen: set[tuple[str, ...]] = set()
+        self.issue: str | None = None
+
+    def _walk_body(self, scope: tuple[str, ...], body: list[ast.stmt]) -> None:
+        original = self._scope
+        self._scope = scope
+        for statement in body:
+            if self.issue is not None:
+                break
+            self.visit(statement)
+        self._scope = original
+
+    def _register(self, name: str) -> tuple[str, ...]:
+        identity = (*self._scope, name)
+        if identity in self._seen:
+            self.issue = "ambiguous_function_name"
+        self._seen.add(identity)
+        return identity
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._walk_body(self._register(node.name), node.body)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if len(self.functions) >= _MAX_FUNCTIONS:
+            self.issue = "function_limit"
+            return
+        identity = self._register(node.name)
+        if self.issue is None:
+            signature = _body_signature(node) if self._with_body else None
+            self.functions[".".join(identity)] = Function(node.lineno, _score(node.body), _syntax_digest(node), signature)
+            self._walk_body((*identity, "<locals>"), node.body)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self.visit_FunctionDef(node)
+
+
+def _definitions(repository: LocalGit, oid: str | None, *, with_body: bool
+                 ) -> tuple[dict[str, Function], str | None]:
+    if oid is None:
+        return {}, None
+    try:
+        tree, issues = parse_python_source(repository.blob(oid, MAX_SOURCE_BYTES))
+        if tree is None:
+            return {}, min(issues, default="source_unavailable")
+        result = _Definitions(with_body=with_body)
+        result.visit(tree)
+    except _UNAVAILABLE:
+        return {}, "source_unavailable"
+    except (RecursionError, MemoryError):
+        return {}, "source_too_complex"
+    return result.functions, result.issue
+
+
+def _supported_modes(change: ChangedPath) -> bool:
+    if change.status == "added":
+        return change.result_mode in _REGULAR
+    if change.status == "deleted":
+        return change.base_mode in _REGULAR
+    return change.status == "modified" and change.base_mode == change.result_mode and change.base_mode in _REGULAR
+
+
+
+@dataclass(frozen=True)
+class FunctionFile:
+    path: str
+    before: dict[str, Function]
+    after: dict[str, Function]
+    before_issue: str | None = None
+    after_issue: str | None = None
+    file_issue: str | None = None
+
+
+def _read_file(repository: LocalGit, change: ChangedPath, *, with_body: bool) -> FunctionFile:
+    if not _supported_modes(change):
+        return FunctionFile(change.path, {}, {}, file_issue="unsupported_file_change")
+    old, old_issue = _definitions(
+        repository, None if change.status == "added" else change.base_blob, with_body=with_body)
+    new, new_issue = _definitions(
+        repository, None if change.status == "deleted" else change.result_blob, with_body=with_body)
+    return FunctionFile(change.path, old, new, old_issue, new_issue)
+
+
+def read_function_diffs(repository: LocalGit, changes: list[ChangedPath], *, with_body: bool) -> list[FunctionFile]:
+    return [_read_file(repository, change, with_body=with_body)
+            for change in changes if change.path.endswith(".py")]
