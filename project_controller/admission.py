@@ -1,0 +1,126 @@
+"""Decide local draft admission using a pinned plan and mandatory quality inputs."""
+
+import hashlib
+from typing import Literal, TypedDict
+
+from .gate import FileGateEvidence, evaluate_file_gate
+from .json_input import decode_local_json
+from .local_file import _read_local_bytes
+from .plan import MAX_BYTES, MAX_DEPTH, MAX_TASKS, _identifier
+
+Status = Literal["stop", "recheck", "no_local_veto"]
+
+
+class Finding(TypedDict):
+    task: str
+    status: Status
+    reason: str
+
+
+class Admission(TypedDict):
+    status: Status
+    findings: list[Finding]
+
+
+class CheckFiles(TypedDict):
+    label: str
+    policy: str
+    original: str
+    candidate: str
+
+
+_CHECK_FIELDS = {"label", "policy", "original", "candidate"}
+
+
+def _manifest(path: str, expected: str, project: str) -> dict[str, CheckFiles | None]:
+    raw = _read_local_bytes(path, MAX_BYTES)
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Unconfirmed quality manifest.")
+    document = decode_local_json(raw, max_depth=MAX_DEPTH)
+    if (not isinstance(document, dict) or set(document) != {"schema_version", "project", "tasks"}
+            or type(document["schema_version"]) is not int or document["schema_version"] != 1
+            or document["project"] != project or not isinstance(document["tasks"], dict)):
+        raise ValueError("Invalid quality manifest.")
+    tasks = document["tasks"]
+    if len(tasks) > MAX_TASKS:
+        raise ValueError("Quality manifest exceeds task limit.")
+    for key, check in tasks.items():
+        if not _identifier(key) or not _valid_entry(check):
+            raise ValueError("Invalid quality manifest entry.")
+    return tasks
+
+
+def _valid_entry(value: object) -> bool:
+    if value is None:
+        return True
+    return (isinstance(value, dict) and set(value) == _CHECK_FIELDS
+            and all(isinstance(item, str) and 0 < len(item) <= 1024
+                    and item.strip() and item.isprintable() for item in value.values()))
+
+
+def _relevant(task_id: str, tasks: dict) -> set[str]:
+    """Return one task and all ancestors, without revisiting shared dependencies."""
+    seen: set[str] = set()
+    pending = [task_id]
+    while pending:
+        current = pending.pop()
+        if current not in seen:
+            seen.add(current)
+            pending.extend(tasks[current]["depends_on"])
+    return seen
+
+
+def _check_task(task: dict, row: dict, files: CheckFiles | None) -> tuple[Status, str]:
+    if files is None:
+        if {"quality_policy", "quality_original"} & task["inputs"].keys():
+            return "recheck", "quality_requirement_conflict"
+        return "no_local_veto", "not_required_in_pinned_manifest"
+    result = task.get("result")
+    if result is None or row["input_revision"] is None or row["result_status"] != "applicable":
+        return "recheck", "current_result_unconfirmed"
+    evidence = FileGateEvidence(
+        task["id"], row["input_revision"], files["label"], files["policy"], files["original"],
+        files["candidate"], result["artifact_sha256"], result["tree"],
+    )
+    try:
+        _, _, verdict = evaluate_file_gate(task, row, evidence)
+    except (OSError, ValueError):
+        return "recheck", "quality_evidence_unconfirmed"
+    if verdict == "blocked":
+        return "stop", "mandatory_check_blocked"
+    if verdict == "verified_for_scope":
+        return "no_local_veto", "verified_for_scope"
+    return "recheck", "mandatory_check_unconfirmed"
+
+
+def recheck(task: str, reason: str) -> Admission:
+    return {"status": "recheck", "findings": [{"task": task, "status": "recheck", "reason": reason}]}
+
+
+def evaluate_admission(document: dict, plan_report: dict, task_id: str,
+                       manifest: str, manifest_pin: str) -> Admission:
+    """Use only the already verified plan snapshot and fresh local gate evaluations."""
+    tasks = {task["id"]: task for task in document["tasks"]}
+    if task_id not in tasks:
+        return recheck(task_id, "task_not_found")
+    try:
+        checks = _manifest(manifest, manifest_pin, document["project"])
+    except (OSError, ValueError):
+        return recheck(task_id, "quality_manifest_unconfirmed")
+    if checks.keys() - tasks.keys():
+        return recheck(task_id, "quality_manifest_unconfirmed")
+
+    rows = {row["id"]: row for row in plan_report["tasks"]}
+    findings: list[Finding] = []
+    summary: Status = "no_local_veto"
+    status: Status
+    for current in sorted(_relevant(task_id, tasks)):
+        if current not in checks:
+            status, reason = "recheck", "mandatory_quality_unknown"
+        else:
+            status, reason = _check_task(tasks[current], rows[current], checks[current])
+        if status != "no_local_veto":
+            findings.append({"task": current, "status": status, "reason": reason})
+        if status == "stop" or (status == "recheck" and summary != "stop"):
+            summary = status
+    return {"status": summary, "findings": findings}
