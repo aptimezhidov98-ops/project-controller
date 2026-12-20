@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from dataclasses import dataclass
 
 from .plan import _TREE, PlanError, _coordination, _read_plan
 from .quality import (
@@ -15,6 +16,20 @@ from .quality import (
     _trusted_task,
     _validate_file_args,
 )
+
+
+@dataclass(frozen=True)
+class FileGateEvidence:
+    """Identity and local paths for checking the exact result in an inspected plan."""
+
+    task: str
+    input_revision: str
+    label: str
+    policy: str
+    original: str
+    candidate: str
+    candidate_sha256: str
+    tree: str
 
 
 def _review_status(task, row, args):
@@ -42,20 +57,34 @@ def _dependent_tasks(plan, task_id):
     return sorted(found - {task_id})
 
 
-def _gate_report(args):
-    _validate_file_args(args)
-    if not _SHA256.fullmatch(args.reviewed_plan_sha256) or not _TREE.fullmatch(args.tree):
-        raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
-    plan = _read_plan(args.plan, expected_sha256=args.reviewed_plan_sha256)
-    task, row, plan_report = _trusted_task(plan, args.task, args.input_revision, args.label)
-    quality = _check_files(args, *_quality_pins(task))
-    review = _review_status(task, row, args)
+def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
+                       evidence: FileGateEvidence) -> tuple[dict[str, object], str, str]:
+    """Evaluate one scoped file against a task from the same inspected snapshot."""
+    _validate_file_args(evidence)
+    if (task["id"] != evidence.task or evidence.input_revision != row["input_revision"]
+            or not isinstance(task["scope"], list) or evidence.label not in task["scope"]
+            or not _TREE.fullmatch(evidence.tree)):
+        raise QualityError("File evidence does not match the inspected task.")
+    quality = _check_files(evidence, *_quality_pins(task))
+    review = _review_status(task, row, evidence)
     if quality["verdict"] == "rejected" or review == "changes_requested":
         verdict = "blocked"
     elif quality["verdict"] == "clear" and review == "accepted":
         verdict = "verified_for_scope"
     else:
         verdict = "unverified"
+    return quality, review, verdict
+
+
+def _gate_report(args):
+    _validate_file_args(args)
+    if not _SHA256.fullmatch(args.reviewed_plan_sha256) or not _TREE.fullmatch(args.tree):
+        raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
+    plan = _read_plan(args.plan, expected_sha256=args.reviewed_plan_sha256)
+    task, row, plan_report = _trusted_task(plan, args.task, args.input_revision, args.label)
+    evidence = FileGateEvidence(args.task, args.input_revision, args.label, args.policy,
+                                args.original, args.candidate, args.candidate_sha256, args.tree)
+    quality, review, verdict = evaluate_file_gate(task, row, evidence)
     report = {"schema_version": 1, "task": args.task, "input_revision": args.input_revision,
               "file": args.label, "tree": args.tree, "reviewed_plan_sha256": args.reviewed_plan_sha256,
               "quality": quality, "review_status": review, "verdict": verdict,

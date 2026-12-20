@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sys
+from typing import NoReturn, TypedDict
 
 from .json_input import LocalJSONDepthError, decode_local_json
 from .local_file import _LocalFileError, _read_local_bytes
@@ -21,6 +22,23 @@ _PINS = {"input_revision", "assignment_id", "artifact_sha256", "tree"}
 _DECISIONS = ("reviewed", "accepted", "changes_requested")
 _DRAFT_MAX_BYTES = 8192
 _DRAFT_FIELDS = ("id", "role", "goal", "criteria", "scope", "constraints")
+
+
+class _OptionalIssueFields(TypedDict, total=False):
+    dependency: str
+
+
+class PlanIssue(_OptionalIssueFields):
+    code: str
+
+
+class PlanRow(TypedDict):
+    id: str
+    stage: str
+    result_status: str
+    definition_revision: str | None
+    input_revision: str | None
+    issues: list[PlanIssue]
 
 
 class PlanError(ValueError):
@@ -138,11 +156,11 @@ def _revision(value):
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
-def _inspect_task(project, task, tasks, inspected):
+def _inspect_task(project, task, tasks, inspected: dict[str, PlanRow]) -> PlanRow:
     dependencies = sorted(task["depends_on"])
     unresolved = [key for key in dependencies if inspected[key]["stage"] != "accepted"]
     unknown = any(value is None for value in task["inputs"].values())
-    issues = [{"code": "unknown_input"}] if unknown else []
+    issues: list[PlanIssue] = [{"code": "unknown_input"}] if unknown else []
     issues.extend({"code": "dependency_unaccepted", "dependency": key} for key in unresolved)
 
     definition = None
@@ -194,7 +212,7 @@ def inspect_plan(value):
             raise PlanError("Plan contains duplicate task IDs.")
         tasks[task["id"]] = task
     order = _evaluation_order(tasks)
-    rows = {}
+    rows: dict[str, PlanRow] = {}
     for key in order:
         rows[key] = _inspect_task(value["project"], tasks[key], tasks, rows)
     return {"schema_version": 1, "tasks": [rows[key] for key in sorted(rows)]}
@@ -257,12 +275,15 @@ def _manual_draft(document, plan_report, task_id, expected_revision):
     return {**report, "status": "prepared", "reason": "local_plan_for_manual_copy", "draft": draft}
 
 
+_QUALITY_DRAFT_FLAGS = ("--required-quality", "--required-quality-sha256", "--reviewed-plan-sha256")
+
+
 class _PlanParser(argparse.ArgumentParser):
-    def error(self, message):
+    def error(self, message: str) -> NoReturn:
         super().error("Invalid plan arguments; see plan --help.")
 
 
-def plan_command(argv):
+def _plan_parser(argv: list[str]) -> _PlanParser:
     parser = _PlanParser(prog="project_controller plan", allow_abbrev=False,
                          description="Inspect a local plan snapshot without executing or saving anything.")
     parser.add_argument("--file", metavar="PATH", required=True, action="append")
@@ -274,19 +295,23 @@ def plan_command(argv):
                             help="prepare text for manually copying one ready task")
         parser.add_argument("--input-revision", metavar="SHA256", action="append",
                             help="expected input revision for the selected draft task")
+    if any(arg.partition("=")[0] in _QUALITY_DRAFT_FLAGS for arg in argv):
+        for flag in _QUALITY_DRAFT_FLAGS:
+            parser.add_argument(flag, action="append")
+    return parser
+
+
+def plan_command(argv: list[str]) -> int:
+    parser = _plan_parser(argv)
     args = parser.parse_args(argv)
     if len(args.file) != 1:
         parser.error("ambiguous plan path")
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
-    draft_tasks = getattr(args, "draft_task", None)
-    revisions = getattr(args, "input_revision", None)
-    if (draft_tasks is not None or revisions is not None) and (
-        args.coordination or draft_tasks is None or revisions is None
-        or len(draft_tasks) != 1 or len(revisions) != 1
-        or not _identifier(draft_tasks[0]) or not _matches(_SHA256, revisions[0])
-    ):
-        parser.error("draft requires one task and revision, without coordination")
+    draft_request = _draft_request(args, parser)
+    strict_request = _strict_request(args, parser, draft_request)
+    if strict_request is not None and draft_request is not None:
+        return _strict_draft(args.file[0], *draft_request, *strict_request)
     try:
         document = _read_plan(args.file[0])
         report = inspect_plan(document)
@@ -299,8 +324,8 @@ def plan_command(argv):
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
-    if draft_tasks is not None:
-        draft_report = _manual_draft(document, report, draft_tasks[0], revisions[0])
+    if draft_request is not None:
+        draft_report = _manual_draft(document, report, *draft_request)
         print(_compact_json(draft_report))
         return 0 if draft_report["status"] == "prepared" else 4
     if args.coordination:
@@ -308,3 +333,56 @@ def plan_command(argv):
             row["coordination"] = _coordination(row)
     print(json.dumps(report, indent=2))
     return 0
+
+
+def _draft_request(args: argparse.Namespace, parser: _PlanParser) -> tuple[str, str] | None:
+    tasks: list[str] | None = getattr(args, "draft_task", None)
+    pins: list[str] | None = getattr(args, "input_revision", None)
+    if tasks is None and pins is None:
+        return None
+    if (args.coordination or tasks is None or pins is None or len(tasks) != 1
+            or len(pins) != 1 or not _identifier(tasks[0]) or not _matches(_SHA256, pins[0])):
+        parser.error("draft requires one task and revision, without coordination")
+    return tasks[0], pins[0]
+
+
+def _strict_request(args: argparse.Namespace, parser: _PlanParser,
+                    draft: tuple[str, str] | None) -> tuple[str, str, str] | None:
+    manifest: list[str] | None = getattr(args, "required_quality", None)
+    manifest_pin: list[str] | None = getattr(args, "required_quality_sha256", None)
+    plan_pin: list[str] | None = getattr(args, "reviewed_plan_sha256", None)
+    if manifest is None and manifest_pin is None and plan_pin is None:
+        return None
+    if (draft is None or manifest is None or manifest_pin is None or plan_pin is None
+            or len(manifest) != 1 or len(manifest_pin) != 1 or len(plan_pin) != 1
+            or not _matches(_SHA256, manifest_pin[0]) or not _matches(_SHA256, plan_pin[0])):
+        parser.error("strict draft requires one quality manifest and both pins")
+    return manifest[0], manifest_pin[0], plan_pin[0]
+
+
+def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str,
+                  manifest_pin: str, plan_pin: str) -> int:
+    from .admission import evaluate_admission, recheck
+
+    try:
+        document = _read_plan(path, expected_sha256=plan_pin)
+        report = inspect_plan(document)
+        draft = _manual_draft(document, report, task_id, expected_revision)
+        if draft["reason"] == "input_revision_mismatch":
+            admission = recheck(task_id, "input_revision_mismatch")
+        else:
+            admission = evaluate_admission(document, report, task_id, manifest, manifest_pin)
+    except (OSError, ValueError):
+        admission = recheck(task_id, "reviewed_plan_unconfirmed")
+        draft = {"schema_version": 1, "task": task_id, "authorization": "not_evaluated"}
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+
+    if admission["status"] != "no_local_veto":
+        if draft.get("status") != "not_prepared":
+            draft["reason"] = "mandatory_quality_" + admission["status"]
+        draft.update(status="not_prepared", draft=None)
+    draft["admission"] = admission
+    print(_compact_json(draft))
+    return 0 if draft["status"] == "prepared" else 4
