@@ -184,6 +184,21 @@ def _inspect_claim(path, task_id, reservation):
     return "not_recorded"
 
 
+def inspect_private_claim(directory: str, task: str, revision: str, attempt: str) -> tuple[str, str, str]:
+    """Read an exact claim in a trusted, stable local registry without changing it."""
+    if not (is_task_id(task) and is_input_revision(revision) and is_task_id(attempt)):
+        raise ValueError("Invalid claim identity.")
+    root = _state_directory(directory)
+    before = root.stat()
+    if os.name == "posix" and before.st_mode & 0o022:
+        raise ValueError("Expected a private claim directory.")
+    status = _inspect_claim(root / _STATE_NAME, task, {"input_revision": revision, "attempt_id": attempt})
+    after = root.stat()
+    if not os.path.samestat(before, after) or not before.st_ino:
+        raise ValueError("Claim directory identity is unavailable or changed.")
+    return os.path.normcase(str(root)), f"{before.st_dev}:{before.st_ino}", status
+
+
 class _ClaimParser(argparse.ArgumentParser):
     def error(self, message):
         super().error("Invalid claim arguments; see claim --help.")

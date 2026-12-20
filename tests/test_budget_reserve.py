@@ -26,7 +26,8 @@ class BudgetReserveTests(unittest.TestCase):
         values = {"state-dir": self.directory, "project": "demo", "task": "A", "period": "dec",
                   "attempt": "one", "units": 45, "task-limit": 70, "project-limit": 70, "period-limit": 70}
         values.update({key.replace("_", "-"): value for key, value in overrides.items()})
-        args = [value for key, value in values.items() for value in (f"--{key}", str(value))]
+        args = [part for key, value in values.items()
+                for part in ((f"--{key}",) if value is None else (f"--{key}", str(value)))]
         return subprocess.run((sys.executable, "-B", "-m", "project_controller", "budget-reserve", *args),
                               cwd=ROOT, capture_output=True, timeout=15, check=False)
 
