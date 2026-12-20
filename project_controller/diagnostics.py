@@ -1,6 +1,11 @@
 """Locate failed GitHub Actions jobs and steps for a reported attempt."""
 
-from .github import GitHubError, StopReadsAfterRateLimit, positive_integer, read_public_github
+from .github import (
+    GitHubError,
+    StopReadsAfterRateLimit,
+    positive_integer,
+    read_public_github,
+)
 from .summary import FAILURE_CONCLUSIONS
 
 
@@ -36,9 +41,28 @@ def diagnose_run(repository, head, run, read, *, strict_evidence=False):
     return {**result, "status": "available" if failed else "no_failed_jobs", "jobs": failed}
 
 
+def _add_attempt_job(jobs: dict[int, dict[str, object]], job, head, run_id, attempt) -> bool:
+    """Validate a row and preserve any uncertainty about its typed identity."""
+    if not isinstance(job, dict) or not positive_integer(job.get("id")):
+        raise GitHubError("Invalid GitHub response for a workflow job.")
+    job_run, job_attempt = job.get("run_id"), job.get("run_attempt", attempt)
+    if job_run != run_id or job.get("head_sha") != head or job_attempt != attempt:
+        raise GitHubError("GitHub returned a job for a different run, attempt or commit.")
+    if (not all(isinstance(job.get(key), str) and job[key]
+                for key in ("name", "status", "html_url"))
+            or "conclusion" not in job
+            or (job["conclusion"] is not None and not isinstance(job["conclusion"], str))):
+        raise GitHubError("Invalid GitHub response for a workflow job.")
+    previous = jobs.setdefault(job["id"], job)
+    if previous is not job and not same_job_record(previous, job):
+        raise GitHubError("GitHub workflow job listing changed during pagination.")
+    # Booleans and floats may compare equal to integers but do not prove identity.
+    return bool(positive_integer(job_run) and positive_integer(job_attempt))
+
+
 def list_attempt_jobs(repository, head, run_id, attempt, read, *, strict_evidence=False):
     path = f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs"
-    jobs = {}
+    jobs: dict[int, dict[str, object]] = {}
     total = None
     invalid_binding = False
     for page in range(1, 11):
@@ -51,23 +75,8 @@ def list_attempt_jobs(repository, head, run_id, attempt, read, *, strict_evidenc
         if total != data["total_count"]:
             break
         for job in data["jobs"]:
-            if not isinstance(job, dict) or not positive_integer(job.get("id")):
-                raise GitHubError("Invalid GitHub response for a workflow job.")
-            job_run, job_attempt = job.get("run_id"), job.get("run_attempt", attempt)
-            if job_run != run_id or job.get("head_sha") != head or job_attempt != attempt:
-                raise GitHubError("GitHub returned a job for a different run, attempt or commit.")
-            if strict_evidence and not (positive_integer(job_run) and positive_integer(job_attempt)):
-                # Booleans and floats can compare equal to integers. Finish the same listing,
-                # but do not use it as exact evidence for a recommendation.
-                invalid_binding = True
-            if (not all(isinstance(job.get(key), str) and job[key]
-                        for key in ("name", "status", "html_url"))
-                    or "conclusion" not in job
-                    or (job["conclusion"] is not None and not isinstance(job["conclusion"], str))):
-                raise GitHubError("Invalid GitHub response for a workflow job.")
-            previous = jobs.setdefault(job["id"], job)
-            if previous is not job and not same_job_record(previous, job):
-                raise GitHubError("GitHub workflow job listing changed during pagination.")
+            exact = _add_attempt_job(jobs, job, head, run_id, attempt)
+            invalid_binding |= strict_evidence and not exact
         if not has_next:
             if len(jobs) == total:
                 if invalid_binding:
@@ -115,7 +124,7 @@ def valid_step(step):
 
 def unambiguous_steps(steps):
     # A step number must identify the same named observation on every row.
-    by_number = {}
+    by_number: dict[int, tuple[str, str, str | None]] = {}
     for step in steps:
         name = step["name"]
         if not any(char.isprintable() and not char.isspace() for char in name):

@@ -1,6 +1,7 @@
 """Read workflow runs tied to an open pull request's current head."""
 
 import re
+from email.message import Message
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -63,46 +64,55 @@ _RELATION = re.compile(rf"[A-Za-z][A-Za-z0-9.-]*|[A-Za-z][A-Za-z0-9.+-]*:{_URI_C
 _LIST_SPACE = re.compile(r"[ \t,]*")
 
 
-def _next_page_in_link(field, current_url):
+_LINK_INVALID = "Invalid GitHub pagination Link header."
+
+
+def _link_parameters(field: str, pos: int) -> tuple[int, list[str], str | None]:
+    relations = None
+    anchor = None
+    while param := _PARAM.match(field, pos):
+        name, value = param.groups()
+        pos = param.end()
+        name = name.lower()
+        if name not in ("rel", "anchor"):
+            continue
+        if value is None:
+            raise GitHubError(_LINK_INVALID)
+        if value.startswith('"'):
+            value = re.sub(r"\\(.)", r"\1", value[1:-1])
+        if name == "anchor":
+            # Its context is not necessarily the page being read (§3.2).
+            if anchor is not None or not re.fullmatch(rf"{_URI_CHAR}*", value):
+                raise GitHubError(_LINK_INVALID)
+            anchor = value
+        else:
+            if relations is not None:
+                raise GitHubError(_LINK_INVALID)
+            relations = re.split(" +", value)
+            if not all(_RELATION.fullmatch(rel) for rel in relations):
+                raise GitHubError(_LINK_INVALID)
+    if relations is None or (pos < len(field) and field[pos] != ","):
+        raise GitHubError(_LINK_INVALID)
+    return pos, relations, anchor
+
+
+def _next_page_in_link(field: str, current_url: str) -> tuple[bool, bool]:
     """Return whether this field confirms a next page or has unresolved context."""
-    invalid = "Invalid GitHub pagination Link header."
     has_next = False
     unresolved_next = False
     pos = 0
     while True:
         # HTTP lists can contain empty members, including at the ends.
-        pos = _LIST_SPACE.match(field, pos).end()
+        space = _LIST_SPACE.match(field, pos)
+        if space is None:
+            raise GitHubError(_LINK_INVALID)
+        pos = space.end()
         if pos == len(field):
             return has_next, unresolved_next
         target = _TARGET.match(field, pos)
         if not target:
-            raise GitHubError(invalid)
-        pos = target.end()
-        relations = None
-        anchor = None
-        while param := _PARAM.match(field, pos):
-            name, value = param.groups()
-            pos = param.end()
-            name = name.lower()
-            if name not in ("rel", "anchor"):
-                continue
-            if value is None:
-                raise GitHubError(invalid)
-            if value.startswith('"'):
-                value = re.sub(r"\\(.)", r"\1", value[1:-1])
-            if name == "anchor":
-                # Its context is not necessarily the page being read (§3.2).
-                if anchor is not None or not re.fullmatch(rf"{_URI_CHAR}*", value):
-                    raise GitHubError(invalid)
-                anchor = value
-            else:
-                if relations is not None:
-                    raise GitHubError(invalid)
-                relations = re.split(" +", value)
-                if not all(_RELATION.fullmatch(rel) for rel in relations):
-                    raise GitHubError(invalid)
-        if relations is None or (pos < len(field) and field[pos] != ","):
-            raise GitHubError(invalid)
+            raise GitHubError(_LINK_INVALID)
+        pos, relations, anchor = _link_parameters(field, target.end())
         if any(rel.lower() == "next" for rel in relations):
             # An empty reference or a literal match identifies the current context.
             if anchor in (None, "", current_url):
@@ -139,11 +149,11 @@ def _read_github_api(path, query, *, opener, timeout, token=None):
                 raise GitHubError("GitHub pagination Link context could not be verified.")
             return unambiguous_loads(response.read()), has_next
     except HTTPError as error:
-        headers = error.headers or {}
+        response_headers: Message[str, str] | dict[str, str] = error.headers or {}
         if error.code == 429 or (error.code == 403 and (
-            headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
+            response_headers.get("X-RateLimit-Remaining") == "0" or response_headers.get("Retry-After")
         )):
-            raise RateLimited(headers) from error
+            raise RateLimited(response_headers) from error
         raise GitHubError(f"GitHub request failed (HTTP {error.code}).") from error
     except (OSError, HTTPException) as error:
         # urllib can wrap a connection timeout but expose a body-read timeout directly.
@@ -298,12 +308,21 @@ def require_branch_head(path, branch, expected, read):
         raise GitHubError(f"Branch HEAD differs. Expected {expected}, found {actual}.")
 
 
+def _collect_workflow_page(rows: list, runs: dict[int, dict[str, object]]) -> None:
+    for run in rows:
+        if not valid_workflow_run(run):
+            raise GitHubError("Invalid GitHub response for workflow run.")
+        previous = runs.setdefault(run["id"], run)
+        if previous != run:
+            raise GitHubError("GitHub workflow listing is incomplete. Run the command again.")
+
+
 def list_workflow_runs(repository, head, read, *, branch=None):
     path = f"repos/{repository}/actions/runs"
     query = {"head_sha": head, "event": "pull_request", "per_page": 100}
     if branch is not None:
         query.update(event="push", branch=branch)
-    runs = {}
+    runs: dict[int, dict[str, object]] = {}
     total = None
     raw_count = 0
     for page in range(1, 11):
@@ -320,12 +339,7 @@ def list_workflow_runs(repository, head, read, *, branch=None):
         # Enforce the filtered-listing cap before deduplication or scope checks.
         if total > 1000 or raw_count > 1000:
             raise GitHubError("GitHub workflow listing exceeds the supported limit of 1,000 runs.")
-        for run in page_runs:
-            if not valid_workflow_run(run):
-                raise GitHubError("Invalid GitHub response for workflow run.")
-            previous = runs.setdefault(run["id"], run)
-            if previous != run:
-                raise GitHubError("GitHub workflow listing is incomplete. Run the command again.")
+        _collect_workflow_page(page_runs, runs)
         if not has_next:
             if len(runs) == total:
                 return runs
