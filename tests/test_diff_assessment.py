@@ -12,6 +12,7 @@ from test_quality_python import FILE, POLICY, TASK, raw, sha
 from project_controller.task_plan import inspect_plan
 
 SECOND = "pkg/second.py"
+THIRD = "pkg/third.py"
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for local change assessment")
@@ -41,7 +42,7 @@ class DiffAssessmentTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.fixture(candidate, scope=[label])
         task = copy.deepcopy(fixture.task)
-        task["id"] = TASK if label == FILE else "second-review"
+        task["id"] = {FILE: TASK, SECOND: "second-review", THIRD: "third-review"}[label]
         task.pop("result")
         task.pop("review")
         row, = inspect_plan({"schema_version": 1, "project": "demo", "tasks": [task]})["tasks"]
@@ -113,6 +114,36 @@ class DiffAssessmentTests(unittest.TestCase):
         row = next(item for item in document["changes"] if item["path"] == FILE)
         self.assertEqual(row["reason"], "file_evidence_unavailable")
         self.assertIsNone(document["assessment"]["repair_draft"])
+
+    def test_three_file_repair_requires_fresh_and_complete_evidence(self):
+        self.repo.put(THIRD, gate.ORIGINAL)
+        self.base = self.repo.commit()
+        self.repo.put(THIRD, gate.CLEAR)
+        invalid = self.change_two(second=gate.FORBIDDEN)
+        repaired = self.change_two()
+
+        old_review = self.evidence(invalid, SECOND, gate.FORBIDDEN)
+        first = self.evidence(invalid, FILE, gate.CLEAR)
+        blocked = self.assess(invalid, 3, *self.pin(first, old_review))
+        self.assertEqual(blocked["assessment"]["status"], "blocked")
+        self.assertEqual({row["path"]: row["coverage"] for row in blocked["changes"]},
+                         {FILE: "verified_for_scope", SECOND: "blocked", THIRD: "unverified"})
+
+        first, second, third = (self.evidence(repaired, path, gate.CLEAR)
+                                for path in (FILE, SECOND, THIRD))
+        stale = copy.deepcopy(second)
+        stale[0]["review"] = old_review[0]["review"]
+        for entries, unverified in (((first, stale, third), SECOND), ((first, second), THIRD)):
+            with self.subTest(unverified=unverified):
+                pending = self.assess(repaired, 4, *self.pin(*entries))
+                self.assertEqual(pending["assessment"]["status"], "recheck")
+                self.assertIsNone(pending["assessment"]["repair_draft"])
+                self.assertEqual([row["path"] for row in pending["changes"] if row["coverage"] == "unverified"],
+                                 [unverified])
+
+        complete = self.assess(repaired, 0, *self.pin(first, second, third))
+        self.assertEqual(complete["assessment"]["status"], "verified_for_scope")
+        self.assertEqual({row["coverage"] for row in complete["changes"]}, {"verified_for_scope"})
 
     def test_synthetic_candidate_or_ambiguous_evidence_is_not_a_proven_violation(self):
         result = self.change_two()
