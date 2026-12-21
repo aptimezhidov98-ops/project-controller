@@ -15,6 +15,7 @@ from .beginner_auth_read import authenticated_check
 from .beginner_check import CheckView, check, parse_public_link
 from .beginner_signin import SignInController, SignInRequest
 from .device_signin import DeviceSignIn
+from .practice_launcher import practice_launcher
 
 if TYPE_CHECKING:
     import tkinter
@@ -158,6 +159,7 @@ def _build_sign_in_widgets(tk, ttk, frame) -> _SignInWidgets:
 
 def _build_window(
     tk, ttk, *, sign_in_enabled: bool, codex_opener: Callable[[tkinter.Tk], None] | None = None,
+    practice_opener: Callable[[tkinter.Tk], None] | None = None,
 ) -> _Window:
     root = tk.Tk()
     root.title(_PRODUCT)
@@ -210,6 +212,9 @@ def _build_window(
     if codex_opener is not None:
         probe = ttk.Button(frame, text="Проверить связь с Codex", command=partial(codex_opener, root))
         probe.grid(row=10, column=0, sticky="w", pady=(8, 0))
+    if practice_opener is not None:
+        practice = ttk.Button(frame, text="Учебная проба без Codex", command=partial(practice_opener, root))
+        practice.grid(row=11, column=0, sticky="w", pady=(8, 0))
     return _Window(root, link, entry, paste_button, button, title, message, details_button, details, sign_in)
 
 
@@ -332,7 +337,8 @@ def _show_window(tk, ttk, *, client_id: str | None = None) -> None:
         controller.open_codex(partial(show_codex_probe, tk, ttk))
 
     windows = sys.platform == "win32"
-    view = _build_window(tk, ttk, sign_in_enabled=bool(client_id), codex_opener=open_probe if windows else None)
+    view = _build_window(tk, ttk, sign_in_enabled=bool(client_id),
+                         codex_opener=open_probe if windows else None, practice_opener=practice_launcher())
     controller = _ScreenController(view, tk.TclError, client_id)
     controller.bind(windows=windows)
     view.root.mainloop()
