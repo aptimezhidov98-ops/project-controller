@@ -134,6 +134,19 @@ class HandoffQATests(unittest.TestCase):
         with_opt_in, _, _ = self.handoff([*flags, "--next-action"], reads)
         self.assertEqual(with_opt_in, output)
 
+    def test_skipped_workflow_does_not_confirm_success_in_short_handoff(self):
+        skipped = workflow(23, conclusion="skipped")
+        for observed in ([skipped], [workflow(), skipped]):
+            with self.subTest(count=len(observed)):
+                output, advice, calls = self.handoff(["7"], pr_reads(*observed))
+                self.assertIn("Summary: inconclusive", output)
+                self.assertIn("inconclusive: 1", output)
+                self.assertIn("Coverage: not checked.", output)
+                self.assertRegex(advice, r"(?i)inconclusive")
+                full, _, full_calls = self.invoke(["7"], pr_reads(*observed), fmt="json")
+                self.assertEqual(json.loads(full)["summary"], "inconclusive")
+                self.assertEqual(calls, full_calls)
+
     def test_later_attempt_on_the_same_sha_updates_the_targeted_evidence(self):
         place = job(41, "Linux", steps=[step(3, "failure")])
         for attempt, number in ((2, 3), (3, 5)):
