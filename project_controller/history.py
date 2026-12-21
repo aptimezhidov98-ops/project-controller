@@ -190,7 +190,7 @@ def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED, conflicts_onl
     try:
         if baseline is _UNREADABLE:
             raise OSError("Could not read the initial history baseline.")
-        if conflicts_only and _read_bytes(path) is None:
+        if conflicts_only and not report.get("attempt_conflicts") and _read_bytes(path) is None:
             return _resume_wait() if incomplete_wait else _not_saved(None)
         with history_lock(path):
             result = _classify_history(path, current, report, baseline=baseline,

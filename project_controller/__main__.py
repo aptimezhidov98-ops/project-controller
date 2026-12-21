@@ -32,7 +32,7 @@ from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .resume import resume_command
 from .summary import summarize_runs
 from .text_output import format_text
-from .wait import WaitReport, wait_for_branch, wait_for_runs
+from .wait import InterruptedWait, WaitReport, wait_for_branch, wait_for_runs
 
 
 def _parse_spent(value):
@@ -146,21 +146,35 @@ def _parse_ci_arguments():
     return args
 
 
+def _read_ci_target(args):
+    if args.branch is not None:
+        if args.wait:
+            return wait_for_branch(args.repository, args.branch, args.sha, args.timeout or 300)
+        return branch_status(args.repository, args.branch, expected_head=args.sha)
+    if args.wait:
+        return wait_for_runs(args.repository, args.pull_request, args.timeout or 300)
+    return pull_request_status(args.repository, args.pull_request)
+
+
+def _read_ci_with_history(args, baseline):
+    try:
+        return _read_ci_target(args)
+    except InterruptedWait as error:
+        if args.history is not None:
+            report = error.report
+            report["summary"] = summarize_runs(report["workflow_runs"])
+            compare_and_save(args.history, report, baseline=baseline, conflicts_only=True,
+                             terminal_observations=report.terminal_observations)
+        raise
+
+
 def _collect_ci_report(args):
     """Collect one CI report and indicate whether rate limiting blocked verification."""
     history_baseline = (
         capture_baseline(args.history, args.repository, args.pull_request, branch=args.branch)
         if args.history is not None else None
     )
-    if args.branch is not None:
-        if args.wait:
-            result = wait_for_branch(args.repository, args.branch, args.sha, args.timeout or 300)
-        else:
-            result = branch_status(args.repository, args.branch, expected_head=args.sha)
-    elif args.wait:
-        result = wait_for_runs(args.repository, args.pull_request, args.timeout or 300)
-    else:
-        result = pull_request_status(args.repository, args.pull_request)
+    result = _read_ci_with_history(args, history_baseline)
     result["summary"] = summarize_runs(result["workflow_runs"])
     if result.get("wait_reason") == "attempt_conflict" and result["summary"] == "passed":
         result["summary"] = "inconclusive"

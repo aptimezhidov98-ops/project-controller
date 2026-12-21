@@ -3,6 +3,7 @@
 import time
 from collections.abc import Callable
 from functools import partial
+from http.client import HTTPException
 
 from .github import (
     GitHubError,
@@ -46,6 +47,14 @@ class WaitReport(dict):
     def __init__(self, report: dict, reason: str, evidence: "_AttemptEvidence"):
         super().__init__(report, wait_reason=reason)
         self.terminal_observations = evidence.observations()
+
+
+class InterruptedWait(GitHubError):
+    """Keep the request error and carry prior observations only for local history."""
+
+    def __init__(self, error: GitHubError, report: WaitReport):
+        super().__init__(str(error))
+        self.report = report
 
 
 class _AttemptEvidence:
@@ -186,3 +195,10 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
             budget.pause_between_polls()
     except WaitStopped as stop:
         return _unfinished_report(stop, budget, trusted, evidence)
+    except GitHubError as error:
+        if trusted is None or not isinstance(error.__cause__, (OSError, HTTPException)):
+            raise
+        report = WaitReport(trusted, "transport_interrupted", evidence)
+        if evidence.conflicts:
+            report["attempt_conflicts"] = evidence.unconfirmed()
+        raise InterruptedWait(error, report) from error
