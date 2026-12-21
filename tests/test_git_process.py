@@ -1,5 +1,6 @@
 """The bounded local Git transport reaps a real child on each refusal."""
 
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -8,7 +9,9 @@ from pathlib import Path
 from time import monotonic
 from unittest.mock import patch
 
-from project_controller.git_change_inventory import InventoryError, _run_git
+from test_diff_coverage import GIT
+
+from project_controller.git_change_inventory import InventoryError, LocalGit, _run_git
 
 
 class GitProcessTests(unittest.TestCase):
@@ -41,3 +44,35 @@ class GitProcessTests(unittest.TestCase):
             for expected, script, bound in cases:
                 with self.subTest(expected=expected):
                     self.assert_aborted(Path(directory), expected, script, bound)
+
+
+@unittest.skipUnless(GIT, "Git is required for native argument round-trip")
+class GitLiteralArgumentTests(unittest.TestCase):
+    def test_native_git_round_trip_and_pinned_read_with_special_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "репозиторий & %"
+            root.mkdir()
+
+            def git(*args):
+                return subprocess.check_output((GIT, "-C", str(root), *args), timeout=10).decode().strip()
+
+            git("init", "-q")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.test")
+            name = "проверка & %.py"
+            original = b"def f(): pass\n"
+            (root / name).write_bytes(original)
+            git("add", "--", name)
+            git("commit", "--no-gpg-sign", "-qm", "fixture")
+            reader = LocalGit(str(root))
+            tree = reader.tree(git("rev-parse", "HEAD"))
+
+            # The quoted and trailing-backslash values are arguments, not filenames.
+            arguments = ("", "with spaces", "кириллица", 'contains"quote', "trail\\", "space trail\\",
+                         "apostrophe's", "&", "%", "%PATH%")
+            echo = _run_git(reader.executable, root, ("rev-parse", "--sq", "--", *arguments),
+                            4096, monotonic() + 8)
+            self.assertEqual(shlex.split(echo.decode("utf-8")), ["--", *arguments])
+
+            (root / name).write_bytes(b"def unrelated(): pass\n")
+            self.assertEqual(reader.blob(reader.regular_blob_at(tree, name), 128), original)
