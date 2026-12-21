@@ -127,6 +127,52 @@ class RestartCoordinatorTests(unittest.TestCase):
             self.assertEqual((blocked["reason"], blocked["submissions"]), ("plan_not_ready", 0))
             self.assertEqual(self.invoke(0, "inspect", "A", directory=other), other_attempt)
 
+    def _budget_reserve(self, ledger, project, units):
+        # The rehearsal caller explicitly reserves; the fake itself never spends.
+        command = [sys.executable, "-B", "-m", "project_controller", "budget-reserve",
+                   "--state-dir", str(ledger), "--project", project, "--task", "A",
+                   "--period", "dec", "--attempt", "A-1", "--units", str(units),
+                   "--task-limit", "70", "--project-limit", "70", "--period-limit", "70"]
+        result = subprocess.run(command, cwd=EXAMPLE.parent.parent, capture_output=True, timeout=15, check=False)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        receipt = json.loads(result.stdout)
+        self.assertEqual((receipt["accounting"], receipt["authorization"]), ("simulation_only", "not_evaluated"))
+        return receipt
+
+    def test_shared_budget_replay_does_not_mix_interrupted_projects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            other, ledger = root / "second", root / "budget"
+            other.mkdir()
+            ledger.mkdir()
+            self.invoke(0, "init", directory=other)
+            self.assertEqual(self._budget_reserve(ledger, "first", 45)["status"], "reserved")
+            self.invoke(75, "submit", "A", "--interrupt-after-accept")
+            self.assertEqual(self.invoke(3, "inspect", "A", directory=other)["submissions"], 0)
+
+            receipt = self._budget_reserve(ledger, "second", 20)
+            self.assertEqual((receipt["status"], receipt["remaining"]),
+                             ("reserved", {"task": 50, "project": 50, "period": 5}))
+            other_attempt = self.invoke(0, "submit", "A", directory=other)
+            restored = self.invoke(0, "submit", "A")
+            for result in (restored, other_attempt):
+                self.assertEqual((result["status"], result["submissions"]), ("accepted", 1))
+            self.assertEqual((restored["revision"], restored["attempt"]),
+                             (other_attempt["revision"], other_attempt["attempt"]))
+            self.assertEqual(restored["attempt"], "A-1")
+            before = {path.name: path.read_bytes() for path in ledger.iterdir() if path.is_file()}
+            self.assertTrue(before)
+            for project, units in (("first", 45), ("second", 20)):
+                receipt = self._budget_reserve(ledger, project, units)
+                self.assertEqual((receipt["status"], receipt["remaining"]["period"]), ("already_reserved", 5))
+            self.invoke(0, "complete", "A")
+            self.assertEqual(self.invoke(0, "review", "A")["status"], "verified")
+            self.assertEqual(self.invoke(0, "submit", "B")["submissions"], 1)
+            blocked = self.invoke(3, "submit", "B", directory=other)
+            self.assertEqual((blocked["reason"], blocked["submissions"]), ("plan_not_ready", 0))
+            self.assertEqual(self.invoke(0, "inspect", "A", directory=other), other_attempt)
+            self.assertEqual({path.name: path.read_bytes() for path in ledger.iterdir() if path.is_file()}, before)
+
     def test_missing_and_contradictory_receipts_never_retry(self):
         self.invoke(75, "submit", "A", "--interrupt-before-fake")
         unknown = self.invoke(4, "submit", "A")
