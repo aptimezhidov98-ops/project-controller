@@ -4,14 +4,16 @@ import shutil
 import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import closing, contextmanager
+from threading import Event
 from unittest.mock import patch
 
 import test_budget_reserve as budget_fixture
 from test_claim_cli import OTHER_REV, REV, args
 from test_plan_local import run_cli
 
-from project_controller import budget_ledger
+from project_controller import budget_ledger, claim
 
 
 class BudgetReturnTests(unittest.TestCase):
@@ -121,6 +123,34 @@ class BudgetReturnTests(unittest.TestCase):
         missing = self.budget.report(4, **self.return_options())
         self.assertEqual(missing["reason"], "reservation_binding_conflict")
         self.assertFalse((self.budget.directory / "budget-reservations-v1.sqlite3").exists())
+
+    def test_return_waits_for_registry_lock_during_a_slow_cooperating_transaction(self):
+        self.budget.report(0, **self.bound)
+        self.claim(self.claims, close=True)
+        request = budget_ledger.Reservation("demo", "A", "dec", "one", 45, (
+            budget_ledger.Budget("task", "demo", "A", 70),
+            budget_ledger.Budget("project", "demo", "", 70),
+            budget_ledger.Budget("period", "", "dec", 70),
+        ))
+        binding = budget_ledger.ClaimBinding(str(self.claims), REV)
+        acquired_call = Event()
+        lock = claim.history_lock
+
+        @contextmanager
+        def observed_lock(*args, **kwargs):
+            acquired_call.set()
+            with lock(*args, **kwargs):
+                yield
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with lock(self.claims / "claims-v1.json"), patch.object(claim, "history_lock", observed_lock):
+                result = pool.submit(budget_ledger.reserve_locally, str(self.budget.directory), request,
+                                     binding=binding, returning=True)
+                self.assertTrue(acquired_call.wait(timeout=5))
+                with self.assertRaises(FutureTimeout):
+                    result.result(timeout=0.5)
+            self.assertEqual(result.result(timeout=5)["status"], "returned")
+        self.assertEqual(self.budget.report(0, **self.return_options())["status"], "already_returned")
 
     def test_return_write_failure_rolls_back_credit_and_return_marker(self):
         self.budget.report(0, **self.bound)
