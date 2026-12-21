@@ -156,7 +156,9 @@ def _build_sign_in_widgets(tk, ttk, frame) -> _SignInWidgets:
     return _SignInWidgets(button, status)
 
 
-def _build_window(tk, ttk, *, sign_in_enabled: bool) -> _Window:
+def _build_window(
+    tk, ttk, *, sign_in_enabled: bool, codex_opener: Callable[[tkinter.Tk], None] | None = None,
+) -> _Window:
     root = tk.Tk()
     root.title(_PRODUCT)
     root.minsize(430, 340)
@@ -205,6 +207,9 @@ def _build_window(tk, ttk, *, sign_in_enabled: bool) -> _Window:
     details_button.grid_remove()
 
     sign_in = _build_sign_in_widgets(tk, ttk, frame) if sign_in_enabled else None
+    if codex_opener is not None:
+        probe = ttk.Button(frame, text="Проверить связь с Codex", command=partial(codex_opener, root))
+        probe.grid(row=10, column=0, sticky="w", pady=(8, 0))
     return _Window(root, link, entry, paste_button, button, title, message, details_button, details, sign_in)
 
 
@@ -215,6 +220,7 @@ class _ScreenController:
         self.view = view
         self._clipboard_error = clipboard_error
         self._check = ScreenRequest()
+        self._codex_open = False
         self.auth: SignInController | None = (
             SignInController(partial(SignInRequest, partial(DeviceSignIn, client_id)),
                              self.later, view.sign_in.render, self.refresh)
@@ -301,7 +307,18 @@ class _ScreenController:
         if self.auth is not None:
             self.auth.toggle(check_running=self._check.running)
 
+    def open_codex(self, opener: Callable[[tkinter.Tk], None]) -> None:
+        if self._codex_open:
+            return
+        self._codex_open = True
+        try:
+            opener(self.view.root)
+        finally:
+            self._codex_open = False
+
     def close(self) -> None:
+        if self._codex_open:
+            return
         if self.auth is not None:
             self.auth.clear()
         self._check.invalidate()
@@ -309,9 +326,15 @@ class _ScreenController:
 
 
 def _show_window(tk, ttk, *, client_id: str | None = None) -> None:
-    view = _build_window(tk, ttk, sign_in_enabled=bool(client_id))
+    def open_probe(_root: tkinter.Tk) -> None:
+        from .codex_probe_dialog import show_codex_probe
+
+        controller.open_codex(partial(show_codex_probe, tk, ttk))
+
+    windows = sys.platform == "win32"
+    view = _build_window(tk, ttk, sign_in_enabled=bool(client_id), codex_opener=open_probe if windows else None)
     controller = _ScreenController(view, tk.TclError, client_id)
-    controller.bind(windows=sys.platform == "win32")
+    controller.bind(windows=windows)
     view.root.mainloop()
 
 def _startup_error():
