@@ -27,7 +27,7 @@ def row(attempt, outcome="success", run_id=10):
 
 class WaitAttemptFreshnessTests(unittest.TestCase):
     def invoke(self, pages, *, target="pr", fmt="json", history=None, timeout=300,
-               budget=45, limit_after=False, hinted_before=None):
+               budget=45, limit_after=False, hinted_before=None, error_after=None):
         """One scripted GitHub exchange per poll, with real parsing and rendering."""
         if target == "pr":
             flags, path, head, wait = ["7"], f"{REPO}/pulls/7", pull_request(), wait_for_runs
@@ -44,6 +44,8 @@ class WaitAttemptFreshnessTests(unittest.TestCase):
             script.extend([(path, head), (WORKFLOWS, runs(*page)[0]), (path, head)])
         if limit_after:
             script.append((path, HTTPError(path, 429, "Too Many Requests", {}, None)))
+        if error_after is not None:
+            script.append((path, error_after))
         responses = iter(script)
         calls = []
         now = 0
@@ -55,7 +57,7 @@ class WaitAttemptFreshnessTests(unittest.TestCase):
             self.assertIsNotNone(response, f"extra HTTP call: {request_path}")
             expected_path, value = response
             self.assertEqual(request_path, expected_path)
-            if isinstance(value, HTTPError):
+            if isinstance(value, Exception):
                 raise value
             return Response(value)
 
@@ -73,8 +75,10 @@ class WaitAttemptFreshnessTests(unittest.TestCase):
                       partial(wait, clock=lambda: now, sleep=sleep, max_requests=budget)), \
                 redirect_stdout(out), redirect_stderr(err):
             code = main()
-        self.assertEqual(err.getvalue(), "")
         self.assertEqual(calls, [p for p, _ in script], "wrong number of polls or optional requests")
+        if error_after is not None:
+            return code, out.getvalue(), err.getvalue()
+        self.assertEqual(err.getvalue(), "")
         return code, json.loads(out.getvalue()) if fmt == "json" else out.getvalue()
 
     def test_repeated_rollback_never_confirms_or_writes_history(self):

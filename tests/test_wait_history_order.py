@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 import test_wait_attempt_freshness as fixtures
 from test_wait_attempt_freshness import row
@@ -71,3 +72,48 @@ class WaitHistoryOrderTests(unittest.TestCase):
             code, report = self.invoke([failure, retry, retry], history)
             self.assertEqual((code, report["wait_reason"], report["summary"]), (0, "completed", "passed"))
             self.assertNotIn("terminal_observations", report)
+
+    def test_transport_failure_keeps_proven_conflict_for_the_next_process(self):
+        old, opposite, retry = [row(3)], [row(3, "failure")], [row(4)]
+        errors = (URLError("fixture detail not for display"), TimeoutError(),
+                  HTTPError("https://api.github.com/", 503, "fixture", {}, None))
+        for target in ("pr", "branch"):
+            for error in errors:
+                for initial in ("existing", "new", "baseline_only"):
+                    with self.subTest(target=target, error=type(error), initial=initial), \
+                            tempfile.TemporaryDirectory() as history:
+                        previous = None
+                        if initial != "new":
+                            self.assertEqual(self.invoke([old, old], history, target=target)[0], 0)
+                            saved, = Path(history).glob("*.json")
+                            previous = json.loads(saved.read_bytes())
+                        pages = [opposite] if initial == "baseline_only" else [old, opposite]
+                        code, out, err = self.invoke(pages, history, target=target, error_after=error)
+                        self.assertEqual((code, out), (1, ""))
+                        self.assertIn("GitHub request failed (HTTP 503)" if isinstance(error, HTTPError)
+                                      else "GitHub network request failed", err)
+                        self.assertNotIn("fixture detail", err)
+                        saved, = Path(history).glob("*.json")
+                        checkpoint = json.loads(saved.read_bytes())
+                        if previous is None:
+                            self.assertNotIn("workflow_runs", checkpoint)
+                        else:
+                            self.assertEqual(checkpoint["workflow_runs"], previous["workflow_runs"])
+                            self.assertEqual(checkpoint["summary"], previous["summary"])
+                        code, report = self.invoke([old, old], history, target=target)
+                        self.assertEqual((code, report["summary"], report["comparison"].get("reason")),
+                                         (3, "inconclusive", "attempt_conflict"))
+                        self.assertEqual(self.invoke([retry, retry], history, target=target)[0], 0)
+
+    def test_uncontradicted_observation_does_not_create_interrupted_history(self):
+        old = [row(3)]
+        with tempfile.TemporaryDirectory() as history:
+            code, out, _ = self.invoke([old], history, error_after=URLError("fixture"))
+            self.assertEqual((code, out), (1, ""))
+            self.assertFalse(list(Path(history).glob("*.json")))
+
+    def test_interrupted_wait_without_requested_history_keeps_error_contract(self):
+        old, opposite = [row(3)], [row(3, "failure")]
+        code, out, err = self.invoke([old, opposite], None, error_after=URLError("fixture"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("GitHub network request failed", err)
