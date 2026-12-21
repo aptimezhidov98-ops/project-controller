@@ -154,6 +154,7 @@ def _show_window() -> None:
     session = PracticeSession()
     selection = tk.StringVar(value="A")
     plan_text = tk.StringVar()
+    run_status = tk.StringVar(value="Готово к запуску")
     message = tk.StringVar(value="Проба не запущена.")
     next_step = tk.StringVar(value="Выбери задачу и посмотри, что получит помощник.")
     results: SimpleQueue[Outcome] = SimpleQueue()
@@ -169,6 +170,7 @@ def _show_window() -> None:
             root.after(100, poll)
             return
         session.finish()
+        run_status.set("Проба завершена" if result.status == "result_received" else "Результат не подтверждён")
         suffix = f"\nУчебный фрагмент: {result.sample}" if result.sample else ""
         message.set(result.message + suffix)
         next_step.set(result.next_step)
@@ -183,6 +185,7 @@ def _show_window() -> None:
         run.state(["disabled"])
         for choice in choices:
             choice.state(["disabled"])
+        run_status.set("Проба идёт…")
         message.set("Идёт учебная проба…")
         next_step.set("")
         try:
@@ -204,8 +207,13 @@ def _show_window() -> None:
     ttk.Separator(screen).grid(sticky="ew", pady=(12, 8))
     ttk.Label(screen, text="3. Что произойдёт", font=("TkDefaultFont", 11, "bold")).grid(sticky="w")
     ttk.Label(screen, textvariable=plan_text, wraplength=450, justify="left").grid(sticky="w", pady=(6, 8))
-    run = ttk.Button(screen, text="Запустить учебную пробу", command=start)
-    run.grid(sticky="w", pady=(0, 12))
+    run_row = ttk.Frame(screen)
+    run_row.grid(sticky="w", pady=(0, 12))
+    run = ttk.Button(run_row, text="Запустить учебную пробу", command=start)
+    run.grid(row=0, column=0)
+    ttk.Label(run_row, textvariable=run_status, font=("TkDefaultFont", 10, "bold")).grid(
+        row=0, column=1, padx=(12, 0), sticky="w",
+    )
     ttk.Label(screen, text="4. Результат и следующий шаг", font=("TkDefaultFont", 11, "bold")).grid(sticky="w")
     ttk.Label(screen, textvariable=message, wraplength=450, justify="left").grid(sticky="w", pady=(4, 4))
     ttk.Label(screen, textvariable=next_step, wraplength=450, justify="left").grid(sticky="w")

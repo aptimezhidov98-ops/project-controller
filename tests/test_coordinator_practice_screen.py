@@ -50,6 +50,11 @@ class PracticeScreenTests(unittest.TestCase):
         self.assertEqual(session.task, "D")
 
     def test_window_preview_and_second_click_do_not_start_extra_runs(self):
+        for status, expected in (("result_received", "Проба завершена"), ("unknown", "Результат не подтверждён")):
+            with self.subTest(status=status):
+                self._assert_window(status, expected)
+
+    def _assert_window(self, status, expected):
         class Variable:
             def __init__(self, value=""):
                 self.value = value
@@ -64,7 +69,8 @@ class PracticeScreenTests(unittest.TestCase):
         callbacks = []
         root.after.side_effect = lambda _, callback: callbacks.append(callback)
         widgets = SimpleNamespace(
-            Button=Mock(return_value=Mock()), Frame=Mock(return_value=Mock()), Label=Mock(return_value=Mock()),
+            Button=Mock(return_value=Mock()), Frame=Mock(side_effect=lambda *a, **k: Mock()),
+            Label=Mock(return_value=Mock()),
             Radiobutton=Mock(side_effect=lambda *a, **k: Mock()), Separator=Mock(return_value=Mock()),
         )
         fake_tk = SimpleNamespace(Tk=Mock(return_value=root), StringVar=Variable, ttk=widgets)
@@ -72,7 +78,7 @@ class PracticeScreenTests(unittest.TestCase):
         def inline_thread(*, target, args, daemon):
             return SimpleNamespace(start=lambda: target(*args))
 
-        sample = Outcome("result_received", "Учебный результат", "Дальше: проверить", "D", "D-1", 1)
+        sample = Outcome(status, "Учебный результат", "Дальше: проверить", "D", "D-1", 1)
         with (patch.dict(sys.modules, {"tkinter": fake_tk}),
               patch("rehearse_coordinator_screen.Thread", side_effect=inline_thread),
               patch("rehearse_coordinator_screen.run_practice", return_value=sample) as run):
@@ -84,7 +90,13 @@ class PracticeScreenTests(unittest.TestCase):
             second["command"]()
             run.assert_not_called()
             click = widgets.Button.call_args.kwargs["command"]
+            status_labels = [call.kwargs["textvariable"] for call in widgets.Label.call_args_list
+                             if call.args[0] is widgets.Button.call_args.args[0] and "textvariable" in call.kwargs]
+            self.assertEqual(len(status_labels), 1, "The button needs a visible adjacent status")
+            indicator = status_labels[0]
+            self.assertEqual(indicator.get(), "Готово к запуску")
             click()
+            self.assertEqual(indicator.get(), "Проба идёт…")
             click()
             run.assert_called_once_with("D")
             widgets.Button.return_value.state.assert_called_once_with(["disabled"])
@@ -93,6 +105,7 @@ class PracticeScreenTests(unittest.TestCase):
             root.destroy.assert_not_called()
             self.assertEqual(len(callbacks), 1)
             callbacks.pop()()
+            self.assertEqual(indicator.get(), expected)
             close()
             root.destroy.assert_called_once()
         visible = [call.kwargs["textvariable"].get() for call in widgets.Label.call_args_list
