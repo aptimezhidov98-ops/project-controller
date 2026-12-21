@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 from rehearse_offline_coordinator import _FILE, _TREE, Ticket, _local, _sha, _task
 
@@ -15,6 +16,7 @@ _TASKS = ("A", "B", "C", "D")
 _DEPS = {"B": ("A",), "C": ("A", "B")}
 _PHASES = ("sent", "accepted", "result_received")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_BUDGET_UNITS = {"A": 45, "B": 20, "C": 5, "D": 20}
 _UNKNOWN, _BLOCKED, _INTERRUPTED = 4, 3, 75
 
 
@@ -29,6 +31,13 @@ def _db(path, *, create=False):
         yield connection
 
 
+def _directory_identity(root):
+    observed = root.stat()
+    if not observed.st_ino or not root.is_dir():
+        raise ValueError("Budget directory identity is unavailable.")
+    return [observed.st_dev, observed.st_ino]
+
+
 class Fixture:
     """One trusted, manually edited plan; only the submit/read processes compete."""
 
@@ -38,15 +47,19 @@ class Fixture:
         self.state = directory / "claims"
         self.policy = directory / "policy.json"
         self.original = directory / "original.py"
+        self.budget_config = directory / "budget-fixture.json"
         self.ledger = directory / "coordinator.sqlite3"
         self.fake = directory / "fake.sqlite3"
 
     def candidate(self, task):
         return self.directory / f"candidate-{task}.py"
 
-    def initialize(self):
+    def initialize(self, budget_dir, budget_project):
         if any(self.directory.iterdir()):
             raise ValueError("Initialize only an empty, private, local directory.")
+        if (budget_dir is None) != (budget_project is None):
+            raise ValueError("Budget directory and project must be supplied together.")
+        budget_pin = self.configure_budget(budget_dir, budget_project) if budget_dir is not None else None
         self.state.mkdir()
         self.original.write_bytes(b"import math\n")
         self.policy.write_text(json.dumps({"schema_version": 1, "rule": {
@@ -56,9 +69,12 @@ class Fixture:
         for name in _TASKS:
             dependencies = {"B": ("A",), "C": ("B",)}.get(name, ())
             self.candidate(name).write_bytes(f"import decimal  # fixture {name}\n".encode("ascii"))
+            inputs = {"quality_policy": _sha(self.policy.read_bytes()),
+                      "quality_original": _sha(self.original.read_bytes())}
+            if budget_pin is not None:
+                inputs["fixture_budget"] = budget_pin
             tasks.append({**_task(name, *dependencies), "scope": [_FILE], "assignment_id": f"{name}-1",
-                          "inputs": {"quality_policy": _sha(self.policy.read_bytes()),
-                                     "quality_original": _sha(self.original.read_bytes())}})
+                          "inputs": inputs})
         with _db(self.ledger, create=True) as db:
             db.executescript("""
                 CREATE TABLE pin (id INTEGER PRIMARY KEY CHECK(id=1), sha TEXT NOT NULL);
@@ -73,6 +89,43 @@ class Fixture:
                 CREATE TABLE receipts (id TEXT, task TEXT, revision TEXT, attempt TEXT, phase TEXT, digest TEXT);
             """)
         self.publish({"schema_version": 1, "project": "restart-rehearsal", "tasks": tasks})
+
+    def configure_budget(self, directory, project):
+        root = directory.resolve(strict=True)
+        if (not root.is_dir() or root == self.directory or self.directory in root.parents
+                or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", project)):
+            raise ValueError("Use a separate budget directory and a fixture project label.")
+        data = self.plan_bytes({"directory": str(root), "project": project, "identity": _directory_identity(root)})
+        self.budget_config.write_bytes(data)
+        return _sha(data)
+
+    def reserve_budget(self, ticket, pin):
+        """Check the pinned, simulated budget before the first send only."""
+        try:
+            with self.budget_config.open("rb") as stream:
+                data = stream.read(32 * 1024 + 1)
+            if _sha(data) != pin:
+                return "unconfirmed"
+            budget = json.loads(data)
+            root = Path(budget["directory"])
+            if _directory_identity(root) != budget["identity"]:
+                return "unconfirmed"
+            receipt = _local("budget-reserve", "--state-dir", root, "--project", budget["project"],
+                             "--task", ticket.task, "--period", "rehearsal", "--attempt", ticket.attempt,
+                             "--units", _BUDGET_UNITS[ticket.task], "--task-limit", 70, "--project-limit", 70,
+                             "--period-limit", 70, "--input-revision", ticket.revision,
+                             "--claim-state-dir", self.state, expected=(0, 4))
+            if _directory_identity(root) != budget["identity"]:
+                return "unconfirmed"
+        except (OSError, RuntimeError, TimeoutExpired, ValueError):
+            return "unconfirmed"
+        if (not isinstance(receipt, dict) or receipt.get("accounting") != "simulation_only"
+                or receipt.get("authorization") != "not_evaluated"):
+            return "unconfirmed"
+        if receipt.get("status") == "insufficient" and receipt.get("reason") == "insufficient_balance":
+            return "insufficient"
+        # A replay of an old budget receipt is not a new authorization to send.
+        return "reserved" if receipt.get("status") == "reserved" else "unconfirmed"
 
     @staticmethod
     def plan_bytes(document):
@@ -211,9 +264,22 @@ def _verified(fixture, ticket, plan_pin):
     return True
 
 
+def _before_fake(fixture, ticket, task):
+    pin = task.get("inputs", {}).get("fixture_budget")
+    if pin is None:
+        return None
+    status = fixture.reserve_budget(ticket, pin)
+    if status == "insufficient":
+        return _BLOCKED, "blocked", "budget_insufficient", "check_budget"
+    if status != "reserved":
+        return _UNKNOWN, "unknown", "budget_unconfirmed", "reconcile_budget"
+    fixture.fact(ticket, "budget_reserved", "simulated_budget", pin)
+    return None
+
+
 def _run(fixture, args):
     if args.command == "init":
-        fixture.initialize()
+        fixture.initialize(args.budget_dir, args.budget_project)
         return 0, fixture.report(None, "initialized", "empty_fixture_created", "submit")
     document, pin = fixture.trusted_plan()
     tasks = {item["id"]: item for item in document["tasks"]}
@@ -234,6 +300,9 @@ def _run(fixture, args):
             return done(_BLOCKED, "blocked", "claim_conflict", "inspect_claim")
         fixture.fact(ticket, "reserved", "claim")
         if claimed == "reserved":
+            blocked = _before_fake(fixture, ticket, tasks[ticket.task])
+            if blocked is not None:
+                return done(*blocked)
             if args.interrupt_before_fake:
                 os._exit(_INTERRUPTED)
             fixture.submit_fake(ticket)
@@ -302,7 +371,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--directory", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init")
+    init = commands.add_parser("init", allow_abbrev=False)
+    init.add_argument("--budget-dir", type=Path, help="existing shared local simulation ledger directory")
+    init.add_argument("--budget-project", help="distinct project label in the simulation ledger")
     for command in ("submit", "inspect", "complete", "review", "reassign"):
         entry = commands.add_parser(command, allow_abbrev=False)
         entry.add_argument("task", choices=_TASKS)

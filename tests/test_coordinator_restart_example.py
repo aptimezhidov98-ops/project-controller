@@ -139,6 +139,74 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual((receipt["accounting"], receipt["authorization"]), ("simulation_only", "not_evaluated"))
         return receipt
 
+    def test_budgeted_projects_make_at_most_one_submission_when_only_one_fits(self):
+        root = self.directory / "budgeted"
+        root.mkdir()
+        shared = root / "shared"
+        shared.mkdir()
+        projects = [root / "alpha", root / "beta"]
+        for project in projects:
+            project.mkdir()
+            self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", project.name,
+                        directory=project)
+        with subprocess.Popen(self.command("submit", "A", directory=projects[0]), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as first, \
+             subprocess.Popen(self.command("submit", "A", directory=projects[1]), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as second:
+            reports = []
+            for process in (first, second):
+                out, err = process.communicate(timeout=15)
+                self.assertEqual(err, b"")
+                reports.append((process.returncode, json.loads(out)))
+        self.assertEqual(sorted(code for code, _ in reports), [0, 3])
+        winner, loser = (0, 1) if reports[0][0] == 0 else (1, 0)
+        self.assertEqual(reports[winner][1]["observed_facts"]["budget_reserved"], "simulated_budget")
+        self.assertEqual((reports[loser][1]["reason"], reports[loser][1]["submissions"]),
+                         ("budget_insufficient", 0))
+        ledger, = shared.iterdir()
+        before = ledger.read_bytes()
+        self.assertEqual(self.invoke(0, "submit", "A", directory=projects[winner])["submissions"], 1)
+        refused = self.invoke(4, "submit", "A", directory=projects[loser])
+        self.assertEqual((refused["reason"], refused["submissions"]), ("receipt_missing", 0))
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_committed_budget_without_send_proof_is_not_replayed_as_send(self):
+        project, shared = self.directory / "project", self.directory / "shared"
+        project.mkdir()
+        shared.mkdir()
+        self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", "alpha", directory=project)
+        self.invoke(75, "submit", "A", "--interrupt-before-fake", directory=project)
+        ledger, = shared.iterdir()
+        before = ledger.read_bytes()
+        for _ in range(2):
+            report = self.invoke(4, "submit", "A", directory=project)
+            self.assertEqual((report["reason"], report["submissions"]), ("receipt_missing", 0))
+            self.assertEqual(report["observed_facts"]["budget_reserved"], "simulated_budget")
+            self.assertEqual(ledger.read_bytes(), before)
+        self.assertEqual(self.invoke(3, "submit", "B", directory=project)["submissions"], 0)
+
+    def test_unavailable_budget_does_not_send(self):
+        project, shared = self.directory / "project", self.directory / "shared"
+        project.mkdir()
+        shared.mkdir()
+        self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", "alpha", directory=project)
+        shared.rmdir()
+        report = self.invoke(4, "submit", "A", directory=project)
+        self.assertEqual((report["reason"], report["next_action"], report["submissions"]),
+                         ("budget_unconfirmed", "reconcile_budget", 0))
+        self.assertNotIn("budget_reserved", report["observed_facts"])
+
+    def test_replaced_budget_directory_does_not_reset_shared_limit(self):
+        project, shared = self.directory / "project", self.directory / "shared"
+        project.mkdir()
+        shared.mkdir()
+        self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", "alpha", directory=project)
+        shared.rename(shared.with_name("old-ledger"))
+        shared.mkdir()
+        report = self.invoke(4, "submit", "A", directory=project)
+        self.assertEqual((report["reason"], report["submissions"]), ("budget_unconfirmed", 0))
+        self.assertEqual(list(shared.iterdir()), [])
+
     def test_shared_budget_replay_does_not_mix_interrupted_projects(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
