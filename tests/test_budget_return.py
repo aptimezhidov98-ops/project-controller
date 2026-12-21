@@ -59,6 +59,25 @@ class BudgetReturnTests(unittest.TestCase):
         self.assertEqual(self.budget.report(4, **self.return_options())["reason"], "reservation_binding_conflict")
         self.assertEqual(self.budget.report(0)["remaining"], {"task": 25, "project": 25, "period": 25})
 
+    def test_closed_claim_keeps_credit_reserved_until_explicit_return(self):
+        rival = {"project": "other", "claim_state_dir": self.other, "input_revision": REV, "units": 40}
+        self.assertEqual(self.budget.report(0, **self.bound)["status"], "reserved")
+        self.claim(self.claims, close=True)
+        claim = self.claims / "claims-v1.json"
+        ledger = self.budget.directory / "budget-reservations-v1.sqlite3"
+        before = (claim.read_bytes(), ledger.read_bytes())
+
+        # A fresh process sees the reserve but no active claim. Replaying a
+        # reserve must not reopen the claim or release an unconfirmed expense.
+        for _ in range(2):
+            self.assertEqual(self.budget.report(4, **self.bound)["reason"], "claim_not_active")
+            self.assertEqual(self.budget.report(4, **rival)["blocked_scopes"], ["period"])
+            self.assertEqual((claim.read_bytes(), ledger.read_bytes()), before)
+
+        self.assertEqual(self.budget.report(0, **self.return_options())["status"], "returned")
+        self.assertEqual(self.budget.report(0, **rival)["remaining"]["period"], 30)
+        self.assertEqual(claim.read_bytes(), before[0])
+
     def test_missing_confirmation_and_cross_project_registry_reuse_fail_closed(self):
         unconfirmed = self.budget.cli(**{**self.bound, "return": None})
         self.assertEqual((unconfirmed.returncode, unconfirmed.stdout), (2, b""))
