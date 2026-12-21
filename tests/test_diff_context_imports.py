@@ -1,5 +1,6 @@
 """Public CLI cases for bounded and literal Python import hints in a context brief."""
 
+import stat
 import unittest
 
 import test_diff_coverage as inventory
@@ -90,6 +91,8 @@ class DiffContextImportsTests(unittest.TestCase):
         oid = self.repo.git("rev-parse", f"{result}:{missing_path}")
         loose_blob = self.repo.root / ".git" / "objects" / oid[:2] / oid[2:]
         # A fresh temporary repository holds this fixture as a loose object.
+        # Git for Windows can mark loose objects read-only, which prevents unlink.
+        loose_blob.chmod(loose_blob.stat().st_mode | stat.S_IWRITE)
         loose_blob.unlink()
         text = self.brief(base, result, "--with-direct-imports")
         self.assertIn("Direct import hints: 2; incomplete; 5 of 5 Python files inspected;", text)
