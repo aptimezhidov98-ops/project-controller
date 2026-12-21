@@ -60,6 +60,37 @@ class DiffChangeContextTests(unittest.TestCase):
         self.assertRegex(brief, r"Omitted detail lines: [1-9]\d*\.")
         self.assertTrue(brief.endswith("\n"))
 
+    def test_truncation_preserves_unverified_count_without_mixing_projects(self):
+        other = inventory.DiffCoverageTests()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        for project in (self.repo, other):
+            project.put("base.txt", b"base\n")
+        base, other_base = self.repo.commit(), other.commit()
+        for i in range(90):
+            self.repo.put(f"pkg/task007_{i:03}.py", b"def changed(): pass\n")
+        self.repo.put("pkg/z_unparseable.py", b"def broken(:\n")
+        other.put("pkg/task007_000.py", b"def other_project(): pass\n")
+        result, other_result = self.repo.commit(), other.commit()
+
+        brief = self.brief(base, result)
+        self.assertIn(f"Result: {result}", brief)
+        self.assertIn("CI not checked", brief)
+        self.assertIn("Changed files: 91. Python files unverified: 1.", brief)
+        self.assertNotIn("z_unparseable.py", brief)  # Its detail is beyond the byte cap.
+        self.assertRegex(brief, r"Omitted detail lines: [1-9]\d*\.")
+        self.assertLessEqual(len(brief.encode("utf-8")), 4096)
+        second = other.call(other_base, other_result, "--format", "context")
+        self.assertEqual((second.returncode, second.stderr), (0, b""))
+        self.assertIn(f"Result: {other_result}".encode(), second.stdout)
+        self.assertIn(b"other_project", second.stdout)
+        self.assertIn(b"Changed files: 1. Python files unverified: 0.", second.stdout)
+        self.assertNotIn(b"other_project", brief.encode())
+        foreign = other.call(other_base, result, "--format", "context")
+        self.assertEqual(foreign.returncode, 1)
+        self.assertEqual(foreign.stdout, b"")
+        self.assertEqual(self.brief(base, result), brief)
+
     def test_sensitive_labels_are_hidden_without_concealing_file_status(self):
         self.repo.put("base.txt", b"base\n")
         base = self.repo.commit()

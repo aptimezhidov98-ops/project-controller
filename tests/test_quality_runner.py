@@ -2,7 +2,9 @@
 
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts import check_quality
@@ -35,3 +37,25 @@ class QualityRunnerTests(unittest.TestCase):
             self.assertTrue(check_quality._run_suites([]))
         suite.assert_called_once_with("test*.py")
         process.assert_not_called()
+
+    def test_subprocess_rejects_success_text_with_skipped_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "test_fixture.py").write_text(
+                "import unittest\n"
+                "class Fixture(unittest.TestCase):\n"
+                "    def test_runs(self): pass\n"
+                "    @unittest.skip('not measured')\n"
+                "    def test_not_measured(self): pass\n",
+                encoding="utf-8",
+            )
+            worker = ("import sys; from pathlib import Path; from scripts import check_quality; "
+                      "check_quality._ROOT = Path(sys.argv[1]); "
+                      "sys.exit(not check_quality._suite('test_fixture.py'))")
+            run = subprocess.run([sys.executable, "-B", "-c", worker, str(root)],
+                                 cwd=check_quality._ROOT, capture_output=True, timeout=15, check=False)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn(b"OK (skipped=1)", run.stderr)
+        self.assertIn(b"INCOMPLETE: 2 tests run, 1 skipped.", run.stderr)
