@@ -3,26 +3,28 @@
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import contextmanager
-from pathlib import Path
+from io import BytesIO
+from queue import Queue
 from threading import Event
 from unittest.mock import Mock, patch
 
 from project_controller.codex_connection_probe import PROBE_REQUEST, ProbeOutput
 from project_controller.codex_probe_transport import (
     WindowsProbeTransport,
+    _read_pipe,
     bounded_output,
+    probe_workspace,
     subscription_environment,
 )
 
 
 class ProbeTransportTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        workspace = probe_workspace()
+        self.root = workspace.__enter__()
+        self.addCleanup(workspace.__exit__, None, None, None)
         self.binary = self.root / "codex.exe"
         self.launch = Mock(return_value=ProbeOutput(b"Logged in using ChatGPT\r\n", 0))
         self.transport = WindowsProbeTransport(self.binary, self.root, self.root, runner=self.launch)
@@ -106,6 +108,35 @@ class ProbeTransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.transport.submit("read a local file")
         self.launch.assert_not_called()
+
+    def test_parent_is_not_notified_until_reader_closes_pipe(self):
+        pipe = BytesIO(b"12345")
+        class ClosureCheck(Queue):
+            def put(self, value, *args, **kwargs):
+                if not pipe.closed:
+                    raise AssertionError("Reader published bytes while the pipe was still open.")
+                return super().put(value, *args, **kwargs)
+
+        replies = ClosureCheck()
+        _read_pipe(Mock(stdout=pipe), 5, replies)
+        self.assertEqual(replies.get_nowait(), b"12345")
+
+    def test_workspace_retries_only_temporary_sharing_violation(self):
+        locked = PermissionError("test sharing violation")
+        locked.winerror = 32
+        denied = PermissionError("test access denied")
+        denied.winerror = 5
+        with patch("project_controller.codex_probe_transport.TemporaryDirectory") as factory:
+            cleanup = factory.return_value.cleanup
+            cleanup.side_effect = [locked, None]
+            with probe_workspace(self.root):
+                pass
+            self.assertEqual(cleanup.call_count, 2)
+            cleanup.reset_mock()
+            cleanup.side_effect = denied
+            with self.assertRaises(PermissionError), probe_workspace(self.root):
+                pass
+            cleanup.assert_called_once_with()
 
     def test_bounded_process_captures_success_and_refuses_overflow(self):
         with patch.dict(os.environ, {}, clear=False):

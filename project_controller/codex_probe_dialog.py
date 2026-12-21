@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import stat
 import sys
-import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -14,7 +13,7 @@ from threading import Event, Thread
 from typing import Literal
 
 from .codex_connection_probe import ProbeStatus, check_connection
-from .codex_probe_transport import WindowsProbeTransport
+from .codex_probe_transport import WindowsProbeTransport, probe_workspace
 from .history_lock import history_lock
 from .local_file import validate_local_path
 from .windows_probe_pin import lock_directory_path
@@ -95,8 +94,8 @@ def _with_profile(
 def _with_transport(
     attempt: Path, codex_home: Path, cancel: Event, *, sign_in: bool,
 ) -> _DialogStatus:
-    with tempfile.TemporaryDirectory(prefix="workspace-", dir=attempt) as path:
-        transport = WindowsProbeTransport.from_installation(Path(path), codex_home, cancel)
+    with probe_workspace(attempt) as path:
+        transport = WindowsProbeTransport.from_installation(path, codex_home, cancel)
         if transport is None:
             return "unavailable"
         with transport.verified() as verified:

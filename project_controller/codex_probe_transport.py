@@ -9,8 +9,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import Protocol
 
 from .codex_connection_probe import PROBE_REQUEST, ProbeOutput
@@ -52,9 +53,30 @@ def _read_pipe(process: subprocess.Popen[bytes], limit: int, reply: Queue[bytes 
         return
     try:
         with stream:
-            reply.put(stream.read(limit + 1))
+            data = stream.read(limit + 1)
     except OSError as error:
         reply.put(error)
+    else:
+        reply.put(data)
+
+
+@contextmanager
+def probe_workspace(parent: Path | None = None) -> Iterator[Path]:
+    """Allow a brief Windows sharing delay, but do not suppress cleanup failure."""
+    workspace = TemporaryDirectory(prefix="workspace-", dir=parent)
+    try:
+        yield Path(workspace.name)
+    finally:
+        deadline = monotonic() + 1
+        while True:
+            try:
+                workspace.cleanup()
+                break
+            except PermissionError as error:
+                remaining = deadline - monotonic()
+                if getattr(error, "winerror", None) != 32 or remaining <= 0:
+                    raise
+                sleep(min(0.05, remaining))
 
 
 def _wait_slice(cancel: Event | None, args: list[str], deadline: float, timeout: float) -> float:
