@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Iterator
+from itertools import chain
 
 from .context_imports import ContextImports, ImportHint, locate_context_imports
 from .diff_complexity import ComplexityFile, FunctionChange, compare_function_file
@@ -14,11 +15,12 @@ _MAX_BYTES = 4096
 # The brief is advisory; stricter assessment and quality parsers keep their default budget.
 _MAX_SOURCE_TOKENS = 4096
 _MAX_LABEL_CHARS = 512
+_OMITTED_LABEL = "[name omitted]"
 
 
 def _label(value: str) -> str:
     if len(value) > _MAX_LABEL_CHARS or looks_sensitive(value):
-        return "[name omitted]"
+        return _OMITTED_LABEL
     # ASCII escaping keeps repository labels on one line and out of terminal control sequences.
     return json.dumps(value, ensure_ascii=True)
 
@@ -44,22 +46,27 @@ def _details(changes: list[ChangedPath], files: dict[str, ComplexityFile]) -> It
             yield _function_line(path, function)
 
 
-def _bounded(header: list[str], details: Iterator[str]) -> str:
+def _detail_capacity(header: list[str]) -> int:
+    # Rendered lines are ASCII. Count CRLF so Windows fits and leave room for the omission footer.
+    return _MAX_BYTES - sum(len(line) + 2 for line in header) - 48
+
+
+def _bounded(header: list[str], details: Iterator[str]) -> tuple[str, set[str]]:
     lines = header.copy()
-    # Count CRLF so the same brief fits even with Windows newline translation.
-    # The footer also has reserved space (at most 256 paths with bounded functions).
-    remaining = _MAX_BYTES - sum(len(line) + 2 for line in header) - 48
+    visible: set[str] = set()
+    remaining = _detail_capacity(header)
     omitted = 0
     for line in details:
         cost = len(line) + 2
         if not omitted and cost <= remaining:
             lines.append(line)
+            visible.add(line)
             remaining -= cost
         else:
             omitted += 1
     if omitted:
         lines.append(f"Omitted detail lines: {omitted}.")
-    return "\n".join(lines)
+    return "\n".join(lines), visible
 
 
 def _hint_header(scan: ContextImports) -> str:
@@ -73,10 +80,47 @@ def _hint_header(scan: ContextImports) -> str:
             f"unavailable targets: {scan.unavailable_targets}; not calls or test coverage.")
 
 
-def _import_details(hints: list[ImportHint]) -> Iterator[str]:
-    for hint in hints:
-        kind = "Possible test" if is_test_path(hint.path) else "Import"
-        yield f"{kind}: {_label(hint.path)}:{hint.line} -> {_label(hint.symbol)}."
+def _import_detail(hint: ImportHint) -> str:
+    kind = "Possible test" if is_test_path(hint.path) else "Import"
+    return f"{kind}: {_label(hint.path)}:{hint.line} -> {_label(hint.symbol)}."
+
+
+def _reserved_hints(header: list[str], hints: list[ImportHint], visible: set[str]) -> dict[int, str]:
+    """When needed, keep one short readable row per available category."""
+    candidates: dict[bool, tuple[int, str]] = {}
+    covered: set[bool] = set()
+    for index, hint in enumerate(hints):
+        if _OMITTED_LABEL in (_label(hint.path), _label(hint.symbol)):
+            continue
+        line = _import_detail(hint)
+        category = is_test_path(hint.path)
+        if line in visible:
+            covered.add(category)
+        current = candidates.get(category)
+        if current is None or len(line) < len(current[1]):
+            candidates[category] = index, line
+    if candidates.keys() <= covered:
+        return {}
+    # Stable first-seen category order; choose the smallest row per category to
+    # preserve as many details as possible without widening the report.
+    remaining = _detail_capacity(header)
+    reserved: dict[int, str] = {}
+    for index, line in sorted(candidates.values()):
+        cost = len(line) + 2
+        if cost <= remaining:
+            reserved[index] = line
+            remaining -= cost
+    return reserved
+
+
+def _bounded_with_hints(header: list[str], changes: list[ChangedPath], files: dict[str, ComplexityFile],
+                        hints: list[ImportHint]) -> str:
+    baseline, visible = _bounded(header, chain(_details(changes, files), map(_import_detail, hints)))
+    reserved = _reserved_hints(header, hints, visible)
+    if not reserved:
+        return baseline
+    remainder = (_import_detail(hint) for index, hint in enumerate(hints) if index not in reserved)
+    return _bounded(header, chain(reserved.values(), _details(changes, files), remainder))[0]
 
 
 def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
@@ -94,13 +138,7 @@ def render_change_context(repository: LocalGit, base: str, result: str, changes:
         "Scope: changed Python function definitions only; source, callers and coverage are not included.",
     ]
     if import_tree is None:
-        return _bounded(header, _details(changes, files))
+        return _bounded(header, _details(changes, files))[0]
     scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS)
     header.append(_hint_header(scan))
-    return _bounded(header, _combined_details(changes, files, scan.hints))
-
-
-def _combined_details(changes: list[ChangedPath], files: dict[str, ComplexityFile],
-                      hints: list[ImportHint]) -> Iterator[str]:
-    yield from _details(changes, files)
-    yield from _import_details(hints)
+    return _bounded_with_hints(header, changes, files, scan.hints)
