@@ -2,6 +2,7 @@
 
 from typing import Literal, TypedDict
 
+from .ci_admission import CIProof, ReviewedCI, read_reviewed_ci, requires_ci
 from .gate import FileGateEvidence, evaluate_file_gate
 from .json_input import decode_local_json
 from .local_file import read_local_bytes
@@ -112,7 +113,7 @@ def _before_result(task: dict, files: CheckFiles | None) -> tuple[Status, str, P
 
 
 def _check_relevant(task_id: str, tasks: dict, rows: dict, checks: dict[str, CheckFiles | None],
-                    *, before_dispatch: bool) -> tuple[Admission, PreparationRule | None]:
+                    *, before_dispatch: bool, ci: ReviewedCI | None) -> tuple[Admission, PreparationRule | None]:
     findings: list[Finding] = []
     summary: Status = "no_local_veto"
     deferred = None
@@ -124,6 +125,13 @@ def _check_relevant(task_id: str, tasks: dict, rows: dict, checks: dict[str, Che
             status, reason, deferred = _before_result(tasks[current], checks[current])
         else:
             status, reason = _check_task(tasks[current], rows[current], checks[current])
+        if not (before_dispatch and current == task_id) and requires_ci(tasks[current]):
+            files = checks.get(current)
+            label = files["label"] if files is not None else None
+            ci_status, ci_reason = (ci.evaluate(tasks[current], rows[current], label) if ci else
+                                    ("recheck", "mandatory_ci_unconfirmed"))
+            if ci_status == "stop" or status == "no_local_veto":
+                status, reason = ci_status, ci_reason
         if status != "no_local_veto":
             findings.append({"task": current, "status": status, "reason": reason})
         if status == "stop" or (status == "recheck" and summary != "stop"):
@@ -132,7 +140,7 @@ def _check_relevant(task_id: str, tasks: dict, rows: dict, checks: dict[str, Che
 
 
 def _evaluate(document: dict, plan_report: dict, task_id: str, manifest: str, manifest_pin: str,
-              *, before_dispatch: bool) -> tuple[Admission, PreparationRule | None]:
+              *, before_dispatch: bool, ci_proof: CIProof | None = None) -> tuple[Admission, PreparationRule | None]:
     tasks = {task["id"]: task for task in document["tasks"]}
     if task_id not in tasks:
         return recheck(task_id, "task_not_found"), None
@@ -143,17 +151,18 @@ def _evaluate(document: dict, plan_report: dict, task_id: str, manifest: str, ma
     if checks.keys() - tasks.keys():
         return recheck(task_id, "quality_manifest_unconfirmed"), None
     rows = {row["id"]: row for row in plan_report["tasks"]}
-    return _check_relevant(task_id, tasks, rows, checks, before_dispatch=before_dispatch)
+    return _check_relevant(task_id, tasks, rows, checks, before_dispatch=before_dispatch,
+                           ci=read_reviewed_ci(ci_proof, document["project"]))
 
 
 def evaluate_admission(document: dict, plan_report: dict, task_id: str,
-                       manifest: str, manifest_pin: str) -> Admission:
+                       manifest: str, manifest_pin: str, *, ci_proof: CIProof | None = None) -> Admission:
     """Use only the already verified plan snapshot and fresh local gate evaluations."""
-    verdict, _ = _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=False)
+    verdict, _ = _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=False, ci_proof=ci_proof)
     return verdict
 
 
 def evaluate_preparation(document: dict, plan_report: dict, task_id: str, manifest: str,
-                         manifest_pin: str) -> tuple[Admission, PreparationRule | None]:
+                         manifest_pin: str, *, ci_proof: CIProof | None = None) -> tuple[Admission, PreparationRule | None]:
     """Check all ancestors, but only pinned pre-work inputs for the selected task."""
-    return _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=True)
+    return _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=True, ci_proof=ci_proof)
