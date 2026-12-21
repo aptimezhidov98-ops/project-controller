@@ -15,6 +15,7 @@ from project_controller.beginner_screen import (
     ScreenRequest,
     _build_window,
     _ScreenController,
+    _show_window,
     bind_paste,
     link_from_clipboard,
 )
@@ -161,6 +162,16 @@ class BeginnerScreenTests(unittest.TestCase):
         call, = [c for c in ttk.Button.call_args_list if c.kwargs["text"] == "Проверить связь с Codex"]
         call.kwargs["command"]()
         opener.assert_called_once_with(view.root)
+
+    def test_practice_button_opens_only_on_click_and_is_separate_from_codex(self):
+        tk, ttk, opener = Mock(TclError=RuntimeError), Mock(), Mock()
+        with patch("project_controller.beginner_screen.practice_launcher", return_value=opener):
+            _show_window(tk, ttk)
+        opener.assert_not_called()
+        buttons = {c.kwargs["text"]: c.kwargs for c in ttk.Button.call_args_list}
+        self.assertIn("Учебная проба без Codex", buttons)
+        buttons["Учебная проба без Codex"]["command"]()
+        opener.assert_called_once_with(tk.Tk.return_value)
 
     def test_authentication_checker_captures_token_when_check_begins(self):
         tk, ttk = Mock(), Mock()
