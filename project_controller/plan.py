@@ -3,7 +3,7 @@
 import argparse
 import json
 import sys
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 from .task_plan import (
     PlanError,
@@ -13,6 +13,9 @@ from .task_plan import (
     is_task_id,
     read_snapshot,
 )
+
+if TYPE_CHECKING:
+    from .ci_admission import CIProof
 
 _DRAFT_MAX_BYTES = 8192
 _DRAFT_FIELDS = ("id", "role", "goal", "criteria", "scope", "constraints")
@@ -58,6 +61,20 @@ class _PlanParser(argparse.ArgumentParser):
         super().error("Invalid plan arguments; see plan --help.")
 
 
+_CI_FLAGS = ("--reviewed-ci", "--reviewed-ci-sha256", "--ci-repository")
+
+
+def _ci_request(args: argparse.Namespace, parser: _PlanParser, *, strict: bool) -> "CIProof | None":
+    paths, pins, repos = (getattr(args, flag[2:].replace("-", "_"), None) for flag in _CI_FLAGS)
+    if paths is pins is repos is None:
+        return None
+    if (not strict or paths is None or pins is None or repos is None
+            or len(paths) != 1 or len(pins) != 1 or len(repos) != 1 or not is_input_revision(pins[0])):
+        parser.error("reviewed CI requires a strict draft, one snapshot, one pin and one repository")
+    from .ci_admission import CIProof
+    return CIProof(paths[0], pins[0], repos[0])
+
+
 def _plan_parser(argv: list[str]) -> _PlanParser:
     parser = _PlanParser(prog="project_controller plan", allow_abbrev=False,
                          description="Inspect a local plan snapshot without executing or saving anything.")
@@ -76,6 +93,9 @@ def _plan_parser(argv: list[str]) -> _PlanParser:
     if any(arg.partition("=")[0] == "--before-dispatch" for arg in argv):
         parser.add_argument("--before-dispatch", action="count", default=0,
                             help="verify prerequisites before preparing the first manual draft")
+    if any(arg.partition("=")[0] in _CI_FLAGS for arg in argv):
+        for flag in _CI_FLAGS:
+            parser.add_argument(flag, action="append")
     return parser
 
 
@@ -89,8 +109,9 @@ def plan_command(argv: list[str]) -> int:
     draft_request = _draft_request(args, parser)
     strict_request = _strict_request(args, parser, draft_request)
     before_dispatch = _preparation_requested(args, parser, has_strict_request=strict_request is not None)
+    ci_proof = _ci_request(args, parser, strict=strict_request is not None)
     if strict_request is not None and draft_request is not None:
-        return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch)
+        return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch, ci_proof=ci_proof)
     try:
         document = read_snapshot(args.file[0])
         report = inspect_plan(document)
@@ -148,7 +169,8 @@ def _strict_request(args: argparse.Namespace, parser: _PlanParser,
 
 
 def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str,
-                  manifest_pin: str, plan_pin: str, *, before_dispatch: bool = False) -> int:
+                  manifest_pin: str, plan_pin: str, *, before_dispatch: bool = False,
+                  ci_proof: "CIProof | None" = None) -> int:
     from .admission import evaluate_admission, evaluate_preparation, recheck
 
     deferred = None
@@ -159,9 +181,9 @@ def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str
         if draft["reason"] == "input_revision_mismatch":
             admission = recheck(task_id, "input_revision_mismatch")
         elif before_dispatch:
-            admission, deferred = evaluate_preparation(document, report, task_id, manifest, manifest_pin)
+            admission, deferred = evaluate_preparation(document, report, task_id, manifest, manifest_pin, ci_proof=ci_proof)
         else:
-            admission = evaluate_admission(document, report, task_id, manifest, manifest_pin)
+            admission = evaluate_admission(document, report, task_id, manifest, manifest_pin, ci_proof=ci_proof)
     except (OSError, ValueError):
         admission = recheck(task_id, "reviewed_plan_unconfirmed")
         draft = {"schema_version": 1, "task": task_id, "authorization": "not_evaluated"}

@@ -157,6 +157,21 @@ class LocalGit:
         output = self._read(("ls-tree", "-z", "--full-tree", tree, "--", *paths), 1024)
         return _one_python_blob(output, paths)
 
+    def regular_blob_at(self, tree: str, path: str) -> str:
+        """Resolve one literal, regular tracked file within the exact tree."""
+        if (not exact_oid(tree) or not path.isprintable()
+                or len(path.encode("utf-8")) > _MAX_PATH_BYTES
+                or any(part in {"", ".", ".."} for part in path.split("/"))):
+            raise InventoryError("Invalid local tree path.")
+        output = self._read(("ls-tree", "-z", "--full-tree", tree, "--", ":(literal)" + path), 2048)
+        row, separator, extra = output.partition(b"\0")
+        if not separator or extra:
+            raise InventoryError("Expected one exact tracked file.")
+        file = _tree_python_file(row)
+        if file.path != path or file.blob is None:
+            raise InventoryError("Expected a regular tracked file.")
+        return file.blob
+
     def python_files(self, tree: str) -> list[TreePythonFile]:
         """List bounded Python paths as stored in one exact tree, including unsupported modes."""
         if not exact_oid(tree):

@@ -1,0 +1,146 @@
+"""Check an independently reviewed CI attestation against a pinned local result."""
+
+import hashlib
+import json
+import subprocess
+from dataclasses import dataclass
+from functools import cached_property
+from typing import Literal, TypedDict
+
+from .git_change_inventory import LocalGit
+from .github import GitHubError, is_literal_branch_ref, validate_repository
+from .json_input import decode_local_json
+from .local_file import read_local_bytes
+from .quality import MAX_SOURCE_BYTES
+from .task_plan import (
+    MAX_BYTES,
+    MAX_DEPTH,
+    MAX_TASKS,
+    is_input_revision,
+    is_task_id,
+    is_tree_sha,
+)
+
+CIStatus = Literal["stop", "recheck", "no_local_veto"]
+_INPUTS = {"ci_repository", "ci_branch", "ci_policy"}
+_FIELDS = {"repository", "branch", "commit", "tree", "policy", "input_revision",
+           "assignment_id", "artifact_sha256", "checks"}
+_CONCLUSIONS = {"success", "failure", "pending", "unknown"}
+
+
+class CIEvidence(TypedDict):
+    repository: str
+    branch: str
+    commit: str
+    tree: str
+    policy: str
+    input_revision: str
+    assignment_id: str
+    artifact_sha256: str
+    checks: dict[str, str]
+
+
+@dataclass(frozen=True)
+class CIProof:
+    path: str
+    pin: str
+    repository_path: str
+
+
+@dataclass(frozen=True)
+class ReviewedCI:
+    repository_path: str
+    tasks: dict[str, object]
+
+    @cached_property
+    def repository(self) -> LocalGit:
+        return LocalGit(self.repository_path)
+
+    def evaluate(self, task: dict, row: dict, label: str | None) -> tuple[CIStatus, str]:
+        proof = self.tasks.get(task["id"])
+        if proof is None:
+            return "recheck", "mandatory_ci_unconfirmed"
+        try:
+            evidence = _parse_record(proof)
+            _bind_record(evidence, task, row)
+            self._verify_tree(evidence, task, label)
+        except (OSError, ValueError, GitHubError, subprocess.SubprocessError):
+            return "recheck", "mandatory_ci_unconfirmed"
+        statuses = evidence["checks"].values()
+        if "failure" in statuses:
+            return "stop", "mandatory_ci_failed"
+        if all(status == "success" for status in statuses):
+            return "no_local_veto", "mandatory_ci_verified"
+        return "recheck", "mandatory_ci_unconfirmed"
+
+    def _verify_tree(self, proof: CIEvidence, task: dict, label: str | None) -> None:
+        if self.repository.tree(proof["commit"]) != proof["tree"]:
+            raise ValueError("Commit tree does not match independently reviewed evidence.")
+        if label is not None:
+            blob = self.repository.regular_blob_at(proof["tree"], label)
+            data = self.repository.blob(blob, MAX_SOURCE_BYTES)
+            if hashlib.sha256(data).hexdigest() != task["result"]["artifact_sha256"]:
+                raise ValueError("The reviewed file differs from the committed file.")
+
+
+def requires_ci(task: dict) -> bool:
+    return bool(_INPUTS & task["inputs"].keys())
+
+
+def read_reviewed_ci(proof: CIProof | None, project: str) -> ReviewedCI | None:
+    if proof is None:
+        return None
+    try:
+        raw = read_local_bytes(proof.path, MAX_BYTES, expected_sha256=proof.pin)
+        doc = decode_local_json(raw, max_depth=MAX_DEPTH)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or set(doc) != {"schema_version", "project", "tasks"}:
+        return None
+    tasks = doc["tasks"]
+    if (type(doc["schema_version"]) is not int or doc["schema_version"] != 1
+            or doc["project"] != project or not isinstance(tasks, dict)
+            or len(tasks) > MAX_TASKS or not all(is_task_id(key) for key in tasks)):
+        return None
+    return ReviewedCI(proof.repository_path, tasks)
+
+
+def _valid_checks(value: object) -> bool:
+    return (isinstance(value, dict) and 0 < len(value) <= 64
+            and all(isinstance(key, str) and 0 < len(key) <= 128 and key.isprintable()
+                    and key == key.strip() and isinstance(status, str) and status in _CONCLUSIONS
+                    for key, status in value.items()))
+
+
+def _parse_record(value: object) -> CIEvidence:
+    if not isinstance(value, dict) or set(value) != _FIELDS or not _valid_checks(value["checks"]):
+        raise ValueError("Invalid reviewed CI entry.")
+    repository, branch = value["repository"], value["branch"]
+    if (not isinstance(repository, str) or not isinstance(branch, str)
+            or not is_literal_branch_ref(branch) or not is_tree_sha(value["commit"])
+            or not is_tree_sha(value["tree"]) or not is_input_revision(value["policy"])
+            or not is_input_revision(value["input_revision"]) or not is_task_id(value["assignment_id"])
+            or not is_input_revision(value["artifact_sha256"])):
+        raise ValueError("Invalid CI identity.")
+    validate_repository(repository)
+    return CIEvidence(repository=repository, branch=branch, commit=value["commit"], tree=value["tree"],
+                      policy=value["policy"], input_revision=value["input_revision"], assignment_id=value["assignment_id"],
+                      artifact_sha256=value["artifact_sha256"], checks=value["checks"])
+
+
+def _bind_record(proof: CIEvidence, task: dict, row: dict) -> None:
+    inputs = task["inputs"]
+    for field in ("repository", "branch", "policy"):
+        if proof[field] != inputs.get("ci_" + field):
+            raise ValueError("Mismatched CI target or policy.")
+    policy = json.dumps(sorted(proof["checks"]), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    if hashlib.sha256(policy.encode("ascii")).hexdigest() != proof["policy"]:
+        raise ValueError("CI proof does not cover the expected check set.")
+    expected_reference = f'https://github.com/{proof["repository"]}/commit/{proof["commit"]}'
+    result = task.get("result")
+    if (result is None or row["result_status"] != "applicable"
+            or proof["input_revision"] != row["input_revision"]
+            or result["tree"] != proof["tree"] or result.get("reference") != expected_reference
+            or result["assignment_id"] != proof["assignment_id"]
+            or result["artifact_sha256"] != proof["artifact_sha256"]):
+        raise ValueError("CI proof belongs to a different result.")
