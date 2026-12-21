@@ -9,6 +9,7 @@ import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 from subprocess import TimeoutExpired
+from uuid import uuid4
 
 from rehearse_offline_coordinator import _FILE, _TREE, Ticket, _local, _sha, _task
 
@@ -18,6 +19,16 @@ _PHASES = ("sent", "accepted", "result_received")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _BUDGET_UNITS = {"A": 45, "B": 20, "C": 5, "D": 20}
 _UNKNOWN, _BLOCKED, _INTERRUPTED = 4, 3, 75
+_ATTEMPTS = """CREATE TABLE IF NOT EXISTS attempts (
+    task TEXT NOT NULL, revision TEXT NOT NULL, attempt TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('prepared', 'budget_blocked', 'budget_reserved', 'ready',
+                                       'dispatch_started', 'unknown', 'accepted')),
+    generation TEXT NOT NULL,
+    PRIMARY KEY (task, revision, attempt)
+)"""
+_TICKET = "task=? AND revision=? AND attempt=?"
+_DISPATCH_FLAGS = ("--interrupt-after-intent", "--interrupt-after-claim", "--interrupt-after-budget",
+                   "--interrupt-after-ready", "--interrupt-before-fake", "--interrupt-after-accept", "--lose-reply")
 
 
 class PlanPinMismatch(ValueError):
@@ -83,6 +94,7 @@ class Fixture:
                     PRIMARY KEY (task, revision, attempt, event)
                 );
             """)
+            db.execute(_ATTEMPTS)
         with _db(self.fake, create=True) as db:
             db.executescript("""
                 CREATE TABLE submissions (task TEXT, revision TEXT, attempt TEXT);
@@ -99,33 +111,48 @@ class Fixture:
         self.budget_config.write_bytes(data)
         return _sha(data)
 
-    def reserve_budget(self, ticket, pin):
-        """Check the pinned, simulated budget before the first send only."""
+    def budget_root(self, pin: str) -> tuple[Path, str]:
+        with self.budget_config.open("rb") as stream:
+            data = stream.read(32 * 1024 + 1)
+        if _sha(data) != pin:
+            raise ValueError("Invalid fixture budget pin.")
+        budget = json.loads(data)
+        root = Path(budget["directory"])
+        if _directory_identity(root) != budget["identity"]:
+            raise ValueError("Fixture budget directory changed.")
+        return root, budget["project"]
+
+    def budget_proof(self, pin: str) -> str:
+        root, _ = self.budget_root(pin)
+        # This rehearsal uses the public CLI and its single documented local ledger.
+        file = root / "budget-reservations-v1.sqlite3"
+        info = file.lstat()
+        if not info.st_ino or not file.is_file() or file.is_symlink():
+            raise ValueError("Budget ledger identity is unavailable.")
+        return _sha(f"{pin}:{info.st_dev}:{info.st_ino}".encode("ascii"))
+
+    def reserve_budget(self, ticket: Ticket, pin: str) -> tuple[str, str | None]:
+        """Get evidence of a simulated reserve, not authorization to dispatch."""
         try:
-            with self.budget_config.open("rb") as stream:
-                data = stream.read(32 * 1024 + 1)
-            if _sha(data) != pin:
-                return "unconfirmed"
-            budget = json.loads(data)
-            root = Path(budget["directory"])
-            if _directory_identity(root) != budget["identity"]:
-                return "unconfirmed"
-            receipt = _local("budget-reserve", "--state-dir", root, "--project", budget["project"],
+            root, project = self.budget_root(pin)
+            receipt = _local("budget-reserve", "--state-dir", root, "--project", project,
                              "--task", ticket.task, "--period", "rehearsal", "--attempt", ticket.attempt,
                              "--units", _BUDGET_UNITS[ticket.task], "--task-limit", 70, "--project-limit", 70,
                              "--period-limit", 70, "--input-revision", ticket.revision,
                              "--claim-state-dir", self.state, expected=(0, 4))
-            if _directory_identity(root) != budget["identity"]:
-                return "unconfirmed"
+            if self.budget_root(pin) != (root, project):
+                return "unconfirmed", None
+            if (not isinstance(receipt, dict) or receipt.get("accounting") != "simulation_only"
+                    or receipt.get("authorization") != "not_evaluated"):
+                return "unconfirmed", None
+            outcome = receipt.get("status"), receipt.get("reason")
+            if outcome == ("insufficient", "insufficient_balance"):
+                return "insufficient", None
+            if outcome in (("reserved", "recorded_simulated_reservation"), ("already_reserved", "exact_attempt_replay")):
+                return "reserved", self.budget_proof(pin)
         except (OSError, RuntimeError, TimeoutExpired, ValueError):
-            return "unconfirmed"
-        if (not isinstance(receipt, dict) or receipt.get("accounting") != "simulation_only"
-                or receipt.get("authorization") != "not_evaluated"):
-            return "unconfirmed"
-        if receipt.get("status") == "insufficient" and receipt.get("reason") == "insufficient_balance":
-            return "insufficient"
-        # A replay of an old budget receipt is not a new authorization to send.
-        return "reserved" if receipt.get("status") == "reserved" else "unconfirmed"
+            return "unconfirmed", None
+        return "unconfirmed", None
 
     @staticmethod
     def plan_bytes(document):
@@ -166,23 +193,26 @@ class Fixture:
 
     def fact(self, ticket, event, source, digest=None):
         with _db(self.ledger) as db:
-            db.execute("INSERT OR IGNORE INTO facts VALUES (?, ?, ?, ?, ?, ?)",
-                       (*ticket, event, source, digest))
-            observed = db.execute(
-                "SELECT source, digest FROM facts WHERE task=? AND revision=? AND attempt=? AND event=?",
-                (*ticket, event),
-            ).fetchone()
-            if observed != (source, digest):
-                raise ValueError("Contradictory coordinator fact.")
+            _record_fact(db, ticket, event, source, digest)
 
-    def submit_fake(self, ticket):
+    def attempt(self, ticket):
+        with _db(self.ledger) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
+                return None
+            return _attempt(db, ticket)
+
+    def submit_fake(self, ticket, generation):
         # The independent fake commits its count and two observations together.
         with _db(self.fake) as db:
             db.execute("INSERT INTO submissions VALUES (?, ?, ?)", ticket)
             db.executemany("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
-                           [(phase, *ticket, phase, None) for phase in _PHASES[:2]])
+                           [(_receipt_id(phase, generation), *ticket, phase, None) for phase in _PHASES[:2]])
 
     def fake_evidence(self, ticket):
+        attempt = self.attempt(ticket)
+        generation = attempt[1] if attempt else ""
+        if attempt and attempt[0] in ("prepared", "budget_blocked", "budget_reserved", "ready"):
+            return {}, "receipt_missing"
         with _db(self.fake) as db:
             rows = db.execute("SELECT id, revision, phase, digest FROM receipts WHERE task=? AND attempt=? "
                               "ORDER BY rowid", (ticket.task, ticket.attempt)).fetchall()
@@ -192,7 +222,7 @@ class Fixture:
             return {}, "receipt_missing"
         evidence = {}
         for event_id, revision, phase, digest in rows:
-            if (count != 1 or revision != ticket.revision or phase not in _PHASES or event_id != phase
+            if (count != 1 or revision != ticket.revision or phase not in _PHASES or event_id != _receipt_id(phase, generation)
                     or (phase == "result_received" and (digest is None or not _SHA256.fullmatch(digest)))
                     or (phase != "result_received" and digest is not None)):
                 return {}, "contradictory_receipts"
@@ -241,6 +271,22 @@ class Fixture:
                 "ignored_other_attempt_receipts": ignored, "observed_facts": facts}
 
 
+def _receipt_id(phase: str, generation: str) -> str:
+    return f"{phase}:{generation}" if generation else phase
+
+
+def _attempt(db: sqlite3.Connection, ticket: Ticket) -> tuple[str, str] | None:
+    return db.execute(f"SELECT state, generation FROM attempts WHERE {_TICKET}", ticket).fetchone()
+
+
+def _record_fact(db: sqlite3.Connection, ticket: Ticket, event: str,
+                 source: str, digest: str | None = None) -> None:
+    db.execute("INSERT OR IGNORE INTO facts VALUES (?, ?, ?, ?, ?, ?)", (*ticket, event, source, digest))
+    observed = db.execute(f"SELECT source, digest FROM facts WHERE {_TICKET} AND event=?", (*ticket, event)).fetchone()
+    if observed != (source, digest):
+        raise ValueError("Contradictory coordinator fact.")
+
+
 def _ticket(tasks, rows, task):
     return Ticket(task, rows[task]["input_revision"], tasks[task]["assignment_id"])
 
@@ -249,6 +295,11 @@ def _reconcile(fixture, ticket):
     evidence, reason = fixture.fake_evidence(ticket)
     for phase, digest in evidence.items():
         fixture.fact(ticket, phase, "fake_receipt", digest)
+    attempt = fixture.attempt(ticket)
+    if attempt and attempt[0] in ("dispatch_started", "unknown"):
+        with _db(fixture.ledger) as db:
+            db.execute(f"UPDATE attempts SET state=? WHERE {_TICKET} AND generation=? AND state=?",
+                       ("accepted" if evidence else "unknown", *ticket, attempt[1], attempt[0]))
     return evidence, reason
 
 
@@ -264,16 +315,103 @@ def _verified(fixture, ticket, plan_pin):
     return True
 
 
-def _before_fake(fixture, ticket, task):
-    pin = task.get("inputs", {}).get("fixture_budget")
-    if pin is None:
-        return None
-    status = fixture.reserve_budget(ticket, pin)
-    if status == "insufficient":
-        return _BLOCKED, "blocked", "budget_insufficient", "check_budget"
-    if status != "reserved":
-        return _UNKNOWN, "unknown", "budget_unconfirmed", "reconcile_budget"
-    fixture.fact(ticket, "budget_reserved", "simulated_budget", pin)
+def _prepare_intent(fixture: Fixture, ticket: Ticket) -> bool:
+    with _db(fixture.ledger) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(_ATTEMPTS)
+        if _attempt(db, ticket):
+            return True
+        claim = fixture.claim(ticket, "--inspect")
+        if claim in ("closed", "conflict"):
+            return False
+        previous = db.execute(f"SELECT 1 FROM facts WHERE {_TICKET} AND event<>'prepared'", ticket).fetchone()
+        # A pre-existing claim without our durable intent may already have sent.
+        # Legacy receipts can still reconcile it, but it never becomes sendable.
+        legacy = claim == "active" or previous is not None
+        db.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?)",
+                   (*ticket, "unknown" if legacy else "prepared", "" if legacy else uuid4().hex))
+        if not legacy:
+            _record_fact(db, ticket, "prepared", "plan")
+    return True
+
+
+def _make_ready(fixture: Fixture, ticket: Ticket, task: dict, args: argparse.Namespace):
+    with _db(fixture.ledger) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt = _attempt(db, ticket)
+        if not attempt or attempt[0] not in ("prepared", "budget_blocked"):
+            return None
+        durable_claim = db.execute(f"SELECT 1 FROM facts WHERE {_TICKET} AND event='reserved'", ticket).fetchone()
+        claim = fixture.claim(ticket, "--inspect") if durable_claim else fixture.claim(ticket)
+        if claim not in ("active", "reserved", "already_reserved"):
+            return _BLOCKED, "blocked", "claim_conflict", "inspect_claim"
+        if args.interrupt_after_claim:
+            os._exit(_INTERRUPTED)  # Claim committed independently of SQLite.
+        _record_fact(db, ticket, "reserved", "claim")
+        pin = task.get("inputs", {}).get("fixture_budget")
+        if pin is not None:
+            status, proof = fixture.reserve_budget(ticket, pin)
+            if status == "insufficient":
+                db.execute(f"UPDATE attempts SET state='budget_blocked' WHERE {_TICKET}", ticket)
+                return _BLOCKED, "blocked", "budget_insufficient", "check_budget"
+            if status != "reserved" or proof is None:
+                return _UNKNOWN, "unknown", "budget_unconfirmed", "reconcile_budget"
+            if args.interrupt_after_budget:
+                os._exit(_INTERRUPTED)  # Only the independent budget ledger committed.
+            _record_fact(db, ticket, "budget_reserved", "simulated_budget", proof)
+        db.execute(f"UPDATE attempts SET state=? WHERE {_TICKET}",
+                   ("budget_reserved" if pin is not None else "ready", *ticket))
+    return None
+
+
+def _claim_send(fixture: Fixture, ticket: Ticket, pin: str | None) -> str | None:
+    with _db(fixture.ledger) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt = _attempt(db, ticket)
+        expected = "budget_reserved" if pin is not None else "ready"
+        if not attempt or attempt[0] != expected or not attempt[1]:
+            return None
+        if fixture.claim(ticket, "--inspect") != "active":
+            return None
+        if pin is not None:
+            row = db.execute(f"SELECT source, digest FROM facts WHERE {_TICKET} AND event='budget_reserved'",
+                             ticket).fetchone()
+            try:
+                current = fixture.budget_proof(pin)
+            except (OSError, ValueError):
+                return None
+            if row != ("simulated_budget", current):
+                return None
+        changed = db.execute(f"UPDATE attempts SET state='dispatch_started' WHERE {_TICKET} "
+                             "AND generation=? AND state=?", (*ticket, attempt[1], expected))
+        return attempt[1] if changed.rowcount == 1 else None
+
+
+def _submit(fixture: Fixture, ticket: Ticket, task: dict, args: argparse.Namespace):
+    if not _prepare_intent(fixture, ticket):
+        return _BLOCKED, "blocked", "claim_conflict", "inspect_claim"
+    if args.interrupt_after_intent:
+        os._exit(_INTERRUPTED)
+    failure = _make_ready(fixture, ticket, task, args)
+    if failure is not None:
+        return failure
+    if args.interrupt_after_ready:
+        os._exit(_INTERRUPTED)
+    generation = _claim_send(fixture, ticket, task.get("inputs", {}).get("fixture_budget"))
+    if generation is not None:
+        if args.interrupt_before_fake:
+            os._exit(_INTERRUPTED)
+        fixture.submit_fake(ticket, generation)
+        if args.interrupt_after_accept:
+            os._exit(_INTERRUPTED)
+        if args.lose_reply:
+            return _UNKNOWN, "unknown", "reply_lost", "reconcile"
+    elif fixture.claim(ticket, "--inspect") != "active":
+        return _BLOCKED, "blocked", "claim_conflict", "inspect_claim"
+    else:
+        attempt = fixture.attempt(ticket)
+        if attempt and attempt[0] == "budget_reserved":
+            return _UNKNOWN, "unknown", "budget_unconfirmed", "reconcile_budget"
     return None
 
 
@@ -294,23 +432,9 @@ def _run(fixture, args):
     if args.command == "submit":
         if not all(_verified(fixture, _ticket(tasks, rows, task), pin) for task in _DEPS.get(ticket.task, ())):
             return done(_BLOCKED, "blocked", "predecessor_not_verified", "verify_predecessor")
-        fixture.fact(ticket, "prepared", "plan")
-        claimed = fixture.claim(ticket)
-        if claimed == "conflict":
-            return done(_BLOCKED, "blocked", "claim_conflict", "inspect_claim")
-        fixture.fact(ticket, "reserved", "claim")
-        if claimed == "reserved":
-            blocked = _before_fake(fixture, ticket, tasks[ticket.task])
-            if blocked is not None:
-                return done(*blocked)
-            if args.interrupt_before_fake:
-                os._exit(_INTERRUPTED)
-            fixture.submit_fake(ticket)
-            if args.interrupt_after_accept:
-                os._exit(_INTERRUPTED)
-            if args.lose_reply:
-                return done(_UNKNOWN, "unknown", "reply_lost", "reconcile")
-        # No submission path for an already active claim, including when receipt lookup is empty.
+        failure = _submit(fixture, ticket, tasks[ticket.task], args)
+        if failure is not None:
+            return done(*failure)
     else:
         claimed = fixture.claim(ticket, "--inspect")
         # Only reassignment may continue a recorded exact retirement. The
@@ -319,6 +443,10 @@ def _run(fixture, args):
         if claimed != "active" and not recovering_retirement:
             return done(_BLOCKED, "blocked", "claim_not_active", "inspect_claim")
 
+    if args.command == "inspect":
+        attempt = fixture.attempt(ticket)
+        if attempt and attempt[0] == "budget_blocked":
+            return done(_BLOCKED, "blocked", "budget_insufficient", "check_budget")
     evidence, reason = _reconcile(fixture, ticket)
     if not evidence:
         return done(_UNKNOWN, "unknown", reason, "reconcile")
@@ -326,9 +454,11 @@ def _run(fixture, args):
     if args.command == "complete":
         if digest is None:
             digest = _sha(fixture.candidate(ticket.task).read_bytes())
+            attempt = fixture.attempt(ticket)
+            event_id = _receipt_id("result_received", attempt[1] if attempt else "")
             with _db(fixture.fake) as db:
                 db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
-                           ("result_received", *ticket, "result_received", digest))
+                           (event_id, *ticket, "result_received", digest))
             evidence, reason = _reconcile(fixture, ticket)
             if not evidence:
                 return done(_UNKNOWN, "unknown", reason, "reconcile")
@@ -379,7 +509,7 @@ def main():
         entry.add_argument("task", choices=_TASKS)
         if command == "submit":
             interruptions = entry.add_mutually_exclusive_group()
-            for flag in ("--interrupt-before-fake", "--interrupt-after-accept", "--lose-reply"):
+            for flag in _DISPATCH_FLAGS:
                 interruptions.add_argument(flag, action="store_true")
     args = parser.parse_args()
     directory = args.directory.resolve(strict=False)

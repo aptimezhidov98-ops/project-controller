@@ -32,6 +32,7 @@ def _parse_request(argv: list[str]) -> tuple[str, Reservation, ClaimBinding | No
         parser.add_argument("--" + name, required=True, action="append")
     parser.add_argument("--claim-state-dir", action="append")
     parser.add_argument("--input-revision", action="append")
+    parser.add_argument("--worktree", action="append", help="exact Git working copy of a guarded claim")
     parser.add_argument("--return", action="count", default=0, dest="return_count")
     parser.add_argument("--confirm-stopped-no-spend", action="count", default=0)
     args = parser.parse_args(argv)
@@ -56,12 +57,15 @@ def _parse_binding(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     returning = args.return_count
     if returning != args.confirm_stopped_no_spend or returning > 1:
         parser.error("Return requires one explicit stopped-without-spend confirmation.")
-    if args.claim_state_dir is None and args.input_revision is None and not returning:
+    if args.worktree is not None and (len(args.worktree) != 1 or not args.worktree[0]):
+        parser.error("Provide one explicit Git working copy.")
+    if args.claim_state_dir is None and args.input_revision is None and args.worktree is None and not returning:
         return None, False
     if (not args.claim_state_dir or len(args.claim_state_dir) != 1 or not args.input_revision
             or len(args.input_revision) != 1 or not is_input_revision(args.input_revision[0])):
         parser.error("Provide one claim state directory and exact input revision.")
-    return ClaimBinding(args.claim_state_dir[0], args.input_revision[0]), bool(returning)
+    worktree = args.worktree[0] if args.worktree else None
+    return ClaimBinding(args.claim_state_dir[0], args.input_revision[0], worktree), bool(returning)
 
 
 def budget_reserve_command(argv: list[str]) -> int:

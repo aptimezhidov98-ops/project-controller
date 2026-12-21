@@ -3,6 +3,7 @@
 import concurrent.futures
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,82 @@ class WorktreeClaimTests(unittest.TestCase):
         self.assertEqual(self.call("B").returncode, 1)
         self.assertEqual(self.call("A", inspect=True).returncode, 1)
         self.assertEqual(self.record.read_bytes(), before)
+
+    def budget(self, project="demo", worktree=None, *, returning=False, bound=True):
+        ledger = self.directory / "budget"
+        ledger.mkdir(exist_ok=True)
+        args = ["budget-reserve", "--state-dir", str(ledger), "--project", project, "--task", "A",
+                "--attempt", "first", "--period", "dec", "--units", "10",
+                "--task-limit", "70", "--project-limit", "70", "--period-limit", "70"]
+        if bound:
+            args += ["--claim-state-dir", str(self.state), "--input-revision", REV]
+        if worktree is not None:
+            args += ["--worktree", str(worktree)]
+        if returning:
+            args += ["--return", "--confirm-stopped-no-spend"]
+        return subprocess.run((sys.executable, "-B", "-m", "project_controller", *args),
+                              cwd=git_fixture.ROOT, capture_output=True, timeout=15, check=False)
+
+    def test_guarded_budget_return_requires_exact_guard_and_preserves_legacy_replay(self):
+        self.verify(self.budget("legacy", bound=False), 0, "reserved")
+        self.verify(self.call("A", copy=self.copy), 0, "reserved")
+        receipt = self.verify(self.budget(worktree=self.copy), 0, "reserved")
+        self.assertEqual(receipt["remaining"], {"task": 60, "project": 60, "period": 50})
+        self.verify(self.budget(worktree=self.copy), 0, "already_reserved")
+        legacy_mode = self.budget()
+        self.assertEqual((legacy_mode.returncode, legacy_mode.stdout), (1, b""))
+        self.verify(self.budget(worktree=self.linked), 4, "conflict")
+        self.verify(self.call("A", copy=self.copy, close=True), 0, "closed")
+        legacy_return = self.budget(returning=True)
+        self.assertEqual((legacy_return.returncode, legacy_return.stdout), (1, b""))
+        refund = self.verify(self.budget(worktree=self.copy, returning=True), 0, "returned")
+        self.assertEqual(refund["remaining"], {"task": 70, "project": 70, "period": 60})
+        self.verify(self.budget(worktree=self.copy, returning=True), 0, "already_returned")
+        self.verify(self.budget("legacy", bound=False), 0, "already_reserved")
+
+    def test_guarded_upgrade_keeps_ordinary_bound_records_replayable(self):
+        guarded = self.state
+        ordinary = self.directory / "ordinary"
+        ordinary.mkdir()
+        self.state = ordinary
+        self.verify(self.call("A"), 0, "reserved")
+        self.verify(self.budget("ordinary"), 0, "reserved")
+        self.state = guarded
+        self.verify(self.call("A", copy=self.copy), 0, "reserved")
+        self.verify(self.budget(worktree=self.copy), 0, "reserved")
+        self.state = ordinary
+        self.verify(self.budget("ordinary"), 0, "already_reserved")
+        self.verify(self.call("A", close=True), 0, "closed")
+        refund = self.verify(self.budget("ordinary", returning=True), 0, "returned")
+        self.assertEqual(refund["remaining"], {"task": 70, "project": 70, "period": 60})
+
+    def test_guarded_budget_refuses_replaced_root_or_git_directory(self):
+        self.verify(self.call("A", copy=self.copy), 0, "reserved")
+        self.verify(self.budget(worktree=self.copy), 0, "reserved")
+        ledger, = (self.directory / "budget").glob("*.sqlite3")
+        expected = ledger.read_bytes()
+        for replaced in (self.copy / ".git", self.copy):
+            with self.subTest(replaced=replaced.name):
+                old = replaced.with_name(replaced.name + "-original")
+                replaced.rename(old)
+                try:
+                    shutil.copytree(old, replaced)
+                    self.verify(self.budget(worktree=self.copy), 4, "conflict")
+                    self.assertEqual(ledger.read_bytes(), expected)
+                finally:
+                    if replaced.exists():
+                        # Git can mark pack files read-only on Windows.
+                        for file in replaced.rglob("*"):
+                            if file.is_file():
+                                file.chmod(0o600)
+                        shutil.rmtree(replaced)
+                    old.rename(replaced)
+        self.verify(self.call("A", copy=self.copy, close=True), 0, "closed")
+        old = self.copy / ".git-original"
+        (self.copy / ".git").rename(old)
+        shutil.copytree(old, self.copy / ".git")
+        self.verify(self.budget(worktree=self.copy, returning=True), 4, "conflict")
+        self.assertEqual(ledger.read_bytes(), expected)
 
     def test_move_or_replacement_does_not_clear_an_active_worktree(self):
         self.verify(self.call("A", copy=self.copy), 0, "reserved")

@@ -6,6 +6,9 @@ import os
 import stat
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from . import claim_worktree
@@ -200,9 +203,13 @@ def _inspect_claim(path, task_id, reservation, *, worktree=None):
     claims, closed = _read_claims(path, guarded=worktree is not None)
     if worktree is not None:
         reservation = {**reservation, "worktree": claim_worktree.capture_worktree(worktree)}
+    return _claim_status(claims, closed, task_id, reservation)
+
+
+def _claim_status(claims: dict, closed: dict, task_id: str, reservation: dict) -> str:
     retired = closed.get(task_id, {}).get(reservation["attempt_id"])
     if retired is not None:
-        expected = reservation if worktree is not None else reservation["input_revision"]
+        expected = reservation if "worktree" in reservation else reservation["input_revision"]
         return "closed" if retired == expected else "conflict"
     active = claims.get(task_id)
     if active is not None:
@@ -210,19 +217,68 @@ def _inspect_claim(path, task_id, reservation, *, worktree=None):
     return "not_recorded"
 
 
-def inspect_private_claim(directory: str, task: str, revision: str, attempt: str) -> tuple[str, str, str]:
-    """Read an exact claim in a trusted, stable local registry without changing it."""
+@dataclass(frozen=True)
+class ClaimObservation:
+    registry: Path
+    directory_info: os.stat_result
+    state: str
+    worktree: claim_worktree.Worktree | None
+
+    @property
+    def registry_id(self) -> str:
+        return f"{self.directory_info.st_dev}:{self.directory_info.st_ino}"
+
+    def ensure_current(self, directory: str, worktree: str | None) -> None:
+        if not (os.path.samestat(self.directory_info, self.registry.stat())
+                and os.path.samefile(directory, self.registry)):
+            raise ValueError("Claim directory changed during inspection.")
+        if worktree is not None and self.worktree is not None:
+            claim_worktree.ensure_current(worktree, self.worktree)
+
+
+def _private_registry(directory: str, task: str, revision: str, attempt: str, *,
+                      guarded: bool) -> tuple[Path, os.stat_result]:
     if not (is_task_id(task) and is_input_revision(revision) and is_task_id(attempt)):
         raise ValueError("Invalid claim identity.")
     root = _state_directory(directory)
-    before = root.stat()
-    if os.name == "posix" and before.st_mode & 0o022:
-        raise ValueError("Expected a private claim directory.")
-    status = _inspect_claim(root / _STATE_NAME, task, {"input_revision": revision, "attempt_id": attempt})
-    after = root.stat()
-    if not os.path.samestat(before, after) or not before.st_ino:
-        raise ValueError("Claim directory identity is unavailable or changed.")
-    return os.path.normcase(str(root)), f"{before.st_dev}:{before.st_ino}", status
+    if guarded:
+        _require_guarded_directory(root)
+    info = root.stat()
+    if not info.st_ino or (os.name == "posix" and info.st_mode & 0o022):
+        raise ValueError("Expected a private claim directory with stable identity.")
+    return root, info
+
+
+def _observe_claim(root: Path, before: os.stat_result, task: str, revision: str, attempt: str,
+                   worktree: str | None) -> ClaimObservation:
+    claims, closed = _read_claims(root / _STATE_NAME, guarded=worktree is not None)
+    scope = claim_worktree.capture_worktree(worktree) if worktree is not None else None
+    reservation: dict = {"input_revision": revision, "attempt_id": attempt}
+    if scope is not None:
+        reservation["worktree"] = scope
+    return ClaimObservation(root, before, _claim_status(claims, closed, task, reservation), scope)
+
+
+def inspect_private_claim(directory: str, task: str, revision: str, attempt: str, *,
+                          worktree: str | None = None) -> tuple[str, str, str]:
+    """Read an exact claim in a trusted, stable local registry without changing it."""
+    root, before = _private_registry(directory, task, revision, attempt, guarded=worktree is not None)
+    observed = _observe_claim(root, before, task, revision, attempt, worktree)
+    observed.ensure_current(directory, worktree)
+    return os.path.normcase(str(root)), observed.registry_id, observed.state
+
+
+@contextmanager
+def locked_private_claim(directory: str, task: str, revision: str, attempt: str, *,
+                         worktree: str | None = None) -> Iterator[ClaimObservation]:
+    """Hold the same lock as reservation/closure while a consumer records evidence."""
+    root, before = _private_registry(directory, task, revision, attempt, guarded=worktree is not None)
+    path = root / _STATE_NAME
+    _check_lock_path(path)
+    with history_lock(path, create_parents=False):
+        if not os.path.samestat(before, root.stat()) or not os.path.samefile(directory, root):
+            raise ValueError("Claim directory changed while acquiring the lock.")
+        yield _observe_claim(root, before, task, revision, attempt, worktree)
 
 
 class _ClaimParser(argparse.ArgumentParser):

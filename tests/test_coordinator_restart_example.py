@@ -166,9 +166,122 @@ class RestartCoordinatorTests(unittest.TestCase):
         ledger, = shared.iterdir()
         before = ledger.read_bytes()
         self.assertEqual(self.invoke(0, "submit", "A", directory=projects[winner])["submissions"], 1)
-        refused = self.invoke(4, "submit", "A", directory=projects[loser])
-        self.assertEqual((refused["reason"], refused["submissions"]), ("receipt_missing", 0))
+        refused = self.invoke(3, "submit", "A", directory=projects[loser])
+        self.assertEqual((refused["reason"], refused["submissions"]), ("budget_insufficient", 0))
         self.assertEqual(ledger.read_bytes(), before)
+
+    def budgeted_fixture(self):
+        project, shared = self.directory / "project", self.directory / "shared"
+        project.mkdir()
+        shared.mkdir()
+        self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", "alpha", directory=project)
+        return project, shared
+
+    def blocking_reserve(self, ledger):
+        claims = ledger.parent / "blocker"
+        claims.mkdir()
+        revision = "a" * 64
+        cli = [sys.executable, "-B", "-m", "project_controller"]
+        claim = ["claim", "--state-dir", str(claims), "--task-id", "D",
+                 "--input-revision", revision, "--attempt-id", "D-1"]
+        budget = ["budget-reserve", "--state-dir", str(ledger), "--project", "blocker",
+                  "--task", "D", "--period", "rehearsal", "--attempt", "D-1", "--units", "45",
+                  "--task-limit", "70", "--project-limit", "70", "--period-limit", "70",
+                  "--input-revision", revision, "--claim-state-dir", str(claims)]
+
+        def call(*args):
+            result = subprocess.run([*cli, *args], cwd=EXAMPLE.parents[1],
+                                    capture_output=True, check=True, timeout=15)
+            return json.loads(result.stdout)["status"]
+
+        self.assertEqual(call(*claim), "reserved")
+        self.assertEqual(call(*budget), "reserved")
+
+        def release():
+            self.assertEqual(call(*claim, "--close", "--confirm-stopped"), "closed")
+            self.assertEqual(call(*budget, "--return", "--confirm-stopped-no-spend"), "returned")
+
+        return release
+
+    def test_budget_recovery_resumes_same_attempt_once_under_concurrent_retry(self):
+        project, shared = self.budgeted_fixture()
+        release = self.blocking_reserve(shared)
+        blocked = self.invoke(3, "submit", "A", directory=project)
+        self.assertEqual((blocked["reason"], blocked["submissions"]), ("budget_insufficient", 0))
+        # Inspect is passive: it reports the durable reason, not a missing reply.
+        observed = self.invoke(3, "inspect", "A", directory=project)
+        self.assertEqual((observed["reason"], observed["submissions"]), ("budget_insufficient", 0))
+        release()
+        with (subprocess.Popen(self.command("submit", "A", directory=project), stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE) as first,
+              subprocess.Popen(self.command("submit", "A", directory=project), stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE) as second):
+            for process in (first, second):
+                out, err = process.communicate(timeout=15)
+                self.assertIn(process.returncode, (0, 4), err)
+                self.assertEqual(json.loads(out)["attempt"], blocked["attempt"])
+        recovered = self.invoke(0, "submit", "A", directory=project)
+        self.assertEqual((recovered["revision"], recovered["attempt"], recovered["submissions"]),
+                         (blocked["revision"], blocked["attempt"], 1))
+        self.assert_budget_debited_once(shared)
+
+    def assert_budget_debited_once(self, shared):
+        ledger, = shared.glob("*.sqlite3")
+        with closing(sqlite3.connect(ledger)) as db:
+            self.assertEqual(db.execute("SELECT units FROM reservations WHERE project='alpha'").fetchall(),
+                             [(45,)])
+            self.assertEqual(db.execute("SELECT initial-remaining FROM budgets WHERE kind='period'").fetchall(), [(45,)])
+
+    def test_hard_exit_before_send_boundary_recovers_original_claim_and_budget(self):
+        for flag in ("--interrupt-after-intent", "--interrupt-after-claim", "--interrupt-after-budget",
+                     "--interrupt-after-ready"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as root:
+                project, shared = Path(root) / "project", Path(root) / "shared"
+                project.mkdir()
+                shared.mkdir()
+                self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", "alpha", directory=project)
+                self.invoke(75, "submit", "A", flag, directory=project)
+                recovered = self.invoke(0, "submit", "A", directory=project)
+                self.assertEqual((recovered["attempt"], recovered["submissions"]), ("A-1", 1))
+                self.assertEqual(self.invoke(0, "submit", "A", directory=project), recovered)
+                self.assert_budget_debited_once(shared)
+
+    def test_active_claim_without_coordinator_intent_cannot_send(self):
+        plan = self.directory / "plan.json"
+        cli = [sys.executable, "-B", "-m", "project_controller"]
+        rows = subprocess.run([*cli, "plan", "--file", str(plan)], cwd=EXAMPLE.parents[1],
+                              capture_output=True, check=True, timeout=15)
+        revision = json.loads(rows.stdout)["tasks"][0]["input_revision"]
+        subprocess.run([*cli, "claim", "--state-dir", str(self.directory / "claims"), "--task-id", "A",
+                        "--input-revision", revision, "--attempt-id", "A-1"], cwd=EXAMPLE.parents[1],
+                       capture_output=True, check=True, timeout=15)
+        with closing(sqlite3.connect(self.directory / "coordinator.sqlite3")) as coordinator, coordinator:
+            coordinator.execute("DROP TABLE attempts")
+        registry = self.directory / "claims" / "claims-v1.json"
+        before = registry.read_bytes()
+        for _ in range(2):
+            report = self.invoke(4, "submit", "A")
+            self.assertEqual((report["reason"], report["submissions"]), ("receipt_missing", 0))
+        self.assertEqual(registry.read_bytes(), before)
+        self.assertEqual(self.invoke(0, "submit", "D")["submissions"], 1)
+
+    def test_replaced_ledger_after_ready_does_not_unlock_send(self):
+        project, shared = self.budgeted_fixture()
+        self.invoke(75, "submit", "A", "--interrupt-after-ready", directory=project)
+        ledger, = shared.glob("*.sqlite3")
+        old_ledger = ledger.with_suffix(".before")
+        ledger.rename(old_ledger)
+        report = self.invoke(4, "submit", "A", directory=project)
+        self.assertEqual((report["reason"], report["submissions"]), ("budget_unconfirmed", 0))
+        self.assertFalse(ledger.exists())
+
+    def test_receipt_from_another_operation_does_not_restore_current_attempt(self):
+        accepted = self.invoke(0, "submit", "A")
+        self.fake_sql("UPDATE receipts SET id = phase || ':old-operation' WHERE task = ?", ("A",))
+        result = self.invoke(4, "submit", "A")
+        self.assertEqual((result["reason"], result["attempt"], result["submissions"]),
+                         ("contradictory_receipts", accepted["attempt"], 1))
+        self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
 
     def test_committed_budget_without_send_proof_is_not_replayed_as_send(self):
         project, shared = self.directory / "project", self.directory / "shared"
