@@ -1,5 +1,6 @@
 """Public CLI cases for bounded and literal Python import hints in a context brief."""
 
+import stat
 import unittest
 
 import test_diff_coverage as inventory
@@ -80,6 +81,25 @@ class DiffContextImportsTests(unittest.TestCase):
         advisory = self.repo.call(base, result, "--compare-complexity")
         self.assertEqual(advisory.returncode, 0)
         self.assertIn(b"source_too_complex", advisory.stdout)
+
+    def test_unavailable_middle_blob_does_not_shift_neighbouring_imports(self):
+        for letter in ("a", "m", "z"):
+            self.repo.put(f"pkg/client_{letter}.py", f"from pkg.api import parse # {letter}\n".encode())
+        base = self.repo.commit()
+        result = self.change_api()
+        missing_path = "pkg/client_m.py"
+        oid = self.repo.git("rev-parse", f"{result}:{missing_path}")
+        loose_blob = self.repo.root / ".git" / "objects" / oid[:2] / oid[2:]
+        # A fresh temporary repository holds this fixture as a loose object.
+        # Git for Windows can mark loose objects read-only, which prevents unlink.
+        loose_blob.chmod(loose_blob.stat().st_mode | stat.S_IWRITE)
+        loose_blob.unlink()
+        text = self.brief(base, result, "--with-direct-imports")
+        self.assertIn("Direct import hints: 2; incomplete; 5 of 5 Python files inspected;", text)
+        self.assertIn("unverified files: 1", text)
+        for letter in ("a", "z"):
+            self.assertIn(f'Import: "pkg/client_{letter}.py":1 -> "pkg.api.parse".', text)
+        self.assertNotIn(missing_path, text)
 
     def test_context_token_cap_is_bounded_for_both_roles(self):
         base = self.repo.commit()
