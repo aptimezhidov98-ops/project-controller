@@ -130,6 +130,18 @@ class LocalGit:
         if expected_root != self.root:
             raise InventoryError("Select the root of an existing local Git repository.")
 
+    def worktree_metadata(self) -> Path:
+        """Resolve this working copy's own metadata, not the shared Git directory."""
+        if self._read(("rev-parse", "--is-inside-work-tree"), 16).strip() != b"true":
+            raise InventoryError("Select the root of a Git working copy.")
+        raw = self._read(("rev-parse", "--absolute-git-dir"), 4096).rstrip(b"\r\n").decode("utf-8")
+        validate_local_path(raw)
+        if not Path(raw).is_absolute():
+            raise InventoryError("Git returned an ambiguous metadata path.")
+        path = Path(raw).resolve(strict=True)
+        validate_local_path(str(path))
+        return path
+
     def tree(self, commit: str) -> str:
         if not exact_oid(commit):
             raise InventoryError("Expected complete 40-character commit IDs.")

@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path, PureWindowsPath
 
+from . import claim_worktree
 from .history_lock import history_lock
 from .json_input import decode_local_json
 from .local_file import is_windows_reserved, read_local_bytes, validate_local_path
@@ -47,6 +48,14 @@ def _state_directory(raw):
         raise ValueError("The lock directory cannot store claims.")
     validate_local_path(str(directory))
     return directory
+
+
+def _require_guarded_directory(directory: Path) -> None:
+    info = directory.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_ino <= 0:
+        raise ValueError("Guarded state directory identity is unavailable.")
+    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+        raise ValueError("Expected a private owner-controlled state directory.")
 
 
 def _regular_single_link(info):
@@ -105,7 +114,7 @@ def _decode_claims(data):
     return claims, closed
 
 
-def _read_claims(path):
+def _read_claims(path, *, guarded=False):
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -115,13 +124,18 @@ def _read_claims(path):
     if os.name == "nt" and os.path.normcase(str(path.resolve(strict=True))) != os.path.normcase(str(path)):
         raise ValueError("Expected the canonical Windows claims file name.")
     data = decode_local_json(read_local_bytes(str(path), _MAX_BYTES), max_depth=16)
+    if guarded:
+        claims, closed = claim_worktree.decode_guarded(data)
+        if _record_count(claims, closed) > _MAX_RECORDS:
+            raise ValueError("Claims registry exceeds its record limit.")
+        return claims, closed
     return _decode_claims(data)
 
 
-def _write_claims(path, claims, closed):
+def _write_claims(path, claims, closed, *, guarded=False):
     document = {"schema_version": 1, "claims": claims}
-    if closed:
-        document.update(schema_version=2, closed=closed)
+    if guarded or closed:
+        document.update(schema_version=3 if guarded else 2, closed=closed)
     data = (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
     if _record_count(claims, closed) > _MAX_RECORDS or len(data) > _MAX_BYTES:
         raise ValueError("Claims registry exceeds its size limit.")
@@ -142,42 +156,54 @@ def _write_claims(path, claims, closed):
 def _transition(claims, closed, task_id, reservation, *, closing):
     attempt_id = reservation["attempt_id"]
     revision = reservation["input_revision"]
-    closed_revision = closed.get(task_id, {}).get(attempt_id)
-    if closed_revision is not None:
+    retired = closed.get(task_id, {}).get(attempt_id)
+    expected = reservation if "worktree" in reservation else revision
+    if retired is not None:
         # A late close replay never examines, much less removes, a newer claim.
-        return "already_closed" if closing and revision == closed_revision else "conflict"
+        return "already_closed" if closing and expected == retired else "conflict"
 
     existing = claims.get(task_id)
     if closing:
         if existing != reservation:
             return "conflict"
         del claims[task_id]
-        closed.setdefault(task_id, {})[attempt_id] = revision
+        closed.setdefault(task_id, {})[attempt_id] = expected
         return "closed"
     if existing is not None:
         return "already_reserved" if existing == reservation else "conflict"
+    if "worktree" in reservation and any(
+            claim_worktree.overlaps(row["worktree"], reservation["worktree"]) for row in claims.values()):
+        return "conflict"
     claims[task_id] = reservation
     return "reserved"
 
 
-def _change_claim(path, task_id, reservation, *, closing):
+def _change_claim(path, task_id, reservation, *, closing, worktree=None):
     _check_lock_path(path)
     # Derive the lock from the fixed filename in a resolved project directory.
     # It covers the whole read/decide/publish sequence, including first use.
     with history_lock(path, create_parents=False):
-        claims, closed = _read_claims(path)
+        guarded = worktree is not None
+        claims, closed = _read_claims(path, guarded=guarded)
+        if guarded:
+            reservation = {**reservation, "worktree": claim_worktree.capture_worktree(worktree)}
         status = _transition(claims, closed, task_id, reservation, closing=closing)
         if status in ("reserved", "closed"):
-            _write_claims(path, claims, closed)
+            if guarded:
+                claim_worktree.ensure_current(worktree, reservation["worktree"])
+            _write_claims(path, claims, closed, guarded=guarded)
         return status
 
 
-def _inspect_claim(path, task_id, reservation):
+def _inspect_claim(path, task_id, reservation, *, worktree=None):
     """Report one recorded identity from a read-only registry snapshot."""
-    claims, closed = _read_claims(path)
-    closed_revision = closed.get(task_id, {}).get(reservation["attempt_id"])
-    if closed_revision is not None:
-        return "closed" if closed_revision == reservation["input_revision"] else "conflict"
+    claims, closed = _read_claims(path, guarded=worktree is not None)
+    if worktree is not None:
+        reservation = {**reservation, "worktree": claim_worktree.capture_worktree(worktree)}
+    retired = closed.get(task_id, {}).get(reservation["attempt_id"])
+    if retired is not None:
+        expected = reservation if worktree is not None else reservation["input_revision"]
+        return "closed" if retired == expected else "conflict"
     active = claims.get(task_id)
     if active is not None:
         return "active" if active == reservation else "conflict"
@@ -204,7 +230,7 @@ class _ClaimParser(argparse.ArgumentParser):
         super().error("Invalid claim arguments; see claim --help.")
 
 
-def claim_command(argv):
+def _parse_claim_args(argv):
     parser = _ClaimParser(prog="project_controller claim", allow_abbrev=False,
                           description="Manage a local task slot without dispatching or executing work.")
     parser.add_argument("--state-dir", metavar="DIR", required=True, action="append")
@@ -217,6 +243,9 @@ def claim_command(argv):
                         help="assert that the attempt has already stopped; requires --close")
     parser.add_argument("--inspect", action="count", default=0,
                         help="read a reservation snapshot without taking a lock or changing state")
+    if any(arg.partition("=")[0] == "--worktree" for arg in argv):
+        parser.add_argument("--worktree", metavar="PATH", action="append",
+                            help="guard one physical Git working copy in a dedicated state directory")
     args = parser.parse_args(argv)
     if args.inspect > 1 or (args.inspect and (args.close or args.confirm_stopped)):
         parser.error("ambiguous inspection arguments")
@@ -227,13 +256,24 @@ def claim_command(argv):
     task_id, revision, attempt_id = args.task_id[0], args.input_revision[0], args.attempt_id[0]
     if not (is_task_id(task_id) and is_input_revision(revision) and is_task_id(attempt_id)):
         parser.error("invalid claim identity")
+    worktrees = getattr(args, "worktree", None)
+    if worktrees is not None and len(worktrees) != 1:
+        parser.error("ambiguous worktree")
+    worktree = worktrees[0] if worktrees is not None else None
+    return args, task_id, revision, attempt_id, worktree
+
+
+def claim_command(argv):
+    args, task_id, revision, attempt_id, worktree = _parse_claim_args(argv)
     reservation = {"input_revision": revision, "attempt_id": attempt_id}
     try:
         path = _state_directory(args.state_dir[0]) / _STATE_NAME
+        if worktree is not None:
+            _require_guarded_directory(path.parent)
         if args.inspect:
-            status = _inspect_claim(path, task_id, reservation)
+            status = _inspect_claim(path, task_id, reservation, worktree=worktree)
         else:
-            status = _change_claim(path, task_id, reservation, closing=bool(args.close))
+            status = _change_claim(path, task_id, reservation, closing=bool(args.close), worktree=worktree)
     except (OSError, ValueError):
         print("project-controller: Invalid, unavailable or unwritable local claims registry.",
               file=sys.stderr)
@@ -243,5 +283,7 @@ def claim_command(argv):
         return 130
     report = {"schema_version": 1, "status": status, "authorization": "not_evaluated",
               "task_id": task_id, **reservation}
+    if worktree is not None:
+        report["mode"] = "worktree"
     print(json.dumps(report, indent=2))
     return 3 if status == "conflict" else 0
