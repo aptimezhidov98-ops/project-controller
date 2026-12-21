@@ -1,15 +1,19 @@
 """Read a bounded change inventory from two exact commits in a local Git repository."""
 
 import os
-import re
 import subprocess
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as ReaderTimeout
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryFile
 from time import monotonic
-from typing import Literal
+from typing import BinaryIO, Literal
 
+from .git_blob_batch import exact_oid as exact_oid
+from .git_blob_batch import read_blob_batch
 from .local_file import validate_local_path
 
 MAX_CHANGES = 256
@@ -17,7 +21,6 @@ _OUTPUT_BYTES = 192 * 1024
 _TIMEOUT_SECONDS = 8
 _TOTAL_SECONDS = 25
 _MAX_PATH_BYTES = 512
-_OID = re.compile(r"[0-9a-f]{40}")
 _MODES = {"000000", "100644", "100755", "120000", "160000"}
 _ZERO = "0" * 40
 _Status = Literal["added", "modified", "deleted", "type_changed"]
@@ -51,10 +54,6 @@ class TreePythonFile:
     blob: str | None
 
 
-def exact_oid(value: str) -> bool:
-    return _OID.fullmatch(value) is not None and value != _ZERO
-
-
 def _find_git(root: Path) -> str:
     name = "git.exe" if os.name == "nt" else "git"
     for entry in os.get_exec_path():
@@ -76,10 +75,24 @@ def _environment() -> dict[str, str]:
             "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
 
 
-def _run_git(executable: str, root: Path, args: tuple[str, ...], limit: int, deadline: float) -> bytes:
+@contextmanager
+def _git_stdin(data: bytes | None) -> Iterator[BinaryIO | int]:
+    if data is None:
+        yield subprocess.DEVNULL
+        return
+    # A short, anonymous input file avoids a pipe writer blocking behind Git's stdout.
+    with TemporaryFile() as stream:
+        stream.write(data)
+        stream.seek(0)
+        yield stream
+
+
+def _run_git(executable: str, root: Path, args: tuple[str, ...], limit: int, deadline: float,
+             *, input_data: bytes | None = None) -> bytes:
     command = [executable, "--no-pager", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", *args]
-    with subprocess.Popen(command, cwd=root, env=_environment(), stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+    with (_git_stdin(input_data) as stdin,
+          subprocess.Popen(command, cwd=root, env=_environment(), stdin=stdin,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process):
         stream = process.stdout
         if stream is None:
             raise InventoryError("Cannot read local Git output.")
@@ -199,11 +212,19 @@ class LocalGit:
             raise InventoryError("Expected a complete blob ID.")
         return self._read(("cat-file", "blob", oid), limit)
 
-    def _read(self, args: tuple[str, ...], limit: int) -> bytes:
+    def blobs(self, oids: tuple[str, ...], limit: int) -> dict[str, bytes | None]:
+        """Read only identified, size-checked blobs under the existing comparison deadline."""
+        def batch_read(args: tuple[str, ...], cap: int, queries: bytes) -> bytes:
+            return self._read(("cat-file", *args), cap, input_data=queries)
+
+        return read_blob_batch(oids, limit, batch_read)
+
+    def _read(self, args: tuple[str, ...], limit: int, *, input_data: bytes | None = None) -> bytes:
         now = monotonic()
         if now >= self.deadline:
             raise InventoryError("Local Git comparison deadline exceeded.")
-        return _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS))
+        return _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS),
+                        input_data=input_data)
 
 
 def _tree_python_file(row: bytes) -> TreePythonFile:

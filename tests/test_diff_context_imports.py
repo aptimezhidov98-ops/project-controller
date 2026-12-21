@@ -2,11 +2,15 @@
 
 import stat
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 import test_diff_coverage as inventory
 
 from project_controller.context_imports import _select_scan_files
-from project_controller.git_change_inventory import TreePythonFile
+from project_controller.diff_coverage import diff_coverage_command
+from project_controller.git_change_inventory import TreePythonFile, _run_git
 
 
 class ScanSelectionTests(unittest.TestCase):
@@ -100,6 +104,69 @@ class DiffContextImportsTests(unittest.TestCase):
         for letter in ("a", "z"):
             self.assertIn(f'Import: "pkg/client_{letter}.py":1 -> "pkg.api.parse".', text)
         self.assertNotIn(missing_path, text)
+
+    def test_batch_threshold_and_exact_public_text_with_oversize_and_missing_neighbours(self):
+        for i in range(7):
+            self.repo.put(f"pkg/client_{i:02}.py", f"from pkg.api import parse # {i}\n".encode())
+        base = self.repo.commit()
+        result = self.change_api()
+
+        def capture(base_pin, result_pin, threshold=None):
+            stream = StringIO()
+            argv = ["--repository", str(self.repo.root), "--base", base_pin, "--result", result_pin,
+                    "--format", "context", "--with-direct-imports"]
+            with redirect_stdout(stream), patch("project_controller.git_change_inventory._run_git",
+                                                wraps=_run_git) as transport:
+                if threshold is None:
+                    self.assertEqual(diff_coverage_command(argv), 0)
+                else:
+                    with patch("project_controller.context_imports._MIN_BATCH_FILES", threshold, create=True):
+                        self.assertEqual(diff_coverage_command(argv), 0)
+            commands = [c.args[2] for c in transport.call_args_list]
+            return stream.getvalue(), [cmd for cmd in commands if cmd[0] == "cat-file" and "--batch" in " ".join(cmd)]
+
+        report, calls = capture(base, result)
+        self.assertIn("9 of 9 Python files", report)
+        self.assertEqual(calls, [])
+
+        self.repo.put("pkg/client_07.py", b"#" * (64 * 1024 + 1))
+        large_base = self.repo.commit()
+        self.repo.put("pkg/api.py", b"def parse(value):\n    return value.upper()\n")
+        large_result = self.repo.commit()
+        missing_path = "pkg/client_03.py"
+        oid = self.repo.git("rev-parse", f"{large_result}:{missing_path}")
+        loose_blob = self.repo.root / ".git" / "objects" / oid[:2] / oid[2:]
+        loose_blob.chmod(loose_blob.stat().st_mode | stat.S_IWRITE)
+        loose_blob.unlink()
+        fast, calls = capture(large_base, large_result)
+        old, _ = capture(large_base, large_result, 49)
+        self.assertEqual(fast, old)
+        self.assertEqual(calls, [("cat-file", "--batch-check"), ("cat-file", "--batch")])
+        self.assertIn("10 of 10 Python files", fast)
+        self.assertIn("unverified files: 2", fast)
+        self.assertIn('Import: "pkg/client_02.py":1', fast)
+        self.assertIn('Import: "pkg/client_04.py":1', fast)
+        self.assertNotIn(missing_path, fast)
+
+    def test_corrupt_batch_cannot_make_empty_hints_look_complete(self):
+        for i in range(8):
+            self.repo.put(f"pkg/client_{i:02}.py", f"from pkg.api import parse # {i}\n".encode())
+        base = self.repo.commit()
+        result = self.change_api()
+        stream = StringIO()
+        def damaged(executable, root, args, limit, deadline, **kwargs):
+            if args == ("cat-file", "--batch-check"):
+                return b"not a Git header\n"
+            return _run_git(executable, root, args, limit, deadline, **kwargs)
+
+        with (redirect_stdout(stream),
+              patch("project_controller.git_change_inventory._run_git", side_effect=damaged) as invocations):
+            code = diff_coverage_command(["--repository", str(self.repo.root), "--base", base, "--result",
+                                          result, "--format", "context", "--with-direct-imports"])
+        self.assertEqual(code, 0)
+        self.assertIn("Direct import hints: 0; incomplete", stream.getvalue())
+        self.assertIn("unverified files: 10", stream.getvalue())
+        self.assertFalse(any(c.args[2] == ("cat-file", "--batch") for c in invocations.call_args_list))
 
     def test_context_token_cap_is_bounded_for_both_roles(self):
         base = self.repo.commit()
