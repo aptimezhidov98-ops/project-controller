@@ -18,6 +18,8 @@ _DEPS = {"B": ("A",), "C": ("A", "B")}
 _PHASES = ("sent", "accepted", "result_received")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _BUDGET_UNITS = {"A": 45, "B": 20, "C": 5, "D": 20}
+SIMULATION_BUDGET_LIMIT = 70
+
 _UNKNOWN, _BLOCKED, _INTERRUPTED = 4, 3, 75
 _ATTEMPTS = """CREATE TABLE IF NOT EXISTS attempts (
     task TEXT NOT NULL, revision TEXT NOT NULL, attempt TEXT NOT NULL,
@@ -29,6 +31,11 @@ _ATTEMPTS = """CREATE TABLE IF NOT EXISTS attempts (
 _TICKET = "task=? AND revision=? AND attempt=?"
 _DISPATCH_FLAGS = ("--interrupt-after-intent", "--interrupt-after-claim", "--interrupt-after-budget",
                    "--interrupt-after-ready", "--interrupt-before-fake", "--interrupt-after-accept", "--lose-reply")
+
+
+def simulation_units(task: str) -> int:
+    """Cost assigned to this task in the fixed rehearsal, not a provider estimate."""
+    return _BUDGET_UNITS[task]
 
 
 class PlanPinMismatch(ValueError):
@@ -137,8 +144,8 @@ class Fixture:
             root, project = self.budget_root(pin)
             receipt = _local("budget-reserve", "--state-dir", root, "--project", project,
                              "--task", ticket.task, "--period", "rehearsal", "--attempt", ticket.attempt,
-                             "--units", _BUDGET_UNITS[ticket.task], "--task-limit", 70, "--project-limit", 70,
-                             "--period-limit", 70, "--input-revision", ticket.revision,
+                             "--units", simulation_units(ticket.task), "--task-limit", SIMULATION_BUDGET_LIMIT,
+                             "--project-limit", SIMULATION_BUDGET_LIMIT, "--period-limit", SIMULATION_BUDGET_LIMIT, "--input-revision", ticket.revision,
                              "--claim-state-dir", self.state, expected=(0, 4))
             if self.budget_root(pin) != (root, project):
                 return "unconfirmed", None

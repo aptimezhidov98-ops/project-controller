@@ -1,0 +1,132 @@
+"""Acceptance checks for the standalone, offline beginner rehearsal."""
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+sys.path.insert(0, str(EXAMPLES))
+try:
+    from rehearse_coordinator_screen import (
+        Outcome,
+        PracticeSession,
+        _show_window,
+        preview_task,
+        run_practice,
+    )
+finally:
+    sys.path.remove(str(EXAMPLES))
+
+
+class PracticeScreenTests(unittest.TestCase):
+    def test_preview_is_local_and_explains_the_recipient_data_and_limits(self):
+        with patch("rehearse_coordinator_screen._command", side_effect=AssertionError("preview started work")):
+            first = preview_task("A")
+            second = preview_task("D")
+        self.assertNotEqual(first.title, second.title)
+        self.assertIn("Подставной", first.recipient)
+        self.assertIn("номер попытки", first.data)
+        self.assertIn("45 из 70", first.budget)
+        self.assertIn("20 из 70", second.budget)
+        self.assertIn("Реальная оплата: 0", first.budget)
+
+    def test_exact_offline_coordinator_produces_a_result_but_does_not_review(self):
+        for task in ("A", "D"):
+            with self.subTest(task=task):
+                result = run_practice(task)
+                self.assertEqual((result.task, result.attempt, result.submissions), (task, f"{task}-1", 1))
+                self.assertEqual(result.status, "result_received")
+                self.assertIn("не проверен", result.message)
+                self.assertIn(f"import decimal  # fixture {task}", result.sample)
+                self.assertIn("в этой пробе ревью не выполняется", result.next_step.lower())
+
+    def test_only_one_click_claims_the_session_and_freezes_the_task(self):
+        session = PracticeSession()
+        self.assertEqual(session.start("D"), "D")
+        self.assertIsNone(session.start("D"))
+        self.assertIsNone(session.start("A"))
+        self.assertEqual(session.task, "D")
+
+    def test_window_preview_and_second_click_do_not_start_extra_runs(self):
+        class Variable:
+            def __init__(self, value=""):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        root = Mock()
+        callbacks = []
+        root.after.side_effect = lambda _, callback: callbacks.append(callback)
+        widgets = SimpleNamespace(
+            Button=Mock(return_value=Mock()), Frame=Mock(return_value=Mock()), Label=Mock(return_value=Mock()),
+            Radiobutton=Mock(side_effect=lambda *a, **k: Mock()), Separator=Mock(return_value=Mock()),
+        )
+        fake_tk = SimpleNamespace(Tk=Mock(return_value=root), StringVar=Variable, ttk=widgets)
+
+        def inline_thread(*, target, args, daemon):
+            return SimpleNamespace(start=lambda: target(*args))
+
+        sample = Outcome("result_received", "Учебный результат", "Дальше: проверить", "D", "D-1", 1)
+        with (patch.dict(sys.modules, {"tkinter": fake_tk}),
+              patch("rehearse_coordinator_screen.Thread", side_effect=inline_thread),
+              patch("rehearse_coordinator_screen.run_practice", return_value=sample) as run):
+            _show_window()
+            root.mainloop.assert_called_once()
+            run.assert_not_called()
+            second = widgets.Radiobutton.call_args_list[1].kwargs
+            second["variable"].set(second["value"])
+            second["command"]()
+            run.assert_not_called()
+            click = widgets.Button.call_args.kwargs["command"]
+            click()
+            click()
+            run.assert_called_once_with("D")
+            widgets.Button.return_value.state.assert_called_once_with(["disabled"])
+            close = root.protocol.call_args.args[1]
+            close()
+            root.destroy.assert_not_called()
+            self.assertEqual(len(callbacks), 1)
+            callbacks.pop()()
+            close()
+            root.destroy.assert_called_once()
+        visible = [call.kwargs["textvariable"].get() for call in widgets.Label.call_args_list
+                   if "textvariable" in call.kwargs]
+        self.assertIn("Учебный результат", visible)
+        self.assertIn("Дальше: проверить", visible)
+        self.assertTrue(any("D-1" in value and "20 из 70" in value for value in visible))
+
+    def test_bad_selection_never_starts_subprocess_or_consumes_the_session(self):
+        session = PracticeSession()
+        with patch("rehearse_coordinator_screen._command", side_effect=AssertionError("bad task ran")):
+            with self.assertRaises(ValueError):
+                run_practice("../other-project")
+            with self.assertRaises(ValueError):
+                session.start("B")
+        self.assertEqual(session.start("A"), "A")
+
+    def test_missing_revision_is_not_evidence_of_a_completed_attempt(self):
+        def report(status):
+            return {"status": status, "authorization": "not_evaluated", "task": "A",
+                    "attempt": "A-1", "submissions": 1}
+
+        with patch("rehearse_coordinator_screen._command", side_effect=[
+            report("initialized"), report("accepted"), report("result_received"),
+        ]):
+            self.assertEqual(run_practice("A").status, "unknown")
+
+    def test_unconfirmed_receipt_is_not_rendered_as_a_success_or_retried(self):
+        with patch("rehearse_coordinator_screen._command", side_effect=[
+            {"status": "initialized", "authorization": "not_evaluated"},
+            {"status": "unknown", "task": "A", "attempt": "A-1", "submissions": 0,
+             "authorization": "not_evaluated"},
+        ]) as commands:
+            result = run_practice("A")
+        self.assertEqual(result.status, "unknown")
+        self.assertIn("не подтверждён", result.message)
+        self.assertEqual(commands.call_count, 2)
