@@ -124,4 +124,11 @@ class WorktreeClaimTests(unittest.TestCase):
         self.assertEqual(self.call("D", copy=invalid).returncode, 1)
         self.repo.git("init", "--bare", "-q", str(invalid))
         self.assertEqual(self.call("D", copy=invalid).returncode, 1)
+        if os.name == "posix":
+            loop = self.directory / "private-loop"
+            loop.symlink_to(loop, target_is_directory=True)
+            response = self.call("D", copy=loop)
+            self.assertEqual((response.returncode, response.stdout), (1, b""))
+            self.assertNotIn(b"Traceback", response.stderr)
+            self.assertNotIn(b"private-loop", response.stderr)
         self.assertEqual(self.record.read_bytes(), before)

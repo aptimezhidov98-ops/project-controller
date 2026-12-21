@@ -138,7 +138,10 @@ class LocalGit:
         validate_local_path(raw)
         if not Path(raw).is_absolute():
             raise InventoryError("Git returned an ambiguous metadata path.")
-        path = Path(raw).resolve(strict=True)
+        try:
+            path = Path(raw).resolve(strict=True)
+        except RuntimeError as error:
+            raise InventoryError("Cannot resolve working copy metadata.") from error
         validate_local_path(str(path))
         return path
 

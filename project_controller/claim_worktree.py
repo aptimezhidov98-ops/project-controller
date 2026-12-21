@@ -39,7 +39,10 @@ def capture_worktree(raw: str) -> Worktree:
     if not raw:
         raise ValueError("An explicit Git working copy is required.")
     validate_local_path(raw)
-    root = Path(raw).resolve(strict=True)
+    try:
+        root = Path(raw).resolve(strict=True)
+    except RuntimeError as error:
+        raise ValueError("Invalid working copy path.") from error
     before = _identity(root)
     repository = LocalGit(str(root))
     metadata = repository.worktree_metadata()
