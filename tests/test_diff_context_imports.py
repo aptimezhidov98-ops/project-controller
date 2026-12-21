@@ -153,6 +153,47 @@ class DiffContextImportsTests(unittest.TestCase):
                 if count:
                     self.assertLess(text.index(test), text.index(consumer))
 
+    def test_truncated_details_keep_an_exact_import_and_possible_test(self):
+        self.repo.put("pkg/consumer.py", b"from pkg.api import parse\n")
+        self.repo.put("tests/test_[name omitted].py", b"from pkg.api import parse\n")
+        self.repo.put("tests/test_decoy.py", b"from pkg.other import parse\n")
+        self.repo.put("tests/test_00_token_fixture.py", b"from pkg.api import parse\n")
+        base = self.repo.commit()
+        for i in range(8):
+            body = "".join(f"def explanatory_name_{j:02}(): pass\n" for j in range(8)).encode()
+            self.repo.put(f"pkg/description_file_{i:02}.py", body)
+        result = self.change_api()
+        self.repo.put("tests/test_[name omitted].py", b"from pkg.other import parse\n")
+        self.repo.put("tests/test_decoy.py", b"from pkg.api import parse\n")
+
+        plain = self.brief(base, result)
+        first = self.brief(base, result, "--with-direct-imports")
+        self.assertEqual(self.brief(base, result, "--with-direct-imports"), first)
+        self.assertLessEqual(len(first.replace("\r\n", "\n").replace("\n", "\r\n").encode()), 4096)
+        self.assertIn(f"Base: {base}", first)
+        self.assertIn(f"Result: {result}", first)
+        self.assertIn("CI not checked", first)
+        self.assertIn("Direct import hints: 3", first)
+        self.assertEqual(first.count('Import: "pkg/consumer.py":1 -> "pkg.api.parse".'), 1)
+        self.assertEqual(first.count('Possible test: "tests/test_[name omitted].py":1 -> "pkg.api.parse".'), 1)
+        self.assertNotIn("test_decoy.py", first)
+        self.assertNotIn("token_fixture", first)
+        self.assertNotIn("Possible test:", plain)
+        displayed = len(first.splitlines()[7:-1])
+        self.assertIn(f"Omitted detail lines: {77 - displayed}.", first)
+
+    def test_truncated_details_keep_original_order_if_both_categories_are_visible(self):
+        for i in range(45):
+            path = f"pkg/consumer_{i:02}_" + ("entry_" * 14) + "module.py"
+            self.repo.put(path, b"from pkg.api import parse\n")
+        self.repo.put("tests/test_first.py", b"from pkg.api import parse\n")
+        base = self.repo.commit()
+        first = self.brief(base, self.change_api(), "--with-direct-imports")
+        self.assertIn("Omitted detail lines:", first)
+        self.assertLess(first.index('- "pkg/api.py"'), first.index("Possible test:"))
+        self.assertLess(first.index("Possible test:"), first.index("Import:"))
+        self.assertLessEqual(len(first.replace("\r\n", "\n").replace("\n", "\r\n").encode()), 4096)
+
     def test_import_hints_require_separate_context_mode(self):
         base = self.repo.commit()
         for flags in (("--with-direct-imports",), ("--format", "context", "--with-direct-imports",
