@@ -3,12 +3,13 @@
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from .claim import inspect_private_claim
+from .claim import ClaimObservation, locked_private_claim
+from .claim_worktree import Worktree
 from .local_file import validate_local_path
 
 _FILENAME = "budget-reservations-v1.sqlite3"
@@ -30,8 +31,15 @@ _BINDINGS = """CREATE TABLE claim_bindings (
     returned INTEGER NOT NULL CHECK (returned IN (0, 1)),
     PRIMARY KEY (project, task, attempt)
 )"""
+_GUARDED_BINDINGS = """CREATE TABLE guarded_bindings (
+    project TEXT NOT NULL, task TEXT NOT NULL, attempt TEXT NOT NULL,
+    root_path TEXT NOT NULL, root_id TEXT NOT NULL,
+    metadata_path TEXT NOT NULL, metadata_id TEXT NOT NULL,
+    PRIMARY KEY (project, task, attempt)
+)"""
 _SCHEMA = {_BUDGETS, _RESERVATIONS}
 _BOUND_SCHEMA = _SCHEMA | {_BINDINGS}
+_SCHEMAS = {1: _SCHEMA, 2: _BOUND_SCHEMA, 3: _BOUND_SCHEMA | {_GUARDED_BINDINGS}}
 Scope = Literal["task", "project", "period"]
 
 
@@ -76,8 +84,7 @@ class ClaimBinding:
     directory: str
     revision: str
 
-    def inspect(self, request: Reservation) -> tuple[str, str, str]:
-        return inspect_private_claim(self.directory, request.task, self.revision, request.attempt)
+    worktree: str | None = None
 
 
 def _plain(info: os.stat_result) -> bool:
@@ -107,7 +114,7 @@ def _ledger_path(directory: str) -> Path:
     return path
 
 
-def _ensure_schema(db: sqlite3.Connection, *, bind: bool) -> int:
+def _ensure_schema(db: sqlite3.Connection, *, bind: bool, guarded: bool) -> int:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     # Include views/triggers/explicit indexes so an unexpected schema fails closed.
     definitions = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
@@ -116,17 +123,21 @@ def _ensure_schema(db: sqlite3.Connection, *, bind: bool) -> int:
         db.execute(_RESERVATIONS)
         db.execute("PRAGMA user_version=1")
         version = 1
-    elif version not in (1, 2) or not _matches_schema(definitions, version):
+    elif version not in _SCHEMAS or not _matches_schema(definitions, version):
         raise ValueError("Unknown budget ledger schema.")
     if version == 1 and bind:
         db.execute(_BINDINGS)
         db.execute("PRAGMA user_version=2")
-        return 2
+        version = 2
+    if version == 2 and guarded:
+        db.execute(_GUARDED_BINDINGS)
+        db.execute("PRAGMA user_version=3")
+        version = 3
     return version
 
 
 def _matches_schema(definitions: list[tuple[str]], version: int) -> bool:
-    expected = _SCHEMA if version == 1 else _BOUND_SCHEMA
+    expected = _SCHEMAS[version]
     return len(definitions) == len(expected) and {sql for (sql,) in definitions} == expected
 
 
@@ -188,6 +199,19 @@ def _saved_binding(db: sqlite3.Connection, request: Reservation, version: int) -
     return revision, registry, registry_id, returned
 
 
+def _worktree_values(worktree: Worktree | None) -> tuple[str, str, str, str] | None:
+    if worktree is None:
+        return None
+    return worktree["root_path"], worktree["root_id"], worktree["metadata_path"], worktree["metadata_id"]
+
+
+def _saved_worktree(db: sqlite3.Connection, request: Reservation, version: int) -> tuple[str, str, str, str] | None:
+    if version < 3:
+        return None
+    return db.execute("SELECT root_path, root_id, metadata_path, metadata_id FROM guarded_bindings "
+                      "WHERE project=? AND task=? AND attempt=?", request.identity).fetchone()
+
+
 def _registry_matches(db: sqlite3.Connection, request: Reservation, path: str, identity: str) -> bool:
     existing = db.execute("SELECT 1 FROM claim_bindings WHERE "
                           "(project=? AND (registry!=? OR registry_id!=?)) OR "
@@ -197,9 +221,9 @@ def _registry_matches(db: sqlite3.Connection, request: Reservation, path: str, i
 
 
 def _verify_binding(db: sqlite3.Connection, request: Reservation, binding: ClaimBinding,
-                    saved: tuple[str, str, str, int] | None, *, returning: bool
+                    observed: ClaimObservation, saved: tuple[str, str, str, int] | None, *, returning: bool
                     ) -> tuple[ReserveReport | None, tuple[str, str, str]]:
-    path, identity, state = binding.inspect(request)
+    path, identity, state = os.path.normcase(str(observed.registry)), observed.registry_id, observed.state
     exact = (binding.revision, path, identity)
     if saved is not None and saved[:3] != exact:
         return _report("conflict", "reservation_binding_conflict"), exact
@@ -212,7 +236,8 @@ def _verify_binding(db: sqlite3.Connection, request: Reservation, binding: Claim
 
 
 def _new_or_replayed(db: sqlite3.Connection, request: Reservation, *, replay: bool,
-                     exact: tuple[str, str, str] | None) -> ReserveReport:
+                     exact: tuple[str, str, str] | None,
+                     worktree: tuple[str, str, str, str] | None) -> ReserveReport:
     balances = _balances(db, request, replay)
     if balances is None:
         return _report("conflict", "limit_conflict")
@@ -225,6 +250,8 @@ def _new_or_replayed(db: sqlite3.Connection, request: Reservation, *, replay: bo
     _persist(db, request, after)
     if exact is not None:
         db.execute("INSERT INTO claim_bindings VALUES (?,?,?,?,?,?,0)", (*request.identity, *exact))
+    if worktree is not None:
+        db.execute("INSERT INTO guarded_bindings VALUES (?,?,?,?,?,?,?)", (*request.identity, *worktree))
     return _report("reserved", "recorded_simulated_reservation", remaining=after)
 
 
@@ -243,26 +270,40 @@ def _return_credit(db: sqlite3.Connection, request: Reservation, units: int, *, 
     return _report("returned", "recorded_simulated_return", remaining=after)
 
 
-def _apply_request(db: sqlite3.Connection, request: Reservation, binding: ClaimBinding | None, *,
-                   returning: bool, version: int) -> ReserveReport:
-    previous = _previous(db, request)
-    saved = _saved_binding(db, request, version)
+def _replay_conflict(request: Reservation, previous: tuple[str, int] | None,
+                     saved: tuple[str, str, str, int] | None, bound: bool, returning: bool) -> str | None:
     if saved is not None and previous is None:
         raise ValueError("Claim binding has no reservation.")
     if previous is not None and previous != (request.period, request.units):
-        return _report("conflict", "attempt_conflict")
-    if (previous is not None and (saved is None) != (binding is None)) or (returning and saved is None):
-        return _report("conflict", "reservation_binding_conflict")
+        return "attempt_conflict"
+    if (previous is not None and (saved is not None) != bound) or (returning and saved is None):
+        return "reservation_binding_conflict"
     if not returning and saved is not None and saved[3]:
-        return _report("conflict", "reservation_returned")
+        return "reservation_returned"
+    return None
+
+
+def _apply_request(db: sqlite3.Connection, request: Reservation, binding: ClaimBinding | None,
+                   observed: ClaimObservation | None, *, returning: bool, version: int) -> ReserveReport:
+    previous = _previous(db, request)
+    saved = _saved_binding(db, request, version)
+    worktree = _worktree_values(observed.worktree if observed is not None else None)
+    saved_worktree = _saved_worktree(db, request, version)
+    if saved_worktree is not None and saved is None:
+        raise ValueError("Worktree binding has no claim reservation.")
+    if previous is not None and saved_worktree != worktree:
+        return _report("conflict", "reservation_binding_conflict")
+    conflict = _replay_conflict(request, previous, saved, binding is not None, returning)
+    if conflict is not None:
+        return _report("conflict", conflict)
     exact = None
-    if binding is not None:
-        failure, exact = _verify_binding(db, request, binding, saved, returning=returning)
+    if binding is not None and observed is not None:
+        failure, exact = _verify_binding(db, request, binding, observed, saved, returning=returning)
         if failure is not None:
             return failure
     if returning and previous is not None and saved is not None:
         return _return_credit(db, request, previous[1], returned=bool(saved[3]))
-    return _new_or_replayed(db, request, replay=previous is not None, exact=exact)
+    return _new_or_replayed(db, request, replay=previous is not None, exact=exact, worktree=worktree)
 
 
 def reserve_locally(directory: str, request: Reservation, *, binding: ClaimBinding | None = None,
@@ -271,10 +312,22 @@ def reserve_locally(directory: str, request: Reservation, *, binding: ClaimBindi
     if returning and binding is None:
         raise ValueError("Manual return requires an exact claim binding.")
     path = _ledger_path(directory)
+    if returning and not path.exists():
+        return _report("conflict", "reservation_binding_conflict")
+    lock = (nullcontext(None) if binding is None else
+            locked_private_claim(binding.directory, request.task, binding.revision, request.attempt,
+                                 worktree=binding.worktree))
+    # Global order: claim registry, then budget SQLite. No path takes the reverse order.
+    with lock as observed:
+        return _reserve(path, request, binding, observed, returning=returning)
+
+
+def _reserve(path: Path, request: Reservation, binding: ClaimBinding | None,
+             observed: ClaimObservation | None, *, returning: bool) -> ReserveReport:
     if not path.exists():
         if returning:
             return _report("conflict", "reservation_binding_conflict")
-        if binding is not None and binding.inspect(request)[2] != "active":
+        if observed is not None and observed.state != "active":
             return _report("conflict", "claim_not_active")
         initial = {budget.kind: budget.initial for budget in request.budgets}
         blocked = [budget.kind for budget in request.budgets if request.units > budget.initial]
@@ -286,8 +339,12 @@ def reserve_locally(directory: str, request: Reservation, *, binding: ClaimBindi
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
             raise ValueError("Unsupported budget ledger journal mode.")
         db.execute("BEGIN IMMEDIATE")
-        version = _ensure_schema(db, bind=binding is not None and not returning)
-        result = _apply_request(db, request, binding, returning=returning, version=version)
+        bind = binding is not None and not returning
+        guarded = bool(bind and observed is not None and observed.worktree is not None)
+        version = _ensure_schema(db, bind=bind, guarded=guarded)
+        result = _apply_request(db, request, binding, observed, returning=returning, version=version)
+        if binding is not None and observed is not None:
+            observed.ensure_current(binding.directory, binding.worktree)
         if result["status"] in ("reserved", "returned"):
             db.commit()
         else:
