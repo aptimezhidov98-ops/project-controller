@@ -69,11 +69,11 @@ class RecommendationTests(unittest.TestCase):
             with self.subTest(policy=policy), self.assertRaises(ValueError):
                 recommend("routine", policy)
 
-    def invoke(self, contents, *options):
+    def invoke(self, contents, *options, task="routine"):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "policy.json"
             path.write_text(contents, encoding="utf-8")
-            argv = ["project_controller", "recommend", "routine", "--policy", str(path), *options]
+            argv = ["project_controller", "recommend", task, "--policy", str(path), *options]
             with patch("sys.argv", argv), redirect_stdout(io.StringIO()) as output, \
                     redirect_stderr(io.StringIO()) as error:
                 try:
@@ -211,6 +211,40 @@ class RecommendationTests(unittest.TestCase):
         code, out, err = self.invoke(json.dumps(policy), "--spent", "3", "--all-budgets")
         self.assertEqual((code, err), (0, ""))
         self.assertEqual((json.loads(out)["status"], json.loads(out)["cost"]), ("suggested", 0))
+
+    def test_risk_availability_and_combined_estimate_share_the_same_budget_decision(self):
+        work, review = 2, 1
+        models = [pair("Too shallow", "low", 0), pair("Unavailable", "high", 1, False),
+                  pair("Zulu", "high", work + review), pair("Alpha", "high", work + review)]
+        policy = {"budget": 10, "models": models, "project_budget": {"budget": 10, "spent": 6},
+                  "period_budget": {"budget": 6, "spent": 3}}
+
+        def result():
+            code, out, err = self.invoke(json.dumps(policy), "--spent", "5", "--all-budgets",
+                                         "--minimum-effort", "low", task="high-risk")
+            self.assertEqual((code, err), (0, ""))
+            return json.loads(out)
+
+        chosen = result()
+        self.assertEqual((chosen["minimum_effort"], chosen["effective_remaining_budget"]), ("high", 3))
+        self.assertEqual((chosen["status"], chosen["model"], chosen["effort"], chosen["cost"]),
+                         ("suggested", "Alpha", "high", 3))
+        self.assertEqual({key: value["remaining_budget"] for key, value in chosen["budgets"].items()},
+                         {"task": 5, "project": 4, "period": 3})
+        models.reverse()
+        self.assertEqual(result(), chosen)
+
+        policy["period_budget"]["spent"] = 4  # Work alone fits; its review does not.
+        insufficient = result()
+        self.assertEqual((insufficient["status"], insufficient["model"], insufficient["cost"],
+                          insufficient["effective_remaining_budget"]), ("manual", None, None, 2))
+        self.assertIn("within budget", insufficient["reason"])
+        policy["period_budget"]["spent"] = None
+        unknown = result()
+        self.assertEqual((unknown["status"], unknown["model"], unknown["effective_remaining_budget"]),
+                         ("manual", None, None))
+        self.assertIn("unknown", unknown["reason"])
+        self.assertIn("period", unknown["reason"])
 
     def test_scope_validation_is_opt_in_and_requires_explicit_spending(self):
         malformed = (None, [], {}, {"budget": 2}, {"budget": True, "spent": None},
