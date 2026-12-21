@@ -13,7 +13,10 @@ try:
         Outcome,
         PracticeSession,
         _show_window,
+        codex_preview,
+        main,
         preview_task,
+        run_codex_practice,
         run_practice,
     )
 finally:
@@ -49,12 +52,27 @@ class PracticeScreenTests(unittest.TestCase):
         self.assertIsNone(session.start("A"))
         self.assertEqual(session.task, "D")
 
+    def test_codex_replay_is_opt_in_and_displays_only_a_synthetic_result(self):
+        with patch("rehearse_coordinator_screen._show_window") as window:
+            main([])
+            main(["--codex-replay"])
+        self.assertEqual([call.kwargs for call in window.call_args_list],
+                         [{"codex_replay": False}, {"codex_replay": True}])
+        before = codex_preview()
+        self.assertIn("не подключён", before.recipient)
+        self.assertIn("120 × 3", before.data)
+        after = run_codex_practice("A")
+        self.assertEqual((after.status, after.sample), ("result_received", "Результат: 360."))
+        self.assertIn("не проверен", after.message)
+        self.assertIn("не запускался", after.next_step)
+
     def test_window_preview_and_second_click_do_not_start_extra_runs(self):
         for status, expected in (("result_received", "Проба завершена"), ("unknown", "Результат не подтверждён")):
-            with self.subTest(status=status):
-                self._assert_window(status, expected)
+            for codex_replay in (False, True):
+                with self.subTest(status=status, codex_replay=codex_replay):
+                    self._assert_window(status, expected, codex_replay)
 
-    def _assert_window(self, status, expected):
+    def _assert_window(self, status, expected, codex_replay):
         class Variable:
             def __init__(self, value=""):
                 self.value = value
@@ -78,16 +96,20 @@ class PracticeScreenTests(unittest.TestCase):
         def inline_thread(*, target, args, daemon):
             return SimpleNamespace(start=lambda: target(*args))
 
-        sample = Outcome(status, "Учебный результат", "Дальше: проверить", "D", "D-1", 1)
+        task = "A" if codex_replay else "D"
+        sample = Outcome(status, "Учебный результат", "Дальше: проверить", task, f"{task}-1", 1)
         with (patch.dict(sys.modules, {"tkinter": fake_tk}),
               patch("rehearse_coordinator_screen.Thread", side_effect=inline_thread),
-              patch("rehearse_coordinator_screen.run_practice", return_value=sample) as run):
-            _show_window()
+              patch("rehearse_coordinator_screen.run_practice", return_value=sample) as local_runner,
+              patch("rehearse_coordinator_screen.run_codex_practice", return_value=sample) as codex_runner):
+            run, unused = (codex_runner, local_runner) if codex_replay else (local_runner, codex_runner)
+            _show_window(codex_replay=codex_replay)
             root.mainloop.assert_called_once()
             run.assert_not_called()
-            second = widgets.Radiobutton.call_args_list[1].kwargs
-            second["variable"].set(second["value"])
-            second["command"]()
+            self.assertEqual(widgets.Radiobutton.call_count, 1 if codex_replay else 2)
+            choice = widgets.Radiobutton.call_args_list[-1].kwargs
+            choice["variable"].set(choice["value"])
+            choice["command"]()
             run.assert_not_called()
             click = widgets.Button.call_args.kwargs["command"]
             status_labels = [call.kwargs["textvariable"] for call in widgets.Label.call_args_list
@@ -98,7 +120,8 @@ class PracticeScreenTests(unittest.TestCase):
             click()
             self.assertEqual(indicator.get(), "Проба идёт…")
             click()
-            run.assert_called_once_with("D")
+            run.assert_called_once_with(task)
+            unused.assert_not_called()
             widgets.Button.return_value.state.assert_called_once_with(["disabled"])
             close = root.protocol.call_args.args[1]
             close()
@@ -112,7 +135,8 @@ class PracticeScreenTests(unittest.TestCase):
                    if "textvariable" in call.kwargs]
         self.assertIn("Учебный результат", visible)
         self.assertIn("Дальше: проверить", visible)
-        self.assertTrue(any("D-1" in value and "20 из 70" in value for value in visible))
+        markers = ("не подключён", "120 × 3") if codex_replay else ("D-1", "20 из 70")
+        self.assertTrue(any(all(marker in value for marker in markers) for value in visible))
 
     def test_bad_selection_never_starts_subprocess_or_consumes_the_session(self):
         session = PracticeSession()

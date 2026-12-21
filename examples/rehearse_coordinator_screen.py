@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
 
+from rehearse_codex_receipt import EXAMPLE_REQUEST, replay
 from rehearse_coordinator_restart import (
     SIMULATION_BUDGET_LIMIT,
     Fixture,
@@ -139,12 +141,33 @@ def run_practice(task: str) -> Outcome:
     )
 
 
-def _show_window() -> None:
+def codex_preview() -> Preview:
+    return Preview(
+        "Учебный проект", "Вычислить 120 × 3", "Имитация ответа. Настоящий Codex не подключён.",
+        EXAMPLE_REQUEST, "Расходов нет: ничего не отправляется и не запускается во внешнем сервисе.",
+    )
+
+
+def run_codex_practice(task: str) -> Outcome:
+    if task != "A":
+        raise ValueError("Для этой пробы доступна одна учебная задача.")
+    receipt = replay("completed")
+    if receipt.status != "result_received" or receipt.text is None:
+        return _UNKNOWN
+    return Outcome(
+        "result_received",
+        "Учебный ответ получен. Результат ещё не проверен.",
+        "Настоящий Codex не запускался. Для другой пробы открой окно заново.",
+        sample=receipt.text,
+    )
+
+
+def _show_window(*, codex_replay: bool = False) -> None:
     import tkinter as tk
     from tkinter import ttk
 
     root = tk.Tk()
-    root.title("Project Controller · Учебная проба")
+    root.title("Project Controller · Имитация ответа Codex" if codex_replay else "Project Controller · Учебная проба")
     root.minsize(500, 485)
     root.columnconfigure(0, weight=1)
     screen = ttk.Frame(root, padding=22)
@@ -156,11 +179,14 @@ def _show_window() -> None:
     plan_text = tk.StringVar()
     run_status = tk.StringVar(value="Готово к запуску")
     message = tk.StringVar(value="Проба не запущена.")
-    next_step = tk.StringVar(value="Выбери задачу и посмотри, что получит помощник.")
+    next_step = tk.StringVar(value="Посмотри, что входит в учебную пробу." if codex_replay else
+                             "Выбери задачу и посмотри, что получит помощник.")
     results: SimpleQueue[Outcome] = SimpleQueue()
+    runner = run_codex_practice if codex_replay else run_practice
+    titles = {"A": codex_preview().title} if codex_replay else _TITLES
 
     def update_preview() -> None:
-        p = preview_task(selection.get())
+        p = codex_preview() if codex_replay else preview_task(selection.get())
         plan_text.set(f"Получатель: {p.recipient}\n\nДанные: {p.data}\n\nБюджет: {p.budget}")
 
     def poll() -> None:
@@ -176,7 +202,7 @@ def _show_window() -> None:
         next_step.set(result.next_step)
 
     def simulate(task: str) -> None:
-        results.put(run_practice(task))
+        results.put(runner(task))
 
     def start() -> None:
         task = session.start(selection.get())
@@ -200,7 +226,7 @@ def _show_window() -> None:
     ttk.Label(screen, text="2. Выбери задачу").grid(sticky="w")
     choices = [
         ttk.Radiobutton(screen, value=task, variable=selection, text=title, command=update_preview)
-        for task, title in _TITLES.items()
+        for task, title in titles.items()
     ]
     for choice in choices:
         choice.grid(sticky="w", padx=12)
@@ -228,5 +254,11 @@ def _show_window() -> None:
     root.mainloop()
 
 
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--codex-replay", action="store_true", help="show a synthetic Codex reply without connecting")
+    _show_window(codex_replay=parser.parse_args(argv).codex_replay)
+
+
 if __name__ == "__main__":
-    _show_window()
+    main()
