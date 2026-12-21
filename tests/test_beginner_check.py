@@ -1,13 +1,21 @@
 """Public URL and beginner result contract; no test contacts GitHub."""
 
+import json
 import unittest
-from unittest.mock import Mock, call
+from functools import partial
+from unittest.mock import Mock, call, patch
 from urllib.error import URLError
 
 from test_github import HEAD, OTHER_HEAD, pull_request, workflow
+from test_plan_local import run_cli
 
 from project_controller.beginner_check import CheckView, check
-from project_controller.github import GitHubError, GitHubTimeout, RateLimited
+from project_controller.github import (
+    GitHubError,
+    GitHubTimeout,
+    RateLimited,
+    pull_request_status,
+)
 
 REPO = "example/project"
 API = f"repos/{REPO}"
@@ -32,6 +40,56 @@ def push(**kwargs):
 
 
 class BeginnerCheckTests(unittest.TestCase):
+    def inspect_both(self, observations):
+        screen_read = Mock(side_effect=[repository(), *observations])
+        terminal_read = Mock(side_effect=observations)
+        view = check(f"https://github.com/{REPO}/pull/7", read=screen_read)
+        with patch("project_controller.__main__.pull_request_status",
+                   partial(pull_request_status, read=terminal_read)):
+            cli = run_cli(REPO, "7", "--next-action")
+        # The window adds a public-repository preflight; PR evidence afterwards is identical.
+        self.assertEqual(screen_read.call_args_list, [call(API), *terminal_read.call_args_list])
+        return view, cli
+
+    def test_one_shot_window_and_cli_agree_on_supported_pr_evidence(self):
+        for observed, summary, title, action, exit_code in (
+            (runs(workflow()), "passed", "Видимые проверки прошли", "continue_review", 0),
+            (runs(workflow(conclusion="failure")), "failed", "Есть ошибки в проверках", "inspect_run", 0),
+            (runs(workflow(status="queued", conclusion=None)), "pending", "Проверки ещё идут", "wait_for_run", 0),
+            (runs(), "no_runs", "Запуски проверок не найдены", "check_trigger", 0),
+            (runs(workflow(conclusion="skipped")), "inconclusive", "Результат неясен", "inspect_outcome", 0),
+            (runs(workflow(), dict(workflow(11, conclusion="failure"), pull_requests=[])),
+             "passed", "Привязка проверок не подтверждена", "recheck", 3),
+        ):
+            with self.subTest(title=title):
+                view, (code, out, error) = self.inspect_both([(pull_request(), False), observed,
+                                                             (pull_request(), False)])
+                self.assertEqual((view.title, code, error), (title, exit_code, ""))
+                report = json.loads(out)
+                self.assertEqual((report["repository"], report["pull_request"], report["head_sha"]),
+                                 (REPO, 7, HEAD))
+                self.assertIn(f"Коммит: {HEAD}", view.details)
+                self.assertEqual((report["summary"], report["next_action"]["kind"]), (summary, action))
+                if exit_code == 3:
+                    self.assertEqual(report["pr_link_uncertainty"]["ambiguous_runs"], 1)
+                    self.assertIn("неясной привязкой: 1", view.details)
+                elif summary == "passed":
+                    self.assertIn("не подтверждает", view.message)
+                    self.assertIn("does not establish merge readiness", report["next_action"]["message"])
+
+    def test_window_and_cli_withhold_pass_on_rate_limit_or_head_change(self):
+        success = (pull_request(), False), runs(workflow())
+        for end, title, detail in (
+            (RateLimited({}), "GitHub ограничил запросы", "rate limit"),
+            ((pull_request(OTHER_HEAD), False), "Не удалось проверить", "changed"),
+        ):
+            with self.subTest(title=title):
+                view, (code, out, error) = self.inspect_both([*success, end])
+                self.assertEqual((view.title, code, out), (title, 1, ""))
+                self.assertNotIn(HEAD, view.details)
+                self.assertNotIn(OTHER_HEAD, view.details)
+                self.assertIn(detail, error)
+
     def test_invalid_urls_never_touch_the_reader(self):
         for url in (
             "https://evil.example/owner/repo", "http://github.com/example/project",
