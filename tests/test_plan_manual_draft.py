@@ -110,6 +110,32 @@ class PlanManualDraftTests(unittest.TestCase):
                 self.assertEqual((report["reason"], report["draft"]), ("unsafe_copy_content", None))
                 self.assertNotIn("DO-NOT-COPY", out)
 
+    def test_same_task_in_another_project_or_revised_scope_requires_a_new_pin(self):
+        source = fixture()
+        other = fixture() | {"project": "other"}
+        revision = self.rows(source)["A"]["input_revision"]
+        foreign_revision = self.rows(other)["A"]["input_revision"]
+        self.assertNotEqual(revision, foreign_revision)
+        for document, old_pin in ((other, revision), (source, foreign_revision)):
+            report, _ = self.draft(document, revision=old_pin, code=4)
+            self.assertEqual((report["status"], report["reason"], report["draft"], report["authorization"]),
+                             ("not_prepared", "input_revision_mismatch", None, "not_evaluated"))
+
+        updated = fixture()
+        updated["tasks"][0]["scope"] = ["src/only.py"]
+        updated["tasks"][0]["constraints"] = ["Do not edit other files."]
+        refused, text = self.draft(updated, revision=revision, code=4)
+        self.assertEqual((refused["reason"], refused["draft"]), ("input_revision_mismatch", None))
+        self.assertNotIn("src/only.py", text)
+        current_pin = self.rows(updated)["A"]["input_revision"]
+        self.assertNotEqual(revision, current_pin)
+        ready, _ = self.draft(updated, revision=current_pin)
+        self.assertEqual((ready["status"], ready["authorization"]), ("prepared", "not_evaluated"))
+        self.assertEqual({key: ready["draft"][key] for key in ("project", "id", "input_revision", "scope",
+                                                              "constraints")},
+                         {"project": "demo", "id": "A", "input_revision": current_pin,
+                          "scope": ["src/only.py"], "constraints": ["Do not edit other files."]})
+
     def test_actual_serialized_draft_has_an_inclusive_8192_byte_boundary(self):
         document = fixture()
         first = document["tasks"][0]
