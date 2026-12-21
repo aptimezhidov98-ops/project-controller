@@ -45,6 +45,26 @@ class GitProcessTests(unittest.TestCase):
                 with self.subTest(expected=expected):
                     self.assert_aborted(Path(directory), expected, script, bound)
 
+    def test_batch_input_preserves_the_output_cap_and_reaps_the_child(self):
+        create = subprocess.Popen
+        children = []
+        script = ("import sys,time; assert sys.stdin.buffer.read() == b'a\\n'; "
+                  "print('x' * 128, flush=True); time.sleep(20)")
+
+        def spawn(command, **options):
+            self.assertEqual(command[-2:], ["cat-file", "--batch-check"])
+            child = create([sys.executable, "-B", "-c", script], **options)
+            children.append(child)
+            return child
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("project_controller.git_change_inventory.subprocess.Popen", side_effect=spawn),
+              self.assertRaisesRegex(InventoryError, "exceeds")):
+            _run_git(sys.executable, Path(directory), ("cat-file", "--batch-check"), 16,
+                     monotonic() + 5, input_data=b"a\n")
+        child, = children
+        self.assertIsNotNone(child.poll())
+
 
 @unittest.skipUnless(GIT, "Git is required for native argument round-trip")
 class GitLiteralArgumentTests(unittest.TestCase):
