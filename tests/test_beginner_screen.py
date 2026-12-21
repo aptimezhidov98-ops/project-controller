@@ -154,6 +154,14 @@ class BeginnerScreenTests(unittest.TestCase):
         view.title.set.assert_called_once_with("Подключение истекло")
         view.check_button.configure.assert_called_with(state="normal")
 
+    def test_connection_button_is_separate_and_only_opens_on_click(self):
+        tk, ttk, opener = Mock(), Mock(), Mock()
+        view = _build_window(tk, ttk, sign_in_enabled=False, codex_opener=opener)
+        opener.assert_not_called()
+        call, = [c for c in ttk.Button.call_args_list if c.kwargs["text"] == "Проверить связь с Codex"]
+        call.kwargs["command"]()
+        opener.assert_called_once_with(view.root)
+
     def test_authentication_checker_captures_token_when_check_begins(self):
         tk, ttk = Mock(), Mock()
         view = _build_window(tk, ttk, sign_in_enabled=True)

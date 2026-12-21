@@ -1,0 +1,131 @@
+"""No test starts Codex; only fixed subprocess arguments and a tiny Python child."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock, patch
+
+from project_controller.codex_connection_probe import PROBE_REQUEST, ProbeOutput
+from project_controller.codex_probe_transport import (
+    WindowsProbeTransport,
+    bounded_output,
+    subscription_environment,
+)
+
+
+class ProbeTransportTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.binary = self.root / "codex.exe"
+        self.launch = Mock(return_value=ProbeOutput(b"Logged in using ChatGPT\r\n", 0))
+        self.transport = WindowsProbeTransport(self.binary, self.root, self.root, runner=self.launch)
+
+    def test_environment_clears_provider_and_key_overrides(self):
+        env = subscription_environment(self.root, {
+            "Path": "test", "oPeNaI_ApI_kEy": "no", "CODEX_HOME": "no",
+            "AZURE_OPENAI_API_KEY": "no", "OPENAI_BASE_URL": "no",
+        })
+        self.assertEqual(env, {"Path": "test", "CODEX_HOME": str(self.root)})
+
+    def test_only_exact_chatgpt_auth_is_accepted(self):
+        self.assertTrue(self.transport.uses_subscription())
+        args = self.launch.call_args.args[0]
+        self.assertEqual(args[0], str(self.binary))
+        self.assertEqual(args[-2:], ["login", "status"])
+        for data, code in ((b"API key configured", 0), (b"Logged in using ChatGPT", 1),
+                           (b"Not Logged in using ChatGPT", 0)):
+            self.launch.return_value = ProbeOutput(data, code)
+            self.assertFalse(self.transport.uses_subscription())
+
+    def test_subscription_policy_and_store_are_fixed_for_both_invocations(self):
+        self.transport.uses_subscription()
+        self.transport.submit(PROBE_REQUEST)
+        login, execute = self.launch.call_args_list
+        for invocation in (login, execute):
+            self.assertIn('forced_login_method="chatgpt"', invocation.args[0])
+            self.assertIn('cli_auth_credentials_store="file"', invocation.args[0])
+            self.assertEqual(invocation.kwargs["env"]["CODEX_HOME"], str(self.root))
+
+    def test_digest_and_uses_are_inside_same_executable_lock(self):
+        phases = []
+
+        @contextmanager
+        def lock(_path):
+            phases.append("acquired")
+            yield
+            phases.append("released")
+
+        def validation(path):
+            self.assertEqual(path, self.binary)
+            phases.append("validated")
+            return True
+
+        with (
+            patch("project_controller.codex_probe_transport.lock_executable_path", lock),
+            patch("project_controller.codex_probe_transport._known_binary", validation),
+            self.transport.verified() as verified,
+        ):
+            self.assertTrue(verified)
+            self.transport.uses_subscription()
+            self.transport.submit(PROBE_REQUEST)
+            phases.append("used")
+        self.assertEqual(phases, ["acquired", "validated", "used", "released"])
+
+    def test_login_starts_authentication_without_dispatch_or_credential_parameters(self):
+        self.launch.side_effect = [ProbeOutput(b"", 0), ProbeOutput(b"Logged in using ChatGPT\n", 0)]
+        self.assertTrue(self.transport.sign_in())
+        login, status = self.launch.call_args_list
+        self.assertEqual(login.args[0][-1:], ["login"])
+        self.assertEqual(status.args[0][-2:], ["login", "status"])
+        for invocation in (login, status):
+            self.assertIn('forced_login_method="chatgpt"', invocation.args[0])
+            self.assertNotIn("exec", invocation.args[0])
+            self.assertEqual(invocation.kwargs["env"]["CODEX_HOME"], str(self.root))
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_submit_fixes_sandbox_prompt_and_stream_format(self):
+        self.transport.submit(PROBE_REQUEST)
+        args = self.launch.call_args.args[0]
+        self.assertEqual(args[0], str(self.binary))
+        self.assertEqual(args[-1], PROBE_REQUEST)
+        self.assertIn("--json", args)
+        self.assertIn("--ephemeral", args)
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", args)
+        self.assertFalse(self.launch.call_args.kwargs["merge_error"])
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_never_passes_arbitrary_prompt_to_process(self):
+        with self.assertRaises(ValueError):
+            self.transport.submit("read a local file")
+        self.launch.assert_not_called()
+
+    def test_bounded_process_captures_success_and_refuses_overflow(self):
+        with patch.dict(os.environ, {}, clear=False):
+            env = dict(os.environ)
+        command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'12345')"]
+        self.assertEqual(bounded_output(command, cwd=self.root, env=env, limit=5, timeout=5),
+                         ProbeOutput(b"12345", 0))
+        with self.assertRaises(OSError):
+            bounded_output(command, cwd=self.root, env=env, limit=4, timeout=5)
+
+    def test_cancelled_check_does_not_start_a_subprocess(self):
+        stop = Event()
+        stop.set()
+        with (patch("project_controller.codex_probe_transport.subprocess.Popen") as popen,
+              self.assertRaises(OSError)):
+            bounded_output([sys.executable], cwd=self.root, env=dict(os.environ),
+                           limit=32, timeout=1, cancel=stop)
+        popen.assert_not_called()
+
+    def test_bounded_process_stops_on_timeout(self):
+        command = [sys.executable, "-c", "import time; time.sleep(20)"]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            bounded_output(command, cwd=self.root, env=dict(os.environ), limit=32, timeout=0.1)
