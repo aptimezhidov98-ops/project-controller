@@ -5,11 +5,15 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 from test_plan_local import run_cli
+
+from project_controller.history_lock import history_lock
 
 REV = "a" * 64
 OTHER_REV = "b" * 64
@@ -186,6 +190,52 @@ with patch("project_controller.claim.os.replace", side_effect=publish_then_stop)
                 out, err = process.communicate(timeout=10)
                 self.assertEqual((process.returncode, err), (0, b""))
                 self.assertEqual(json.loads(out)["status"], "reserved")
+        self.assertEqual(set(json.loads(self.state.read_bytes())["claims"]), {"A", "B"})
+
+    def test_concurrent_claim_waits_for_a_slow_cooperating_writer(self):
+        self.claim("reserved")
+        marker = self.directory / "contender-ready"
+        worker = """
+import sys
+from pathlib import Path
+
+from project_controller import claim, history_lock
+
+marker = Path(sys.argv[1])
+lock = history_lock._lock
+signalled = False
+
+
+def signal_after_refusal(fd):
+    global signalled
+    try:
+        lock(fd)
+    except OSError:
+        if not signalled:
+            marker.touch()
+            signalled = True
+        raise
+
+
+history_lock._lock = signal_after_refusal
+raise SystemExit(claim.claim_command(sys.argv[2:]))
+"""
+        command = [sys.executable, "-B", "-c", worker, str(marker), *args(self.directory, task="B")[1:]]
+        with ExitStack() as processes:
+            with history_lock(self.state, create_parents=False):
+                contender = processes.enter_context(subprocess.Popen(
+                    command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ))
+                deadline = time.monotonic() + 8
+                while not marker.exists() and contender.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists(), "Contender did not observe the held lock.")
+                # Longer than the history default, shorter than the claim budget.
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    contender.communicate(timeout=0.5)
+            out, err = contender.communicate(timeout=10)
+        self.assertEqual((contender.returncode, err), (0, b""))
+        self.assertEqual(json.loads(out)["status"], "reserved")
         self.assertEqual(set(json.loads(self.state.read_bytes())["claims"]), {"A", "B"})
 
     def test_close_moves_exact_identity_and_prevents_reuse_or_late_release(self):

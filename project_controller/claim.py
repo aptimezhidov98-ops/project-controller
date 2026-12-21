@@ -21,6 +21,7 @@ _STATE_NAME = "claims-v1.json"
 _TEMP_PREFIX = ".claims-v1-"
 _MAX_BYTES = 256 * 1024
 _MAX_RECORDS = 1024
+_CLAIM_WRITE_LOCK_TIMEOUT = 2.0
 
 
 def _is_reparse_point(info):
@@ -184,8 +185,9 @@ def _transition(claims, closed, task_id, reservation, *, closing):
 def _change_claim(path, task_id, reservation, *, closing, worktree=None):
     _check_lock_path(path)
     # Derive the lock from the fixed filename in a resolved project directory.
-    # It covers the whole read/decide/publish sequence, including first use.
-    with history_lock(path, create_parents=False):
+    # It covers read/decide/flush/publish, including first use. A cooperating
+    # writer can hold the slot longer than the history snapshot default.
+    with history_lock(path, timeout=_CLAIM_WRITE_LOCK_TIMEOUT, create_parents=False):
         guarded = worktree is not None
         claims, closed = _read_claims(path, guarded=guarded)
         if guarded:
