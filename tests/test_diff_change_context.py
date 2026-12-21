@@ -1,5 +1,6 @@
 """Public CLI cases for a short local code-change brief."""
 
+import json
 import os
 import unittest
 
@@ -100,6 +101,36 @@ class DiffChangeContextTests(unittest.TestCase):
         self.assertNotIn("secret_fixture", brief)
         self.assertIn("[name omitted]", brief)
         self.assertIn("added", brief)
+
+    def test_local_detail_recovers_omitted_coordinates_but_not_ambiguous_names(self):
+        target = "pkg/z_target.py"
+        ambiguous = "pkg/z_duplicate.py"
+        self.repo.put(target, "def найти():\r\n    return 1\r\n".encode())
+        self.repo.put(ambiguous, b"def repeated(): pass\n")
+        base = self.repo.commit()
+        for i in range(90):
+            self.repo.put(f"pkg/a_{i:03}.py", b"def long_context_entry(): pass\n")
+        self.repo.put(target, "\r\ndef найти():\r\n    return 2\r\n".encode())
+        self.repo.put(ambiguous, b"def repeated(): return 1\ndef repeated(): return 2\n")
+        result = self.repo.commit()
+        self.repo.put(target, b"def uncommitted(): pass\n")
+        brief = self.brief(base, result)
+        self.assertIn("Omitted detail lines:", brief)
+        self.assertNotIn(target, brief)
+        self.assertNotIn(ambiguous, brief)
+
+        detailed = self.repo.call(base, result, "--compare-complexity")
+        self.assertEqual((detailed.returncode, detailed.stderr), (0, b""))
+        detail = json.loads(detailed.stdout)
+        self.assertEqual((detail["base_commit"], detail["result_commit"], detail["authorization"]),
+                         (base, result, "not_evaluated"))
+        self.assertEqual(detail["complexity"]["status"], "partial")
+        files = {row["path"]: row for row in detail["complexity"]["files"]}
+        observed, = files[target]["functions"]
+        self.assertEqual((observed["name"], observed["before_line"], observed["after_line"]), ("найти", 1, 2))
+        self.assertEqual((files[ambiguous]["reason"], files[ambiguous]["functions"]),
+                         ("ambiguous_function_name", []))
+        self.assertNotIn(b"uncommitted", detailed.stdout)
 
     @unittest.skipIf(os.name == "nt", "Line breaks are not legal in Windows path components")
     def test_control_characters_cannot_inject_lines(self):
