@@ -270,12 +270,12 @@ def inspect_private_claim(directory: str, task: str, revision: str, attempt: str
 
 @contextmanager
 def locked_private_claim(directory: str, task: str, revision: str, attempt: str, *,
-                         worktree: str | None = None) -> Iterator[ClaimObservation]:
+                         timeout: float, worktree: str | None = None) -> Iterator[ClaimObservation]:
     """Hold the same lock as reservation/closure while a consumer records evidence."""
     root, before = _private_registry(directory, task, revision, attempt, guarded=worktree is not None)
     path = root / _STATE_NAME
     _check_lock_path(path)
-    with history_lock(path, create_parents=False):
+    with history_lock(path, timeout=timeout, create_parents=False):
         if not os.path.samestat(before, root.stat()) or not os.path.samefile(directory, root):
             raise ValueError("Claim directory changed while acquiring the lock.")
         yield _observe_claim(root, before, task, revision, attempt, worktree)

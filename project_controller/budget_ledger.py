@@ -13,6 +13,7 @@ from .claim_worktree import Worktree
 from .local_file import validate_local_path
 
 _FILENAME = "budget-reservations-v1.sqlite3"
+_LEDGER_BUSY_TIMEOUT = 2.0
 MAX_BUDGET_UNITS = 2 ** 63 - 1
 _BUDGETS = """CREATE TABLE budgets (
     kind TEXT NOT NULL, project TEXT NOT NULL, label TEXT NOT NULL,
@@ -316,8 +317,10 @@ def reserve_locally(directory: str, request: Reservation, *, binding: ClaimBindi
         return _report("conflict", "reservation_binding_conflict")
     lock = (nullcontext(None) if binding is None else
             locked_private_claim(binding.directory, request.task, binding.revision, request.attempt,
-                                 worktree=binding.worktree))
+                                 timeout=_LEDGER_BUSY_TIMEOUT, worktree=binding.worktree))
     # Global order: claim registry, then budget SQLite. No path takes the reverse order.
+    # This lock can cover a budget transaction; use its bounded wait, not the
+    # shorter default of a standalone registry update.
     with lock as observed:
         return _reserve(path, request, binding, observed, returning=returning)
 
@@ -334,7 +337,8 @@ def _reserve(path: Path, request: Reservation, binding: ClaimBinding | None,
         if blocked:
             return _report("insufficient", "insufficient_balance", blocked=blocked, remaining=initial)
     location = path.as_uri() + "?mode=rw" if returning else path
-    with closing(sqlite3.connect(location, uri=returning, timeout=2, isolation_level=None)) as db:
+    with closing(sqlite3.connect(location, uri=returning, timeout=_LEDGER_BUSY_TIMEOUT,
+                                 isolation_level=None)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
             raise ValueError("Unsupported budget ledger journal mode.")
