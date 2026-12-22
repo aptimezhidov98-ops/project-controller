@@ -105,8 +105,10 @@ def _collect(
     if len(data) > limit:
         raise OSError("Response exceeded the local limit.")
     while True:
+        # The overall deadline must escape this loop; only a wait slice can be retried.
+        wait_timeout = _wait_slice(cancel, args, deadline, timeout)
         try:
-            return ProbeOutput(data, process.wait(timeout=_wait_slice(cancel, args, deadline, timeout)))
+            return ProbeOutput(data, process.wait(timeout=wait_timeout))
         except subprocess.TimeoutExpired:
             continue
 

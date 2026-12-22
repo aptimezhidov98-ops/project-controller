@@ -6,6 +6,7 @@ import sys
 import unittest
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 from queue import Queue
 from threading import Event
 from unittest.mock import Mock, patch
@@ -155,6 +156,46 @@ class ProbeTransportTests(unittest.TestCase):
             bounded_output([sys.executable], cwd=self.root, env=dict(os.environ),
                            limit=32, timeout=1, cancel=stop)
         popen.assert_not_called()
+
+    def test_closed_stdout_does_not_allow_wait_to_swallow_deadline(self):
+        expired = subprocess.TimeoutExpired("fixture", 1)
+        child = Mock(stdout=BytesIO(b"ok"))
+        child.poll.return_value = None
+        child.wait.side_effect = [expired, 0]
+        with (patch("project_controller.codex_probe_transport.subprocess.Popen", return_value=child),
+              patch("project_controller.codex_probe_transport._wait_slice",
+                    side_effect=[1, 1, expired, AssertionError("deadline was swallowed")]),
+              self.assertRaises(subprocess.TimeoutExpired)):
+            bounded_output([sys.executable], cwd=self.root, env={}, limit=32, timeout=1)
+        child.kill.assert_called_once()
+        self.assertEqual(child.wait.call_count, 2)
+
+    def test_real_child_closing_its_stdout_is_still_killed_and_reaped(self):
+        # The outside timeout keeps this regression finite even if the inner
+        # deadline is accidentally swallowed again. No Codex or network.
+        script = """import os, subprocess, sys
+from pathlib import Path
+from unittest.mock import patch
+from project_controller.codex_probe_transport import bounded_output
+children = []
+popen = subprocess.Popen
+def capture(*args, **kwargs):
+    child = popen(*args, **kwargs)
+    children.append(child)
+    return child
+with patch('project_controller.codex_probe_transport.subprocess.Popen', side_effect=capture):
+    try:
+        bounded_output([sys.executable, '-c', 'import os,time; os.close(1); time.sleep(3)'],
+                       cwd=Path(sys.argv[1]), env=dict(os.environ), limit=32, timeout=0.5)
+    except subprocess.TimeoutExpired:
+        assert len(children) == 1 and children[0].poll() is not None
+    else:
+        raise AssertionError('missing deadline')
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(self.root)],
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                                timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bounded_process_stops_on_timeout(self):
         command = [sys.executable, "-c", "import time; time.sleep(20)"]

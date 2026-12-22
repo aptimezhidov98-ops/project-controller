@@ -1,5 +1,9 @@
 """Acceptance checks for the standalone, offline beginner rehearsal."""
 
+import io
+import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -34,6 +38,16 @@ class PracticeScreenTests(unittest.TestCase):
         self.assertIn("45 из 70", first.budget)
         self.assertIn("20 из 70", second.budget)
         self.assertIn("Реальная оплата: 0", first.budget)
+
+    def test_headless_description_does_not_create_a_project_or_launch_a_process(self):
+        with (patch("rehearse_coordinator_screen.tempfile.TemporaryDirectory",
+                    side_effect=AssertionError("created project")),
+              patch("rehearse_coordinator_screen._command", side_effect=AssertionError("launched process")),
+              patch("sys.stdout", new_callable=io.StringIO) as stdout):
+            main(["--describe"])
+        self.assertEqual(json.loads(stdout.getvalue())["tasks"], [
+            {"task": "A", "units": 45, "limit": 70}, {"task": "D", "units": 20, "limit": 70},
+        ])
 
     def test_exact_offline_coordinator_produces_a_result_but_does_not_review(self):
         for task in ("A", "D"):
@@ -167,3 +181,104 @@ class PracticeScreenTests(unittest.TestCase):
         self.assertEqual(result.status, "unknown")
         self.assertIn("не подтверждён", result.message)
         self.assertEqual(commands.call_count, 2)
+
+
+# Run the real fixed fixture operation, then damage only its returned bytes.
+# This works against either subprocess.run or the bounded Popen transport.
+_DAMAGE_RECEIPT = """import json, subprocess, sys
+mode, *argv = sys.argv[1:]
+reply = subprocess.run(argv, capture_output=True, check=False, timeout=25)
+data = reply.stdout
+if reply.returncode == 0:
+    if mode == 'duplicate':
+        data = b'{"status":"unknown",' + data.lstrip()[1:]
+    elif mode == 'oversized':
+        data += b' ' * 100000
+    elif mode == 'nan':
+        data = b'{"untrusted":NaN,' + data.lstrip()[1:]
+    elif mode == 'depth':
+        data = b'{"untrusted":' + b'[' * 32 + b'0' + b']' * 32 + b',' + data.lstrip()[1:]
+    elif mode == 'array':
+        data = b'[' + data.strip() + b']'
+    elif mode == 'wrong_task':
+        report = json.loads(data)
+        report['task'] = 'D'
+        data = json.dumps(report).encode()
+    elif mode == 'wrong_revision':
+        report = json.loads(data)
+        report['revision'] = '0' * 64
+        data = json.dumps(report).encode()
+sys.stdout.buffer.write(data)
+raise SystemExit(4 if mode == "nonzero" else reply.returncode)
+"""
+
+
+class NestedReceiptTests(unittest.TestCase):
+    def damage(self, phase, mode):
+        original = subprocess.Popen
+        operations = []
+        directories = []
+
+        def intercept(argv, *args, **kwargs):
+            pos = argv.index("--directory")
+            operation = argv[pos + 2]
+            operations.append(operation)
+            directories.append(Path(argv[pos + 1]))
+            if operation == phase:
+                argv = [sys.executable, "-E", "-s", "-B", "-c", _DAMAGE_RECEIPT, mode, *argv]
+            return original(argv, *args, **kwargs)
+
+        return patch("rehearse_coordinator_screen.subprocess.Popen", side_effect=intercept), operations, directories
+
+    def test_headless_run_does_not_republish_contradictory_or_unbounded_evidence(self):
+        for phase, mode in (("submit", "duplicate"), ("complete", "duplicate"),
+                            ("complete", "oversized"), ("complete", "nan"),
+                            ("complete", "depth"), ("complete", "array"),
+                            ("complete", "wrong_task"), ("complete", "wrong_revision"),
+                            ("complete", "nonzero")):
+            with self.subTest(phase=phase, mode=mode):
+                damaged, operations, directories = self.damage(phase, mode)
+                with damaged, patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    main(["--run", "A"])
+                report = json.loads(stdout.getvalue())
+                self.assertEqual(report["status"], "unknown")
+                self.assertEqual(report["sample"], "")
+                self.assertIsNone(report["revision"])
+                self.assertEqual(operations, ["init", "submit"] if phase == "submit" else
+                                 ["init", "submit", "complete"])
+                self.assertTrue(all(not directory.parent.exists() for directory in directories))
+
+    def test_standalone_runner_shares_the_strict_nested_boundary(self):
+        for mode in ("duplicate", "oversized", "nan"):
+            with self.subTest(mode=mode):
+                damaged, operations, directories = self.damage("complete", mode)
+                with damaged:
+                    result = run_practice("A")
+                self.assertEqual(result.status, "unknown")
+                self.assertEqual(result.sample, "")
+                self.assertEqual(operations, ["init", "submit", "complete"])
+                self.assertTrue(all(not directory.parent.exists() for directory in directories))
+
+    def test_standalone_nested_process_uses_only_offline_environment(self):
+        original = subprocess.Popen
+        calls = []
+
+        def observe(argv, *args, **kwargs):
+            calls.append((argv, kwargs))
+            return original(argv, *args, **kwargs)
+
+        secrets = {"OPENAI_API_KEY": "fixture-secret", "GH_TOKEN": "fixture-secret",
+                   "PYTHONPATH": "fixture-path", "CODEX_HOME": "fixture-profile",
+                   "PROJECT_CONTROLLER_GITHUB_CLIENT_ID": "fixture-client"}
+        with (patch.dict(os.environ, secrets),
+              patch("rehearse_coordinator_screen.subprocess.Popen", side_effect=observe)):
+            result = run_practice("A")
+        self.assertEqual(result.status, "result_received")
+        self.assertEqual(len(calls), 3)
+        for argv, kwargs in calls:
+            self.assertEqual(argv[1:4], ["-E", "-s", "-B"])
+            self.assertEqual(kwargs["cwd"], EXAMPLES.parent)
+            self.assertIn("env", kwargs)
+            self.assertTrue(set(secrets).isdisjoint(kwargs["env"]))
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)

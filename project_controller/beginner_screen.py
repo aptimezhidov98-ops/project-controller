@@ -1,4 +1,4 @@
-"""One read-only GitHub check per click, with a responsive Tk screen."""
+"""Default offline workspace and the separate read-only GitHub screen."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from .beginner_check import CheckView, check, parse_public_link
 from .beginner_signin import SignInController, SignInRequest
 from .device_signin import DeviceSignIn
 from .practice_launcher import practice_launcher
+from .workspace_screen import WorkspaceScreen
 
 if TYPE_CHECKING:
     import tkinter
@@ -112,6 +113,7 @@ class _SignInWidgets:
 @dataclass(frozen=True)
 class _Window:
     root: tkinter.Tk
+    workspace: widgets.Frame
     link: tkinter.StringVar
     entry: widgets.Entry
     paste_button: widgets.Button
@@ -159,17 +161,22 @@ def _build_sign_in_widgets(tk, ttk, frame) -> _SignInWidgets:
 
 def _build_window(
     tk, ttk, *, sign_in_enabled: bool, codex_opener: Callable[[tkinter.Tk], None] | None = None,
-    practice_opener: Callable[[tkinter.Tk], None] | None = None,
 ) -> _Window:
     root = tk.Tk()
     root.title(_PRODUCT)
-    root.minsize(430, 340)
-    root.geometry("570x465")
+    root.minsize(560, 420)
+    root.geometry("1040x620")
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
 
-    frame = ttk.Frame(root, padding=24)
-    frame.grid(row=0, column=0, sticky="nsew")
+    notebook = ttk.Notebook(root)
+    notebook.grid(row=0, column=0, sticky="nsew")
+    workspace = ttk.Frame(notebook, padding=16)
+    frame = ttk.Frame(notebook, padding=24)
+    notebook.add(workspace, text="Рабочее пространство")
+    notebook.add(frame, text="GitHub")
+    notebook.select(workspace)
+    notebook.enable_traversal()
     frame.columnconfigure(0, weight=1)
     frame.rowconfigure(8, weight=1)
     style = ttk.Style(root)
@@ -212,10 +219,7 @@ def _build_window(
     if codex_opener is not None:
         probe = ttk.Button(frame, text="Проверить связь с Codex", command=partial(codex_opener, root))
         probe.grid(row=10, column=0, sticky="w", pady=(8, 0))
-    if practice_opener is not None:
-        practice = ttk.Button(frame, text="Учебная проба без Codex", command=partial(practice_opener, root))
-        practice.grid(row=11, column=0, sticky="w", pady=(8, 0))
-    return _Window(root, link, entry, paste_button, button, title, message, details_button, details, sign_in)
+    return _Window(root, workspace, link, entry, paste_button, button, title, message, details_button, details, sign_in)
 
 
 class _ScreenController:
@@ -226,6 +230,7 @@ class _ScreenController:
         self._clipboard_error = clipboard_error
         self._check = ScreenRequest()
         self._codex_open = False
+        self.workspace: WorkspaceScreen | None = None
         self.auth: SignInController | None = (
             SignInController(partial(SignInRequest, partial(DeviceSignIn, client_id)),
                              self.later, view.sign_in.render, self.refresh)
@@ -243,7 +248,6 @@ class _ScreenController:
         view.check_button.configure(command=self.start)
         bind_paste(view.entry, self.paste, windows=windows)
         view.entry.bind("<Return>", self.start)
-        view.entry.focus_set()
 
     def later(self, callback: Callable[[], None]) -> None:
         self.view.root.after(100, callback)
@@ -327,6 +331,10 @@ class _ScreenController:
         if self.auth is not None:
             self.auth.clear()
         self._check.invalidate()
+        if self.workspace is not None and self.workspace.defer_close(self.close):
+            # Tk stays alive to reap the offline worker. No further UI actions or stale replies.
+            self.view.root.withdraw()
+            return
         self.view.root.destroy()
 
 
@@ -338,8 +346,9 @@ def _show_window(tk, ttk, *, client_id: str | None = None) -> None:
 
     windows = sys.platform == "win32"
     view = _build_window(tk, ttk, sign_in_enabled=bool(client_id),
-                         codex_opener=open_probe if windows else None, practice_opener=practice_launcher())
+                         codex_opener=open_probe if windows else None)
     controller = _ScreenController(view, tk.TclError, client_id)
+    controller.workspace = WorkspaceScreen(tk, ttk, view.workspace, practice_launcher())
     controller.bind(windows=windows)
     view.root.mainloop()
 

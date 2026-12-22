@@ -13,16 +13,24 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
 
-from rehearse_codex_receipt import EXAMPLE_REQUEST, replay
-from rehearse_coordinator_restart import (
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from rehearse_codex_receipt import EXAMPLE_REQUEST, replay  # noqa: E402
+from rehearse_coordinator_restart import (  # noqa: E402
     SIMULATION_BUDGET_LIMIT,
     Fixture,
     simulation_units,
 )
 
+from project_controller.codex_probe_transport import bounded_output  # noqa: E402
+from project_controller.json_input import decode_local_json  # noqa: E402
+from project_controller.practice_launcher import practice_environment  # noqa: E402
+
 _SCRIPT = Path(__file__).with_name("rehearse_coordinator_restart.py").resolve()
 _TITLES = {"A": "A · Проверить учебное изменение", "D": "D · Проверить независимый пример"}
 _REVISION = re.compile(r"[0-9a-f]{64}")
+_REPORT_LIMIT = 8192
 _SAFETY = "Только учебные данные. Без интернета, GitHub, нейросетей и оплаты."
 
 
@@ -44,6 +52,7 @@ class Outcome:
     attempt: str | None = None
     submissions: int | None = None
     sample: str = ""
+    revision: str | None = None
 
 
 _UNKNOWN = Outcome(
@@ -87,14 +96,15 @@ def preview_task(task: str) -> Preview:
 
 
 def _command(directory: Path, *args: str) -> dict[str, object]:
-    response = subprocess.run(
-        [sys.executable, "-B", str(_SCRIPT), "--directory", str(directory), *args],
-        cwd=_SCRIPT.parents[1], capture_output=True, check=False, encoding="utf-8", timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    response = bounded_output(
+        [sys.executable, "-E", "-s", "-B", str(_SCRIPT), "--directory", str(directory), *args],
+        cwd=_SCRIPT.parents[1], env=practice_environment(), limit=_REPORT_LIMIT, timeout=30,
     )
-    if response.returncode != 0:
+    if response.exit_code != 0 or len(response.data) > _REPORT_LIMIT:
         return {}
-    report = json.loads(response.stdout)
+    # The fixture report has only a flat object and its observed_facts object.
+    # Reject contradictions before projecting any fields into the UI receipt.
+    report = decode_local_json(response.data, max_depth=2)
     if not isinstance(report, dict) or report.get("authorization") != "not_evaluated":
         return {}
     return report
@@ -129,15 +139,15 @@ def run_practice(task: str) -> Outcome:
                 return _UNKNOWN
             with Fixture(directory).candidate(task).open("rb") as stream:
                 sample = stream.read(129).decode("utf-8").rstrip("\n")
-            if not sample or len(sample.encode("utf-8")) > 128 or not sample.isprintable():
+            if sample != f"import decimal  # fixture {task}":
                 return _UNKNOWN
-    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return _UNKNOWN
     return Outcome(
         "result_received",
         f"Учебный помощник принял поручение {task}-1 один раз и вернул результат. Результат ещё не проверен.",
         "В этой пробе ревью не выполняется. Для другой пробы открой окно заново.",
-        task, f"{task}-1", 1, sample,
+        task, f"{task}-1", 1, sample, str(result["revision"]),
     )
 
 
@@ -256,8 +266,22 @@ def _show_window(*, codex_replay: bool = False) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--codex-replay", action="store_true", help="show a synthetic Codex reply without connecting")
-    _show_window(codex_replay=parser.parse_args(argv).codex_replay)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--codex-replay", action="store_true", help="show a synthetic Codex reply without connecting")
+    mode.add_argument("--describe", action="store_true", help="describe the fixed tasks without launching them")
+    mode.add_argument("--run", choices=tuple(_TITLES), help="run one fixed offline practice without a window")
+    args = parser.parse_args(argv)
+    if args.describe:
+        print(json.dumps({"schema_version": 1, "tasks": [
+            {"task": task, "units": simulation_units(task), "limit": SIMULATION_BUDGET_LIMIT} for task in _TITLES
+        ]}))
+    elif args.run:
+        outcome = run_practice(args.run)
+        print(json.dumps({"schema_version": 1, "authorization": "not_evaluated", "status": outcome.status,
+                          "task": outcome.task, "attempt": outcome.attempt, "submissions": outcome.submissions,
+                          "revision": outcome.revision, "sample": outcome.sample}))
+    else:
+        _show_window(codex_replay=args.codex_replay)
 
 
 if __name__ == "__main__":

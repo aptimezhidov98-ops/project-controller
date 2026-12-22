@@ -163,15 +163,37 @@ class BeginnerScreenTests(unittest.TestCase):
         call.kwargs["command"]()
         opener.assert_called_once_with(view.root)
 
-    def test_practice_button_opens_only_on_click_and_is_separate_from_codex(self):
+    def test_main_window_selects_workspace_and_preserves_a_separate_github_tab(self):
         tk, ttk, opener = Mock(TclError=RuntimeError), Mock(), Mock()
-        with patch("project_controller.beginner_screen.practice_launcher", return_value=opener):
+        with (patch("project_controller.beginner_screen.practice_launcher", return_value=opener),
+              patch("project_controller.beginner_screen.WorkspaceScreen") as workspace):
             _show_window(tk, ttk)
+        tk.Tk.assert_called_once()
+        notebook = ttk.Notebook.return_value
+        self.assertEqual([call.kwargs["text"] for call in notebook.add.call_args_list],
+                         ["Рабочее пространство", "GitHub"])
+        first = notebook.add.call_args_list[0].args[0]
+        notebook.select.assert_called_once_with(first)
+        self.assertIs(workspace.call_args.args[2], first)
         opener.assert_not_called()
-        buttons = {c.kwargs["text"]: c.kwargs for c in ttk.Button.call_args_list}
-        self.assertIn("Учебная проба без Codex", buttons)
-        buttons["Учебная проба без Codex"]["command"]()
-        opener.assert_called_once_with(tk.Tk.return_value)
+        buttons = {c.kwargs["text"] for c in ttk.Button.call_args_list if "text" in c.kwargs}
+        self.assertIn("Вставить ссылку", buttons)
+        self.assertIn("Проверить сборку", buttons)
+        self.assertNotIn("Учебная проба без Codex", buttons)
+
+    def test_closing_workspace_while_pending_immediately_forgets_github_auth(self):
+        tk, ttk = Mock(), Mock()
+        view = _build_window(tk, ttk, sign_in_enabled=True)
+        controller = _ScreenController(view, RuntimeError, "test-client")
+        controller.auth = Mock()
+        controller.workspace = Mock()
+        controller.workspace.defer_close.return_value = True
+        controller._check = Mock()
+        controller.close()
+        controller.auth.clear.assert_called_once()
+        controller._check.invalidate.assert_called_once()
+        view.root.withdraw.assert_called_once()
+        view.root.destroy.assert_not_called()
 
     def test_authentication_checker_captures_token_when_check_begins(self):
         tk, ttk = Mock(), Mock()
