@@ -31,6 +31,7 @@ from .quality import quality_command
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
 from .resume import resume_command
 from .summary import summarize_runs
+from .symbol_source import symbol_source_command
 from .text_output import format_text
 from .wait import InterruptedWait, WaitReport, wait_for_branch, wait_for_runs
 
@@ -239,6 +240,7 @@ _LOCAL_COMMANDS = {
     "quality": quality_command,
     "recommend": recommend_command,
     "resume": resume_command,
+    "symbol-source": symbol_source_command,
 }
 
 

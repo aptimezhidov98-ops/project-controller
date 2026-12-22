@@ -10,10 +10,9 @@ from .diff_test_loss import is_test_path
 from .git_change_inventory import ChangedPath, LocalGit
 from .handoff import looks_sensitive
 from .python_function_inventory import read_function_diffs
+from .python_imports import CONTEXT_MAX_TOKENS as _MAX_SOURCE_TOKENS
 
 _MAX_BYTES = 4096
-# The brief is advisory; stricter assessment and quality parsers keep their default budget.
-_MAX_SOURCE_TOKENS = 4096
 _MAX_LABEL_CHARS = 512
 _OMITTED_LABEL = "[name omitted]"
 
