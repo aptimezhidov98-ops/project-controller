@@ -3,8 +3,11 @@
 import argparse
 import json
 import sys
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
+from .manual_draft import DRAFT_MAX_BYTES as _DRAFT_MAX_BYTES
+from .manual_draft import compact_json as _compact_json
+from .manual_draft import prepare_manual_draft
 from .task_plan import (
     PlanError,
     coordination_advice,
@@ -16,42 +19,6 @@ from .task_plan import (
 
 if TYPE_CHECKING:
     from .ci_admission import CIProof
-
-_DRAFT_MAX_BYTES = 8192
-_DRAFT_FIELDS = ("id", "role", "goal", "criteria", "scope", "constraints")
-
-
-def _compact_json(value):
-    # Keeping ASCII escapes makes these exact UTF-8 bytes independent of the
-    # terminal encoding; a reader of the JSON still gets the original Unicode.
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
-
-
-def _manual_draft(document, plan_report, task_id, expected_revision):
-    report = {"schema_version": 1, "status": "not_prepared", "task": task_id,
-              "authorization": "not_evaluated", "reason": "task_not_found", "draft": None}
-    row = next((item for item in plan_report["tasks"] if item["id"] == task_id), None)
-    if row is None:
-        return report
-    advice = coordination_advice(row)
-    if advice["action"] != "prepare":
-        return {**report, "reason": advice["reason"]}
-    if row["input_revision"] != expected_revision:
-        return {**report, "reason": "input_revision_mismatch"}
-
-    task = next(item for item in document["tasks"] if item["id"] == task_id)
-    if row["stage"] != "ready" or {"assignment_id", "result", "review"} & task.keys():
-        return {**report, "reason": "plan_state_unverified"}
-    copy_text = (task["goal"], *task["criteria"], *task["scope"], *task["constraints"])
-    if not all(text.isprintable() for text in copy_text):
-        return {**report, "reason": "unsafe_copy_content"}
-
-    draft = {"project": document["project"], **{key: task[key] for key in _DRAFT_FIELDS},
-             "input_revision": row["input_revision"]}
-    if len(_compact_json(draft).encode("utf-8")) > _DRAFT_MAX_BYTES:
-        return {**report, "reason": "draft_too_large"}
-    return {**report, "status": "prepared", "reason": "local_plan_for_manual_copy", "draft": draft}
-
 
 _QUALITY_DRAFT_FLAGS = ("--required-quality", "--required-quality-sha256", "--reviewed-plan-sha256")
 
@@ -125,7 +92,7 @@ def plan_command(argv: list[str]) -> int:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
     if draft_request is not None:
-        draft_report = _manual_draft(document, report, *draft_request)
+        draft_report = prepare_manual_draft(document, report, *draft_request)
         print(_compact_json(draft_report))
         return 0 if draft_report["status"] == "prepared" else 4
     if args.coordination:
@@ -177,7 +144,7 @@ def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str
     try:
         document = read_snapshot(path, expected_sha256=plan_pin)
         report = inspect_plan(document)
-        draft = _manual_draft(document, report, task_id, expected_revision)
+        draft: dict[str, Any] = dict(prepare_manual_draft(document, report, task_id, expected_revision))
         if draft["reason"] == "input_revision_mismatch":
             admission = recheck(task_id, "input_revision_mismatch")
         elif before_dispatch:

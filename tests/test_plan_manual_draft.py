@@ -67,6 +67,20 @@ class PlanManualDraftTests(unittest.TestCase):
         })
         self.assertNotIn("DO-NOT-COPY", out)
 
+    def test_public_builder_has_the_same_exact_ordinary_cli_contract(self):
+        from project_controller.manual_draft import compact_json, prepare_manual_draft
+        from project_controller.task_plan import inspect_plan
+        document = fixture()
+        document["tasks"][0]["inputs"]["quality_policy"] = "declared-only"
+        inspected = inspect_plan(document)
+        revision = inspected["tasks"][0]["input_revision"]
+        value = prepare_manual_draft(document, inspected, "A", revision)
+        cli, stdout = self.draft(document, revision=revision)
+        self.assertEqual(value, cli)
+        self.assertEqual(compact_json(value) + "\n", stdout)
+        self.assertEqual(value["authorization"], "not_evaluated")
+        self.assertEqual(value["status"], "prepared")
+
     def test_not_ready_or_unmatched_identity_returns_no_copy(self):
         document = fixture()
         for task_id, revision, reason in (
