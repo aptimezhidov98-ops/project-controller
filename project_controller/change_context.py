@@ -15,6 +15,7 @@ from .diff_complexity import ComplexityFile, FunctionChange, compare_function_fi
 from .diff_test_loss import is_test_path
 from .git_change_inventory import ChangedPath, LocalGit
 from .handoff import looks_sensitive
+from .python_call_hints import UseHint
 from .python_function_inventory import FunctionFile, read_function_diffs
 from .python_imports import CONTEXT_MAX_TOKENS as _MAX_SOURCE_TOKENS
 
@@ -89,6 +90,21 @@ def _import_detail(hint: ImportHint) -> str:
     return f"{kind}: {_label(hint.path)}:{hint.line} -> {_label(hint.symbol)}."
 
 
+def _use_detail(hint: UseHint) -> str:
+    kind = "Syntactic call" if hint.kind == "call" else "Static reference"
+    tags = [label for present, label in ((is_test_path(hint.path), "possible test"),
+                                        (hint.via_alias, "alias")) if present]
+    suffix = f" ({', '.join(tags)})" if tags else ""
+    return f"{kind}{suffix}: {_label(hint.path)}:{hint.line} -> {_label(hint.symbol)}."
+
+
+def _use_header(scan: ContextImports) -> str:
+    calls = sum(hint.kind == "call" for hint in scan.uses)
+    status = "incomplete" if scan.incomplete or scan.unknown_uses else "within static scope"
+    return (f"Static use hints: {calls} syntactic calls, {len(scan.uses) - calls} references; {status}; "
+            f"unknown files: {scan.unknown_uses}; not execution or test coverage.")
+
+
 def _reserved_hints(header: list[str], hints: list[ImportHint], visible: set[str]) -> dict[int, str]:
     """When needed, keep one short readable row per available category."""
     candidates: dict[bool, tuple[int, str]] = {}
@@ -118,13 +134,15 @@ def _reserved_hints(header: list[str], hints: list[ImportHint], visible: set[str
 
 
 def _bounded_with_hints(header: list[str], changes: list[ChangedPath], files: dict[str, ComplexityFile],
-                        hints: list[ImportHint]) -> str:
-    baseline, visible = _bounded(header, chain(_details(changes, files), map(_import_detail, hints)))
+                        scan: ContextImports) -> str:
+    hints = scan.hints
+    baseline, visible = _bounded(header, chain(map(_use_detail, scan.uses), _details(changes, files),
+                                               map(_import_detail, hints)))
     reserved = _reserved_hints(header, hints, visible)
     if not reserved:
         return baseline
     remainder = (_import_detail(hint) for index, hint in enumerate(hints) if index not in reserved)
-    return _bounded(header, chain(reserved.values(), _details(changes, files), remainder))[0]
+    return _bounded(header, chain(reserved.values(), map(_use_detail, scan.uses), _details(changes, files), remainder))[0]
 
 
 @dataclass(frozen=True)
@@ -136,11 +154,12 @@ class ContextObservation:
 
     @property
     def incomplete(self) -> bool:
-        return bool(self.changed_unverified or (self.scan is not None and self.scan.incomplete))
+        return bool(self.changed_unverified or (self.scan is not None and (self.scan.incomplete or self.scan.unknown_uses)))
 
 
 def observe_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
-                           import_tree: str | None = None, mode: ReadMode = "auto") -> ContextObservation:
+                           import_tree: str | None = None, mode: ReadMode = "auto",
+                           static_calls: bool = False) -> ContextObservation:
     """List file changes and bounded Python definitions without printing or running source."""
     inventory = read_function_diffs(repository, changes, with_body=False, max_tokens=_MAX_SOURCE_TOKENS)
     files = {file.path: compare_function_file(file) for file in inventory}
@@ -151,16 +170,20 @@ def observe_change_context(repository: LocalGit, base: str, result: str, changes
         f"Result: {result}",
         f"Changed files: {len(changes)}. Python files unverified: {unverified}.",
         f"Non-Python files not analyzed: {len(changes) - len(files)}.",
-        "Scope: changed Python function definitions only; source, callers and coverage are not included.",
+        ("Scope: changed Python definitions and bounded lexical hints; source and runtime callers not included."
+         if static_calls else "Scope: changed Python function definitions only; source, callers and coverage are not included."),
     ]
     if import_tree is None:
         return ContextObservation(inventory, None, _bounded(header, _details(changes, files))[0], unverified)
     scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS,
-                                  mode=mode)
+                                  mode=mode, static_calls=static_calls)
     header.append(_hint_header(scan))
-    return ContextObservation(inventory, scan, _bounded_with_hints(header, changes, files, scan.hints), unverified)
+    if static_calls:
+        header.append(_use_header(scan))
+    return ContextObservation(inventory, scan, _bounded_with_hints(header, changes, files, scan), unverified)
 
 
 def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
-                          import_tree: str | None = None, mode: ReadMode = "auto") -> str:
-    return observe_change_context(repository, base, result, changes, import_tree=import_tree, mode=mode).brief
+                          import_tree: str | None = None, mode: ReadMode = "auto", static_calls: bool = False) -> str:
+    return observe_change_context(repository, base, result, changes, import_tree=import_tree, mode=mode,
+                                  static_calls=static_calls).brief

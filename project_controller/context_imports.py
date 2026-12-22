@@ -1,16 +1,18 @@
-"""Find literal import hints, not call sites or coverage, in one exact local tree."""
+"""Find bounded literal imports and optional lexical uses in one exact local tree."""
 
 import subprocess
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from time import monotonic
 from typing import Literal
 
 from .diff_complexity import ComplexityFile
 from .diff_test_loss import is_test_path
 from .git_change_inventory import LocalGit, TreePythonFile
-from .python_imports import collect_imports
+from .python_call_hints import StaticUses, UseHint, inspect_static_uses
+from .python_imports import ImportRef, collect_tree_imports, parse_python_source
 from .quality import MAX_SOURCE_BYTES
 
 _MAX_SCAN_FILES = 48
@@ -39,6 +41,8 @@ class ContextImports:
     listing_unavailable: bool = False
     selection: tuple[TreePythonFile, ...] = ()
     mode_used: ReadRoute = field(default="not_run", compare=False)
+    uses: list[UseHint] = field(default_factory=list)
+    unknown_uses: int = 0
 
     @property
     def incomplete(self) -> bool:
@@ -78,25 +82,41 @@ def _targets(changed: list[ComplexityFile], files: list[TreePythonFile]) -> tupl
     return targets, ambiguous, unavailable
 
 
-def _inspect_file(read_blob: Callable[[str], bytes | None], file: TreePythonFile, targets: dict[str, set[str]], *,
-                  max_tokens: int
-                  ) -> tuple[list[ImportHint], bool]:
-    if file.blob is None:
-        return [], True
-    try:
-        data = read_blob(file.blob)
-        if data is None:
-            return [], True
-        refs, issues = collect_imports(data, file.path, max_tokens=max_tokens)
-    except _UNAVAILABLE:
-        return [], True
+def _matching_imports(path: str, refs: list[ImportRef], targets: dict[str, set[str]]) -> list[ImportHint]:
     matched: dict[str, int] = {}
     for ref in refs:
         for name in set(ref.members) & targets.get(ref.module, set()):
             symbol = f"{ref.module}.{name}"
             matched[symbol] = min(ref.line, matched.get(symbol, ref.line))
-    return [ImportHint(file.path, line, symbol) for symbol, line in sorted(matched.items())], bool(issues) or any(
-        "*" in ref.members for ref in refs)
+    return [ImportHint(path, line, symbol) for symbol, line in sorted(matched.items())]
+
+
+@dataclass(frozen=True)
+class _FileObservation:
+    imports: list[ImportHint]
+    unverified: bool
+    uses: StaticUses
+
+
+def _inspect_file(read_blob: Callable[[str], bytes | None], file: TreePythonFile, targets: dict[str, set[str]], *,
+                  max_tokens: int, deadline: float | None) -> _FileObservation:
+    missing = _FileObservation([], True, StaticUses(unknown=deadline is not None))
+    try:
+        data = read_blob(file.blob) if file.blob else None
+        if data is None or (deadline is not None and monotonic() >= deadline):
+            return missing
+        tree, _ = parse_python_source(data, max_tokens=max_tokens)
+        if tree is None:
+            return missing
+        refs, issues = collect_tree_imports(tree, file.path)
+        partial = bool(issues) or any("*" in ref.members for ref in refs)
+        uses = (inspect_static_uses(tree, file.path, targets, import_uncertain=partial)
+                if deadline is not None else StaticUses())
+        if deadline is not None and monotonic() >= deadline:
+            return missing
+        return _FileObservation(_matching_imports(file.path, refs, targets), partial, uses)
+    except _UNAVAILABLE:
+        return missing
 
 
 def _select_scan_files(files: list[TreePythonFile]) -> list[TreePythonFile]:
@@ -128,7 +148,7 @@ def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile],
 
 
 def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
-                           max_tokens: int, mode: ReadMode = "auto") -> ContextImports:
+                           max_tokens: int, mode: ReadMode = "auto", static_calls: bool = False) -> ContextImports:
     try:
         files = repository.python_files(tree)
     except _UNAVAILABLE:
@@ -139,10 +159,18 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
     selection = _select_scan_files(files)
     read_blob, route = _selected_blob_reader(repository, selection, mode=mode)
     hints: list[ImportHint] = []
-    unverified = 0
+    uses: list[UseHint] = []
+    unverified = unknown_uses = 0
+    inspected = 0
+    deadline = repository.deadline if static_calls else None
     for file in selection:
-        found, unknown = _inspect_file(read_blob, file, targets, max_tokens=max_tokens)
-        hints.extend(found)
-        unverified += unknown
-    return ContextImports(hints, len(selection), len(files), unverified, ambiguous, unavailable,
-                          selection=tuple(selection), mode_used=route)
+        if deadline is not None and monotonic() >= deadline:
+            break
+        inspected += 1
+        found = _inspect_file(read_blob, file, targets, max_tokens=max_tokens, deadline=deadline)
+        hints.extend(found.imports)
+        unverified += found.unverified
+        uses.extend(found.uses.hints)
+        unknown_uses += found.uses.unknown
+    return ContextImports(hints, inspected, len(files), unverified, ambiguous, unavailable,
+                          selection=tuple(selection), mode_used=route, uses=uses, unknown_uses=unknown_uses)

@@ -246,6 +246,9 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
 
 
 def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    if "--with-static-calls" in supplied:
+        parser.add_argument("--with-static-calls", action="count", default=0,
+                            help="report bounded syntactic calls and references, never runtime coverage")
     if "--direct-import-read-mode" in supplied:
         parser.add_argument("--direct-import-read-mode", action="append", choices=("sequential",),
                             help="use sequential reads, without changing analysis limits")
@@ -254,9 +257,27 @@ def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]
                             help="compare sequential and automatic local reads")
 
 
+@dataclass(frozen=True)
+class _ContextOptions:
+    enabled: bool
+    imports: bool
+    mode: ReadMode
+    compare: bool
+    static_calls: bool
+
+
+def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
+                     context: bool, imports: bool) -> _ContextOptions:
+    mode, compare = _direct_read_flags(args, parser, imports=imports)
+    uses = getattr(args, "with_static_calls", 0)
+    if uses and (uses != 1 or not imports or compare):
+        parser.error("Use --with-static-calls once with --format context --with-direct-imports, without comparison.")
+    return _ContextOptions(context, imports, mode, compare, bool(uses))
+
+
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], bool, bool, set[str], bool, bool, PreviousRepair | None, ReadMode, bool]:
+) -> tuple[str, str, str, list[str], bool, bool, set[str], _ContextOptions, PreviousRepair | None]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -274,13 +295,13 @@ def _arguments(
             parser.error("Provide exact evidence SHA-256 pins.")
     assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
     advisories = _advisory_flags(args, parser)
-    context = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories))
+    enabled = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories))
     imports = getattr(args, "with_direct_imports", 0)
-    if imports and (not context or imports != 1):
+    if imports and (not enabled or imports != 1):
         parser.error("Use --with-direct-imports once with --format context.")
     previous = _previous_flags(args, parser, assess)
-    mode, compare = _direct_read_flags(args, parser, imports=bool(imports))
-    return args.repository[0], base, result, evidence, assess, follow, advisories, context, bool(imports), previous, mode, compare
+    context = _context_options(args, parser, context=enabled, imports=bool(imports))
+    return args.repository[0], base, result, evidence, assess, follow, advisories, context, previous
 
 
 def _direct_read_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -337,17 +358,17 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow, advisories, context, imports, previous, mode, compare = _arguments(
+    path, base, result, evidence, assess, follow, advisories, context, previous = _arguments(
         _parser(argv), argv)
     try:
-        if compare:
+        if context.compare:
             return compare_direct_import_reads(path, base, result)
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
-        if context:
-            print(render_change_context(repository, base, result, changes, import_tree=result_tree if imports else None,
-                                        mode=mode))
+        if context.enabled:
+            print(render_change_context(repository, base, result, changes, import_tree=result_tree if context.imports else None,
+                                        mode=context.mode, static_calls=context.static_calls))
             return 0
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
