@@ -16,6 +16,7 @@ from .beginner_check import CheckView, check, parse_public_link
 from .beginner_signin import SignInController, SignInRequest
 from .device_signin import DeviceSignIn
 from .practice_launcher import practice_launcher
+from .project_workspace import ProjectWorkspace
 from .workspace_screen import WorkspaceScreen
 
 if TYPE_CHECKING:
@@ -113,7 +114,9 @@ class _SignInWidgets:
 @dataclass(frozen=True)
 class _Window:
     root: tkinter.Tk
+    notebook: widgets.Notebook
     workspace: widgets.Frame
+    projects: widgets.Frame
     link: tkinter.StringVar
     entry: widgets.Entry
     paste_button: widgets.Button
@@ -164,18 +167,20 @@ def _build_window(
 ) -> _Window:
     root = tk.Tk()
     root.title(_PRODUCT)
-    root.minsize(560, 420)
+    root.minsize(610, 500)
     root.geometry("1040x620")
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
 
     notebook = ttk.Notebook(root)
     notebook.grid(row=0, column=0, sticky="nsew")
+    projects = ttk.Frame(notebook, padding=16)
     workspace = ttk.Frame(notebook, padding=16)
     frame = ttk.Frame(notebook, padding=24)
-    notebook.add(workspace, text="Рабочее пространство")
+    notebook.add(projects, text="Проекты")
+    notebook.add(workspace, text="Учебный режим")
     notebook.add(frame, text="GitHub")
-    notebook.select(workspace)
+    notebook.select(projects)
     notebook.enable_traversal()
     frame.columnconfigure(0, weight=1)
     frame.rowconfigure(8, weight=1)
@@ -219,7 +224,7 @@ def _build_window(
     if codex_opener is not None:
         probe = ttk.Button(frame, text="Проверить связь с Codex", command=partial(codex_opener, root))
         probe.grid(row=10, column=0, sticky="w", pady=(8, 0))
-    return _Window(root, workspace, link, entry, paste_button, button, title, message, details_button, details, sign_in)
+    return _Window(root, notebook, workspace, projects, link, entry, paste_button, button, title, message, details_button, details, sign_in)
 
 
 class _ScreenController:
@@ -231,6 +236,7 @@ class _ScreenController:
         self._check = ScreenRequest()
         self._codex_open = False
         self.workspace: WorkspaceScreen | None = None
+        self.projects: ProjectWorkspace | None = None
         self.auth: SignInController | None = (
             SignInController(partial(SignInRequest, partial(DeviceSignIn, client_id)),
                              self.later, view.sign_in.render, self.refresh)
@@ -328,6 +334,8 @@ class _ScreenController:
     def close(self) -> None:
         if self._codex_open:
             return
+        if self.projects is not None and not self.projects.request_close(self.close):
+            return
         if self.auth is not None:
             self.auth.clear()
         self._check.invalidate()
@@ -348,7 +356,13 @@ def _show_window(tk, ttk, *, client_id: str | None = None) -> None:
     view = _build_window(tk, ttk, sign_in_enabled=bool(client_id),
                          codex_opener=open_probe if windows else None)
     controller = _ScreenController(view, tk.TclError, client_id)
-    controller.workspace = WorkspaceScreen(tk, ttk, view.workspace, practice_launcher())
+    controller.projects = ProjectWorkspace(tk, ttk, view.projects, view.root)
+
+    def select_tab(_event=None) -> None:
+        if controller.workspace is None and view.notebook.select() == str(view.workspace):
+            controller.workspace = WorkspaceScreen(tk, ttk, view.workspace, practice_launcher())
+
+    view.notebook.bind("<<NotebookTabChanged>>", select_tab, add="+")
     controller.bind(windows=windows)
     view.root.mainloop()
 

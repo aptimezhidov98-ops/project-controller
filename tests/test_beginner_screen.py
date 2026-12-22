@@ -166,20 +166,48 @@ class BeginnerScreenTests(unittest.TestCase):
     def test_main_window_selects_workspace_and_preserves_a_separate_github_tab(self):
         tk, ttk, opener = Mock(TclError=RuntimeError), Mock(), Mock()
         with (patch("project_controller.beginner_screen.practice_launcher", return_value=opener),
-              patch("project_controller.beginner_screen.WorkspaceScreen") as workspace):
+              patch("project_controller.beginner_screen.WorkspaceScreen") as workspace,
+              patch("project_controller.beginner_screen.ProjectWorkspace") as projects):
             _show_window(tk, ttk)
         tk.Tk.assert_called_once()
         notebook = ttk.Notebook.return_value
         self.assertEqual([call.kwargs["text"] for call in notebook.add.call_args_list],
-                         ["Рабочее пространство", "GitHub"])
+                         ["Проекты", "Учебный режим", "GitHub"])
         first = notebook.add.call_args_list[0].args[0]
         notebook.select.assert_called_once_with(first)
-        self.assertIs(workspace.call_args.args[2], first)
+        self.assertIs(projects.call_args.args[2], first)
+        workspace.assert_not_called()
+        opener.assert_not_called()
+        # The educational subprocess is not even prepared until its tab is opened.
+        practice_tab = notebook.add.call_args_list[1].args[0]
+        notebook.select.return_value = str(practice_tab)
+        on_tab = next(call.args[1] for call in notebook.bind.call_args_list
+                      if call.args[0] == "<<NotebookTabChanged>>")
+        with (patch("project_controller.beginner_screen.practice_launcher", return_value=opener) as factory,
+              patch("project_controller.beginner_screen.WorkspaceScreen", workspace)):
+            on_tab(None)
+            on_tab(None)
+        factory.assert_called_once()
+        workspace.assert_called_once()
+        self.assertIs(workspace.call_args.args[2], practice_tab)
         opener.assert_not_called()
         buttons = {c.kwargs["text"] for c in ttk.Button.call_args_list if "text" in c.kwargs}
         self.assertIn("Вставить ссылку", buttons)
         self.assertIn("Проверить сборку", buttons)
         self.assertNotIn("Учебная проба без Codex", buttons)
+
+    def test_cancelled_project_close_does_not_clear_github_or_destroy_window(self):
+        tk, ttk = Mock(), Mock()
+        view = _build_window(tk, ttk, sign_in_enabled=True)
+        controller = _ScreenController(view, RuntimeError, "test-client")
+        controller.auth = Mock()
+        controller.projects = Mock()
+        controller.projects.request_close.return_value = False
+        controller._check = Mock()
+        controller.close()
+        controller.auth.clear.assert_not_called()
+        controller._check.invalidate.assert_not_called()
+        view.root.destroy.assert_not_called()
 
     def test_closing_workspace_while_pending_immediately_forgets_github_auth(self):
         tk, ttk = Mock(), Mock()
