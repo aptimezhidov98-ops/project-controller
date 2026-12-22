@@ -171,10 +171,10 @@ def collect_imports(data: bytes, label: str, *, max_tokens: int = MAX_TOKENS) ->
     tree, issues = parse_python_source(data, max_tokens=max_tokens)
     if tree is None:
         return [], issues
-    return _scan_imports(tree, label.split("/")[:-1])
+    return collect_tree_imports(tree, label)
 
 
-def _relative_reference(node: ast.ImportFrom, package: list[str]) -> ImportRef | None:
+def resolve_from_import(node: ast.ImportFrom, package: list[str]) -> ImportRef | None:
     if node.level > len(package):
         return None
     module = node.module or ""
@@ -184,21 +184,27 @@ def _relative_reference(node: ast.ImportFrom, package: list[str]) -> ImportRef |
     return ImportRef(module, tuple(alias.name for alias in node.names), node.lineno)
 
 
-def _scan_imports(tree: ast.AST, package: list[str]) -> tuple[list[ImportRef], set[str]]:
+def is_dynamic_import_name(name: str) -> bool:
+    return name in _DYNAMIC_NAMES
+
+
+def collect_tree_imports(tree: ast.Module, label: str) -> tuple[list[ImportRef], set[str]]:
+    """Collect import facts from an already bounded parse of this repository path."""
+    package = label.split("/")[:-1]
     imports: list[ImportRef] = []
     issues: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imports.extend(ImportRef(alias.name, (), node.lineno) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            reference = _relative_reference(node, package)
+            reference = resolve_from_import(node, package)
             if reference is None:
                 issues.add("relative_import_unresolved")
                 continue
             imports.append(reference)
             if reference.module == "importlib" and "import_module" in reference.members:
                 issues.add("dynamic_import_unresolved")
-        elif ((isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMES)
-              or (isinstance(node, ast.Attribute) and node.attr in _DYNAMIC_NAMES)):
+        elif ((isinstance(node, ast.Name) and is_dynamic_import_name(node.id))
+              or (isinstance(node, ast.Attribute) and is_dynamic_import_name(node.attr))):
             issues.add("dynamic_import_unresolved")
     return imports, issues
