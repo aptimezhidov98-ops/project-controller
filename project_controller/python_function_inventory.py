@@ -5,6 +5,7 @@ import hashlib
 import subprocess
 from dataclasses import dataclass
 
+from .context_parse_reuse import ContextParseReuse
 from .git_change_inventory import ChangedPath, LocalGit
 from .python_imports import MAX_TOKENS, parse_python_source
 from .quality import MAX_SOURCE_BYTES
@@ -146,16 +147,21 @@ def definition_locations(data: bytes, *, max_tokens: int) -> tuple[dict[str, Def
     return result.locations, result.issue
 
 
-def _definitions(repository: LocalGit, oid: str | None, *, with_body: bool, max_tokens: int
+def _definitions(repository: LocalGit, oid: str | None, *, with_body: bool, max_tokens: int,
+                 reuse: ContextParseReuse | None, result_path: str | None = None
                  ) -> tuple[dict[str, Function], str | None]:
     if oid is None:
         return {}, None
     try:
-        tree, issues = parse_python_source(repository.blob(oid, MAX_SOURCE_BYTES), max_tokens=max_tokens)
+        data = repository.blob(oid, MAX_SOURCE_BYTES)
+        parse = reuse.fresh if reuse is not None else parse_python_source
+        tree, issues = parse(data, max_tokens=max_tokens)
         if tree is None:
             return {}, min(issues, default="source_unavailable")
         result = _Definitions(with_body=with_body)
         result.visit(tree)
+        if reuse is not None and result_path is not None and not result.issue:
+            reuse.remember_result(result_path, oid, data, tree, max_tokens=max_tokens)
     except _UNAVAILABLE:
         return {}, "source_unavailable"
     except (RecursionError, MemoryError):
@@ -182,19 +188,20 @@ class FunctionFile:
     file_issue: str | None = None
 
 
-def _read_file(repository: LocalGit, change: ChangedPath, *, with_body: bool, max_tokens: int) -> FunctionFile:
+def _read_file(repository: LocalGit, change: ChangedPath, *, with_body: bool, max_tokens: int,
+               reuse: ContextParseReuse | None) -> FunctionFile:
     if not _supported_modes(change):
         return FunctionFile(change.path, {}, {}, file_issue="unsupported_file_change")
     old, old_issue = _definitions(
         repository, None if change.status == "added" else change.base_blob,
-        with_body=with_body, max_tokens=max_tokens)
+        with_body=with_body, max_tokens=max_tokens, reuse=reuse)
     new, new_issue = _definitions(
         repository, None if change.status == "deleted" else change.result_blob,
-        with_body=with_body, max_tokens=max_tokens)
+        with_body=with_body, max_tokens=max_tokens, reuse=reuse, result_path=change.path)
     return FunctionFile(change.path, old, new, old_issue, new_issue)
 
 
 def read_function_diffs(repository: LocalGit, changes: list[ChangedPath], *, with_body: bool,
-                        max_tokens: int = MAX_TOKENS) -> list[FunctionFile]:
-    return [_read_file(repository, change, with_body=with_body, max_tokens=max_tokens)
+                        max_tokens: int = MAX_TOKENS, reuse: ContextParseReuse | None = None) -> list[FunctionFile]:
+    return [_read_file(repository, change, with_body=with_body, max_tokens=max_tokens, reuse=reuse)
             for change in changes if change.path.endswith(".py")]

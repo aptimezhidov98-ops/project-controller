@@ -12,7 +12,11 @@ from .admission import CheckFiles, read_quality_manifest
 from .change_context import render_change_context
 from .context_imports import ReadMode
 from .context_manifest import ContextPins, render_source_manifest
-from .context_read_comparison import compare_direct_import_reads
+from .context_parse_reuse import ParseMode
+from .context_read_comparison import (
+    compare_context_parse_reuse,
+    compare_direct_import_reads,
+)
 from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
 from .diff_module_calls import compare_module_calls
@@ -253,6 +257,12 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
 
 
 def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    if "--context-parse-reuse" in supplied:
+        parser.add_argument("--context-parse-reuse", action="append", choices=("on", "off"),
+                            help="reuse bounded successful syntax in this observation only")
+    if "--compare-context-parse-reuse" in supplied:
+        parser.add_argument("--compare-context-parse-reuse", action="count", default=0,
+                            help="compare two independent observations, without and with syntax reuse")
     if "--with-source-manifest" in supplied:
         parser.add_argument("--with-source-manifest", action="count", default=0,
                             help="report bounded source accounting, not source contents")
@@ -275,6 +285,19 @@ class _ContextOptions:
     compare: bool
     static_calls: bool
     manifest: bool
+    parse_mode: ParseMode | None
+    compare_parse: bool
+
+
+def _parse_reuse_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
+                       allowed: bool) -> tuple[ParseMode | None, bool]:
+    modes = getattr(args, "context_parse_reuse", None)
+    comparison = getattr(args, "compare_context_parse_reuse", 0)
+    if not modes and not comparison:
+        return None, False
+    if not allowed or comparison > 1 or (modes and (len(modes) != 1 or comparison)):
+        parser.error("Choose one parse-reuse option once with direct imports, without other analysis or comparison modes.")
+    return (modes[0] if modes else None), bool(comparison)
 
 
 def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -286,7 +309,8 @@ def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, 
     manifest = getattr(args, "with_source_manifest", 0)
     if manifest and (manifest != 1 or not context or uses or compare):
         parser.error("Use --with-source-manifest once with --format context, without static calls or comparison.")
-    return _ContextOptions(context, imports, mode, compare, bool(uses), bool(manifest))
+    parse_mode, compare_parse = _parse_reuse_flags(args, parser, allowed=imports and not (uses or compare or manifest))
+    return _ContextOptions(context, imports, mode, compare, bool(uses), bool(manifest), parse_mode, compare_parse)
 
 
 def _arguments(
@@ -376,13 +400,15 @@ def _context_report(repository: LocalGit, pins: ContextPins, changes: list[Chang
         return render_source_manifest(repository, pins, changes, imports=options.imports, mode=options.mode)
     return render_change_context(repository, pins.base_commit, pins.result_commit, changes,
                                  import_tree=pins.result_tree if options.imports else None,
-                                 mode=options.mode, static_calls=options.static_calls)
+                                 mode=options.mode, static_calls=options.static_calls, parse_mode=options.parse_mode)
 
 
 def diff_coverage_command(argv: list[str]) -> int:
     path, base, result, evidence, assess, follow, advisories, context, previous = _arguments(
         _parser(argv), argv)
     try:
+        if context.compare_parse:
+            return compare_context_parse_reuse(path, base, result, mode=context.mode)
         if context.compare:
             return compare_direct_import_reads(path, base, result)
         repository = LocalGit(path)

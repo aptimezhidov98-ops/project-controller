@@ -8,6 +8,7 @@ from functools import partial
 from time import monotonic
 from typing import Literal
 
+from .context_parse_reuse import ContextParseReuse, ParseResult
 from .diff_complexity import ComplexityFile
 from .diff_test_loss import is_test_path
 from .git_change_inventory import LocalGit, TreePythonFile
@@ -104,14 +105,16 @@ class _FileObservation:
 
 
 def _inspect_file(read_blob: Callable[[str], bytes | None], file: TreePythonFile, targets: dict[str, set[str]], *,
-                  max_tokens: int, deadline: float | None) -> _FileObservation:
+                  max_tokens: int, deadline: float | None,
+                  parse: Callable[[TreePythonFile, bytes, int], ParseResult] | None = None) -> _FileObservation:
     unknown = StaticUses(unknown=deadline is not None)
     missing = _FileObservation([], "read_unavailable_or_size_limit", unknown)
     try:
         data = read_blob(file.blob) if file.blob else None
         if data is None or (deadline is not None and monotonic() >= deadline):
             return missing
-        tree, parse_issues = parse_python_source(data, max_tokens=max_tokens)
+        tree, parse_issues = (parse(file, data, max_tokens) if parse is not None
+                              else parse_python_source(data, max_tokens=max_tokens))
         if tree is None:
             reason = "parse_limit" if "source_too_complex" in parse_issues else "unparseable_or_unsupported_source"
             return _FileObservation([], reason, unknown)
@@ -157,7 +160,8 @@ def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile],
 
 
 def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
-                           max_tokens: int, mode: ReadMode = "auto", static_calls: bool = False) -> ContextImports:
+                           max_tokens: int, mode: ReadMode = "auto", static_calls: bool = False,
+                           reuse: ContextParseReuse | None = None) -> ContextImports:
     try:
         files = repository.python_files(tree)
     except _UNAVAILABLE:
@@ -172,11 +176,12 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
     unverified = unknown_uses = 0
     inspected = 0
     deadline = repository.deadline if static_calls else None
+    parse = partial(reuse.scan, tree) if reuse is not None else None
     for file in selection:
         if deadline is not None and monotonic() >= deadline:
             break
         inspected += 1
-        found = _inspect_file(read_blob, file, targets, max_tokens=max_tokens, deadline=deadline)
+        found = _inspect_file(read_blob, file, targets, max_tokens=max_tokens, deadline=deadline, parse=parse)
         hints.extend(found.imports)
         unverified += found.unverified
         uses.extend(found.uses.hints)
