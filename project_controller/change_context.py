@@ -2,14 +2,20 @@
 
 import json
 from collections.abc import Iterator
+from dataclasses import dataclass
 from itertools import chain
 
-from .context_imports import ContextImports, ImportHint, locate_context_imports
+from .context_imports import (
+    ContextImports,
+    ImportHint,
+    ReadMode,
+    locate_context_imports,
+)
 from .diff_complexity import ComplexityFile, FunctionChange, compare_function_file
 from .diff_test_loss import is_test_path
 from .git_change_inventory import ChangedPath, LocalGit
 from .handoff import looks_sensitive
-from .python_function_inventory import read_function_diffs
+from .python_function_inventory import FunctionFile, read_function_diffs
 from .python_imports import CONTEXT_MAX_TOKENS as _MAX_SOURCE_TOKENS
 
 _MAX_BYTES = 4096
@@ -71,8 +77,7 @@ def _bounded(header: list[str], details: Iterator[str]) -> tuple[str, set[str]]:
 def _hint_header(scan: ContextImports) -> str:
     if scan.listing_unavailable:
         return "Direct import hints: incomplete (tree listing unavailable); not calls or test coverage."
-    incomplete = scan.unverified or scan.ambiguous or scan.unavailable_targets or scan.scanned < scan.total
-    status = "incomplete" if incomplete else "within static scope"
+    status = "incomplete" if scan.incomplete else "within static scope"
     return (f"Direct import hints: {len(scan.hints)}; {status}; "
             f"{scan.scanned} of {scan.total} Python files inspected; "
             f"unverified files: {scan.unverified}; ambiguous targets: {scan.ambiguous}; "
@@ -122,11 +127,23 @@ def _bounded_with_hints(header: list[str], changes: list[ChangedPath], files: di
     return _bounded(header, chain(reserved.values(), _details(changes, files), remainder))[0]
 
 
-def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
-                          import_tree: str | None = None) -> str:
+@dataclass(frozen=True)
+class ContextObservation:
+    inventory: list[FunctionFile]
+    scan: ContextImports | None
+    brief: str
+    changed_unverified: int
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.changed_unverified or (self.scan is not None and self.scan.incomplete))
+
+
+def observe_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
+                           import_tree: str | None = None, mode: ReadMode = "auto") -> ContextObservation:
     """List file changes and bounded Python definitions without printing or running source."""
-    files = {file.path: compare_function_file(file)
-             for file in read_function_diffs(repository, changes, with_body=False, max_tokens=_MAX_SOURCE_TOKENS)}
+    inventory = read_function_diffs(repository, changes, with_body=False, max_tokens=_MAX_SOURCE_TOKENS)
+    files = {file.path: compare_function_file(file) for file in inventory}
     unverified = sum(file["reason"] is not None for file in files.values())
     header = [
         "Local change context (Git). CI not checked.",
@@ -137,7 +154,13 @@ def render_change_context(repository: LocalGit, base: str, result: str, changes:
         "Scope: changed Python function definitions only; source, callers and coverage are not included.",
     ]
     if import_tree is None:
-        return _bounded(header, _details(changes, files))[0]
-    scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS)
+        return ContextObservation(inventory, None, _bounded(header, _details(changes, files))[0], unverified)
+    scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS,
+                                  mode=mode)
     header.append(_hint_header(scan))
-    return _bounded_with_hints(header, changes, files, scan.hints)
+    return ContextObservation(inventory, scan, _bounded_with_hints(header, changes, files, scan.hints), unverified)
+
+
+def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
+                          import_tree: str | None = None, mode: ReadMode = "auto") -> str:
+    return observe_change_context(repository, base, result, changes, import_tree=import_tree, mode=mode).brief
