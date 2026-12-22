@@ -58,7 +58,7 @@ def _valid_entry(value: object) -> bool:
                     and item.strip() and item.isprintable() for item in value.values()))
 
 
-def _relevant(task_id: str, tasks: dict) -> set[str]:
+def relevant_tasks(task_id: str, tasks: dict) -> set[str]:
     """Return one task and all ancestors, without revisiting shared dependencies."""
     seen: set[str] = set()
     pending = [task_id]
@@ -70,8 +70,13 @@ def _relevant(task_id: str, tasks: dict) -> set[str]:
     return seen
 
 
+def requires_quality(task: dict) -> bool:
+    """Even a partial declared requirement needs independent evidence."""
+    return bool({"quality_policy", "quality_original"} & task["inputs"].keys())
+
+
 def _not_required(task: dict) -> tuple[Status, str]:
-    if {"quality_policy", "quality_original"} & task["inputs"].keys():
+    if requires_quality(task):
         return "recheck", "quality_requirement_conflict"
     return "no_local_veto", "not_required_in_pinned_manifest"
 
@@ -118,7 +123,7 @@ def _check_relevant(task_id: str, tasks: dict, rows: dict, checks: dict[str, Che
     summary: Status = "no_local_veto"
     deferred = None
     status: Status
-    for current in sorted(_relevant(task_id, tasks)):
+    for current in sorted(relevant_tasks(task_id, tasks)):
         if current not in checks:
             status, reason = "recheck", "mandatory_quality_unknown"
         elif before_dispatch and current == task_id:

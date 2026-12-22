@@ -17,6 +17,7 @@ from project_controller.project_plan_view import (
     PlanViewError,
     check_task,
     load_plan,
+    prepare_observed_draft,
     refresh_plan,
 )
 from project_controller.task_plan import inspect_plan
@@ -84,6 +85,158 @@ class ProjectPlanViewTests(unittest.TestCase):
         a["review"] = {key: a["result"][key] for key in ("input_revision", "assignment_id", "artifact_sha256", "tree")}
         a["review"].update(reviewer="reviewer", decision="accepted")
         self.write_plan()
+
+    def draft(self, task_id="A", snapshot=None):
+        return prepare_observed_draft(self.project, snapshot or self.snapshot(), task_id)
+
+    def accept_task(self, key):
+        definition = next(item for item in self.plan["tasks"] if item["id"] == key)
+        definition["assignment_id"] = "run-" + key
+        row = next(item for item in inspect_plan(self.plan)["tasks"] if item["id"] == key)
+        pins = {"input_revision": row["input_revision"], "assignment_id": definition["assignment_id"],
+                "artifact_sha256": "a" * 64, "tree": "b" * 40}
+        definition["result"] = {**pins, "definition_revision": row["definition_revision"], "author": "private-author",
+                                "reference": "DO-NOT-READ-REFERENCE"}
+        definition["review"] = {**pins, "reviewer": "private-reviewer", "decision": "accepted"}
+        self.write_plan()
+
+    def test_observed_manual_draft_ordinary_waiting_and_independent_tasks(self):
+        a = self.plan["tasks"][0]
+        a.update(goal="Проверить контракт", constraints=["Только выбранная область"],
+                 inputs={"declared": "DO-NOT-COPY-INPUT"})
+        self.write_plan()
+        snapshot = self.snapshot()
+        from project_controller import project_plan_view
+        before = self.plan_path.read_bytes()
+        with (patch("project_controller.project_plan_view.read_local_bytes", wraps=project_plan_view.read_local_bytes) as read,
+              patch("subprocess.Popen", side_effect=AssertionError("unexpected process")),
+              patch("socket.create_connection", side_effect=AssertionError("unexpected network")),
+              patch("pathlib.Path.iterdir", side_effect=AssertionError("unexpected scan"))):
+            value = self.draft(snapshot=snapshot)
+        read.assert_called_once()
+        self.assertEqual(value.reason, "local_plan_for_manual_copy")
+        self.assertEqual(value.authorization, "not_evaluated")
+        self.assertEqual(value.plan_digest, snapshot.digest)
+        self.assertIn("Проверить контракт", value.text)
+        self.assertIn("engineer", value.text)
+        self.assertIn("Criterion A", value.text)
+        self.assertIn("pkg/core.py", value.text)
+        self.assertIn("Только выбранная область", value.text)
+        self.assertIn("разрешение на исполнение не оценено", value.text)
+        self.assertNotIn("DO-NOT-COPY", value.text)
+        self.assertNotIn("Goal B", value.text)
+        self.assertLessEqual(len(value.text.encode("utf-8")), 8192)
+        waiting = self.draft("B", snapshot)
+        self.assertIsNone(waiting.text)
+        self.assertEqual(waiting.reason, "dependency_unaccepted")
+        self.assertIn("A", waiting.explanation)
+        self.assertIsNotNone(self.draft("D", snapshot).text)
+        self.assertEqual(self.plan_path.read_bytes(), before)
+
+    def test_declared_accepted_predecessor_is_not_independent_review(self):
+        self.plan["tasks"][0]["inputs"] = {"declared": "private-input"}
+        self.accept_task("A")
+        value = self.draft("B")
+        self.assertEqual(value.reason, "local_plan_for_manual_copy")
+        self.assertIn("Зависимости: A", value.text)
+        self.assertIn("заявлена в плане", value.text)
+        self.assertIn("независимо не проверена", value.text)
+        for private in ("private-input", "private-author", "private-reviewer", "DO-NOT-READ", "a" * 64):
+            self.assertNotIn(private, value.text)
+        self.assertEqual(self.draft("A").reason, "accepted_in_plan")
+        self.assertIsNone(self.draft("A").text)
+
+    def test_declared_requirements_block_ordinary_draft_even_partial_malformed_or_transitive(self):
+        a = self.plan["tasks"][0]
+        for inputs, requirement in (({"quality_policy": "malformed"}, "качества"),
+                                    ({"quality_original": None}, "качества"),
+                                    ({"ci_repository": "malformed"}, "CI"),
+                                    ({"ci_policy": None}, "CI")):
+            with self.subTest(inputs=inputs):
+                a["inputs"] = inputs
+                self.write_plan()
+                value = self.draft()
+                self.assertIsNone(value.text)
+                self.assertEqual(value.reason, "declared_requirements")
+                self.assertIn(requirement, value.explanation)
+                self.assertIn("A", value.explanation)
+                self.assertNotIn("malformed", value.explanation)
+                self.assertIsNotNone(self.draft("D").text)
+        a["inputs"] = {"quality_policy": "malformed", "ci_branch": "private-branch"}
+        self.accept_task("A")
+        self.accept_task("B")
+        self.assertEqual(self.snapshot().tasks[2].action, "prepare")
+        for key in ("B", "C"):
+            with self.subTest(task=key):
+                value = self.draft(key)
+                self.assertIsNone(value.text)
+                self.assertEqual(value.reason, "declared_requirements")
+                self.assertIn("A", value.explanation)
+                self.assertIn("качества", value.explanation)
+                self.assertIn("CI", value.explanation)
+                self.assertNotIn("private-branch", value.explanation)
+
+    def test_unavailable_old_states_unsafe_text_and_large_copy(self):
+        a = self.plan["tasks"][0]
+        a["inputs"] = {"declared": None}
+        self.write_plan()
+        self.assertEqual(self.draft().reason, "unknown_input")
+        a["inputs"] = {}
+        a["assignment_id"] = "job"
+        self.write_plan()
+        self.assertEqual(self.draft().reason, "dispatch_unconfirmed")
+        self.accept_task("A")
+        review = a.pop("review")
+        self.write_plan()
+        self.assertEqual(self.draft().reason, "acceptance_unconfirmed")
+        a["review"] = review | {"decision": "reviewed"}
+        self.write_plan()
+        self.assertEqual(self.draft().reason, "acceptance_unconfirmed")
+        a["goal"] += " changed"
+        self.write_plan()
+        self.assertEqual(self.draft().reason, "stale_result")
+        for key in ("assignment_id", "result", "review"):
+            a.pop(key)
+        a["goal"] = "first line\nsecond line"
+        self.write_plan()
+        unsafe = self.draft()
+        self.assertIsNone(unsafe.text)
+        self.assertEqual(unsafe.reason, "unsafe_copy_content")
+        a["goal"] = "goal"
+        a["criteria"] = ["x" * 512] * 32
+        self.write_plan()
+        oversized = self.draft()
+        self.assertIsNone(oversized.text)
+        self.assertEqual(oversized.reason, "draft_too_large")
+
+    def test_localized_copy_has_its_own_byte_cap_without_changing_canonical_limit(self):
+        from project_controller.manual_draft import (
+            DRAFT_MAX_BYTES,
+            compact_json,
+            prepare_manual_draft,
+        )
+        a = self.plan["tasks"][0]
+        a.update(inputs={}, goal="x", criteria=["x" * 480] * 16)
+        probe = {"project": self.plan["project"], **{key: a[key] for key in (
+            "id", "role", "goal", "criteria", "scope", "constraints")}, "input_revision": "a" * 64}
+        a["goal"] += "x" * (DRAFT_MAX_BYTES - len(compact_json(probe).encode("utf-8")))
+        self.write_plan()
+        inspected = inspect_plan(self.plan)
+        canonical = prepare_manual_draft(self.plan, inspected, "A", inspected["tasks"][0]["input_revision"])
+        self.assertEqual(canonical["status"], "prepared")
+        self.assertEqual(len(compact_json(canonical["draft"]).encode("utf-8")), DRAFT_MAX_BYTES)
+        local = self.draft()
+        self.assertIsNone(local.text)
+        self.assertEqual(local.reason, "draft_too_large")
+
+    def test_observed_draft_rechecks_exact_path_and_project(self):
+        observation = self.snapshot()
+        other = self.store.add_project(str(self.other))
+        with self.assertRaises(PlanViewError):
+            prepare_observed_draft(other, observation, "A")
+        self.plan_path.write_bytes(self.plan_path.read_bytes() + b" ")
+        with self.assertRaises(PlanViewError):
+            self.draft(snapshot=observation)
 
     def test_graph_advice_is_plan_only_and_independent_task_remains_available(self):
         with (patch("subprocess.Popen", side_effect=AssertionError("unexpected process")),

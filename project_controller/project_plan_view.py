@@ -10,13 +10,17 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
+from .admission import relevant_tasks, requires_quality
+from .ci_admission import requires_ci
 from .local_file import (
     LocalFileError,
     is_windows_reserved,
     read_local_bytes,
     validate_local_path,
 )
+from .manual_draft import DRAFT_MAX_BYTES, ManualDraftPayload, prepare_manual_draft
 from .quality import (
     MAX_POLICY_BYTES,
     MAX_SOURCE_BYTES,
@@ -103,6 +107,18 @@ class PlanObservation:
     stamp: FileStamp
     observed_at: str
     tasks: tuple[TaskObservation, ...]
+
+
+@dataclass(frozen=True)
+class DraftObservation:
+    project_id: str
+    plan_digest: str
+    task_id: str
+    input_revision: str | None
+    reason: str
+    explanation: str
+    text: str | None
+    authorization: Literal["not_evaluated"] = "not_evaluated"
 
 
 @dataclass(frozen=True)
@@ -364,6 +380,82 @@ def read_observed_plan(project: Project, observation: PlanObservation) -> bytes:
     """Read the exact explicitly observed plan; do not follow its references."""
     _same_project(project, observation)
     return _pinned_plan(project, observation)
+
+
+_DRAFT_NOTICE = "Только черновик для ручной проверки, разрешение на исполнение не оценено."
+_DRAFT_REASONS = {
+    "task_not_found": "Выбранная задача отсутствует в снимке.",
+    "input_revision_mismatch": "Ревизия выбранной задачи не совпадает с наблюдаемой.",
+    "unsafe_copy_content": "В тексте задачи есть непечатаемые символы или перенос внутри записи.",
+    "draft_too_large": "Черновик превышает ограничение 8192 байт.",
+    "accepted_in_plan": "Приёмка задачи уже заявлена в плане, независимо не проверена.",
+    "dependency_unaccepted": "Ожидает принятия зависимостей.",
+}
+
+
+def _draft_unavailable(reason: str, row: dict | None) -> str:
+    text = _DRAFT_REASONS.get(reason, _REASONS.get(reason, "Состояние задачи не подтверждено."))
+    pending = [issue["dependency"] for issue in row["issues"] if issue["code"] == "dependency_unaccepted"] if row else []
+    if pending:
+        text += " Не приняты по плану: " + ", ".join(pending) + "."
+    return text
+
+
+def _declared_requirements(tasks: dict, selected: str) -> tuple[str, ...]:
+    if selected not in tasks:
+        return ()
+    requirements = []
+    for key in sorted(relevant_tasks(selected, tasks)):
+        if requires_quality(tasks[key]):
+            requirements.append(f"{key}: обязательная проверка качества (quality_policy / quality_original)")
+        if requires_ci(tasks[key]):
+            requirements.append(f"{key}: обязательная проверка CI (ci_repository / ci_branch / ci_policy)")
+    return tuple(requirements)
+
+
+def _draft_text(payload: ManualDraftPayload, dependencies: list[str]) -> str:
+    sections = [
+        "Черновик для ручной проверки\n" + _DRAFT_NOTICE,
+        f"Заявленный ID плана: {payload['project']}\nЗадача: {payload['id']}\nРоль: {payload['role']}\nЦель: {payload['goal']}",
+        "Критерии:\n" + "\n".join("• " + value for value in payload["criteria"]),
+        "Область задачи:\n" + ("\n".join(payload["scope"]) or "Не указана"),
+        "Ограничения:\n" + ("\n".join(payload["constraints"]) or "Не указаны"),
+        "Зависимости: " + (", ".join(dependencies) or "нет"),
+    ]
+    if dependencies:
+        sections[-1] += "\nПриёмка зависимостей заявлена в плане, независимо не проверена."
+    return "\n\n".join(sections)
+
+
+def prepare_observed_draft(project: Project, observation: PlanObservation, task_id: str) -> DraftObservation:
+    """Re-read the exact observed plan for manual review only, not strict admission."""
+    document, inspected = _decode(read_observed_plan(project, observation))
+    observed = next((item for item in observation.tasks if item.id == task_id), None)
+    revision = observed.input_revision if observed is not None else None
+    result = prepare_manual_draft(document, inspected, task_id, revision)
+    tasks = {item["id"]: item for item in document["tasks"]}
+    row = next((item for item in inspected["tasks"] if item["id"] == task_id), None)
+    requirements = _declared_requirements(tasks, task_id)
+    reason, payload = result["reason"], result["draft"]
+    text = None
+    if requirements:
+        explanation = ("Обычная подготовка недоступна: обязательное подтверждение не оценивалось. "
+                       "Результат одного локального правила его не заменяет.\n" + "\n".join(requirements))
+        if payload is None:
+            explanation += "\n" + _draft_unavailable(reason, row)
+        reason = "declared_requirements"
+    elif payload is None:
+        explanation = _draft_unavailable(reason, row)
+    else:
+        text = _draft_text(payload, tasks[task_id]["depends_on"])
+        explanation = "Черновик подготовлен по наблюдаемому плану."
+        if len(text.encode("utf-8")) > DRAFT_MAX_BYTES:
+            text, reason = None, "draft_too_large"
+            explanation = _draft_unavailable(reason, row)
+    relative = selected_project_path(project, str(Path(project.path) / observation.relative_path))
+    _confirm(project, relative, observation.stamp)
+    return DraftObservation(project.id, observation.digest, task_id, revision, reason,
+                            explanation + "\n" + _DRAFT_NOTICE, text)
 
 
 def _selected_task(observation: PlanObservation, task_id: str, label: str) -> TaskObservation:

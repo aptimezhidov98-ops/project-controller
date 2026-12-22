@@ -1,4 +1,4 @@
-"""One project's selected plan, manual definitions, and scoped quality results."""
+"""One project's selected plan, manual drafts, definitions and scoped quality results."""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ from .plan_authoring import PlanDraft, copy_plan
 from .project_plan_editor import PlanEditor
 from .project_plan_save import save_plan
 from .project_plan_view import (
+    DraftObservation,
     PlanObservation,
     QualityObservation,
     TaskObservation,
     check_task,
     load_plan,
+    prepare_observed_draft,
 )
 from .workspace_store import Project
 
@@ -98,6 +100,7 @@ class ProjectTaskPanel:
         self.plan_path: str | None = None
         self.observation: PlanObservation | None = None
         self.quality: QualityObservation | None = None
+        self.draft: DraftObservation | None = None
         self.task_id: str | None = None
         self.label = ""
         self._generation = 0
@@ -148,8 +151,10 @@ class ProjectTaskPanel:
         self.check_button = ttk.Button(frame, text="Проверить выбранный файл…", command=self.check_quality)
         self.check_button.grid(row=4, column=0, sticky="w", pady=(0, 6))
 
-        details = ttk.Frame(frame)
-        details.grid(row=5, column=0, sticky="nsew")
+        content = ttk.Notebook(frame)
+        content.grid(row=5, column=0, sticky="nsew")
+        details = ttk.Frame(content)
+        content.add(details, text="Сведения и проверка")
         details.rowconfigure(0, weight=1)
         details.columnconfigure(0, weight=1)
         self.details = tk.Text(details, wrap="word", font="TkDefaultFont", width=1, height=8, padx=8, pady=6,
@@ -158,14 +163,52 @@ class ProjectTaskPanel:
         self.details.configure(yscrollcommand=details_scroll.set)
         self.details.grid(row=0, column=0, sticky="nsew")
         details_scroll.grid(row=0, column=1, sticky="ns")
+        self._build_draft(tk, ttk, content)
         self.status_label = ttk.Label(frame, textvariable=self.status, justify="left")
         self.status_label.grid(row=6, column=0, sticky="ew", pady=(6, 0))
         frame.bind("<Configure>", self._resize)
+
+    def _build_draft(self, tk, ttk, notebook) -> None:
+        frame = ttk.Frame(notebook, padding=4)
+        notebook.add(frame, text="Черновик")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        self.draft_heading = ttk.Label(frame, text="Черновик для ручной проверки", justify="left")
+        self.draft_heading.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        actions = ttk.Frame(frame)
+        actions.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        self.prepare_draft_button = ttk.Button(actions, text="Подготовить черновик", command=self.prepare_draft)
+        self.prepare_draft_button.grid(row=0, column=0, sticky="w")
+        self.copy_draft_button = ttk.Button(actions, text="Копировать черновик", command=self.copy_draft)
+        self.copy_draft_button.grid(row=0, column=1, sticky="w", padx=6)
+        area = ttk.Frame(frame)
+        area.grid(row=2, column=0, sticky="nsew")
+        area.columnconfigure(0, weight=1)
+        area.rowconfigure(0, weight=1)
+        self.draft_text = tk.Text(area, wrap="word", font="TkDefaultFont", width=1, height=6,
+                                  padx=8, pady=6, state="disabled", exportselection=False)
+        scroll = ttk.Scrollbar(area, orient="vertical", command=self.draft_text.yview)
+        self.draft_text.configure(yscrollcommand=scroll.set)
+        self.draft_text.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        # Do not let the Text widget copy an old, unreconfirmed selection.
+        for event in ("<<Copy>>", "<Control-c>", "<Control-C>"):
+            self.draft_text.bind(event, self._copy_shortcut)
+        self.draft_text.bind("<<Cut>>", lambda _event=None: "break")
+
+    def _copy_shortcut(self, _event=None) -> str:
+        self.copy_draft()
+        return "break"
 
     def _resize(self, event) -> None:
         self.summary_label.configure(wraplength=max(1, event.width))
         self.status_label.configure(wraplength=max(1, event.width))
         self.scope_label.configure(wraplength=max(1, event.width))
+        self.draft_heading.configure(wraplength=max(1, event.width - 8))
+        if event.width < self.prepare_draft_button.winfo_reqwidth() + self.copy_draft_button.winfo_reqwidth() + 16:
+            self.copy_draft_button.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
+        else:
+            self.copy_draft_button.grid(row=0, column=1, sticky="w", padx=6, pady=0)
         width = max(self.choose.winfo_reqwidth() + self.reload.winfo_reqwidth(),
                     self.create.winfo_reqwidth() + self.edit.winfo_reqwidth())
         if event.width < width + 12:
@@ -199,7 +242,7 @@ class ProjectTaskPanel:
         self._render()
 
     def _clear_observation(self) -> None:
-        self.observation = self.quality = None
+        self.observation = self.quality = self.draft = None
         self.task_id = None
         self.label = ""
         self.scope.set("")
@@ -327,7 +370,7 @@ class ProjectTaskPanel:
 
     def _set_task(self, task: TaskObservation) -> None:
         self.task_id = task.id
-        self.quality = None
+        self.quality = self.draft = None
         self.tree.selection_set(task.id)
         self.scope_combo.configure(values=task.labels)
         self.label = task.labels[0] if task.labels else ""
@@ -355,7 +398,7 @@ class ProjectTaskPanel:
         elif label != self.label:
             self._generation += 1
             self.label = label
-            self.quality = None
+            self.quality = self.draft = None
             self.status.set("Выбран файл. Проверка ещё не выполнялась.")
             self._render()
 
@@ -375,7 +418,7 @@ class ProjectTaskPanel:
             paths.append(path)
         self._generation += 1
         token = self._generation
-        self.quality = None
+        self.quality = self.draft = None
         self.status.set("Проверяю один файл по закреплённому локальному правилу…")
         self._render()
         work = partial(check_task, project, observation, task_id=task.id, label=self.label,
@@ -391,6 +434,68 @@ class ProjectTaskPanel:
             self._render()
         self.changed()
 
+    def _draft_matches(self, token: int, value: DraftObservation) -> bool:
+        task = self._selected()
+        return (token == self._generation and self.project is not None and self.observation is not None
+                and task is not None and value.project_id == self.project.id
+                and value.plan_digest == self.observation.digest and value.task_id == task.id
+                and value.input_revision == task.input_revision and value.authorization == "not_evaluated")
+
+    def prepare_draft(self) -> None:
+        project, observation, task = self.project, self.observation, self._selected()
+        if not self._ready or self.editor is not None or project is None or observation is None or task is None:
+            return
+        self._generation += 1
+        token = self._generation
+        self.draft = None
+        self.status.set("Сверяю наблюдаемый план для ручного черновика…")
+        self._render()
+        self.start(partial(prepare_observed_draft, project, observation, task.id), partial(self._drafted, token),
+                   failure=partial(self._failure, token))
+
+    def _drafted(self, token: int, draft: DraftObservation) -> None:
+        if token == self._generation:
+            if not self._draft_matches(token, draft):
+                self._failure(token, "Выбор задачи или черновик не подтверждены.")
+                return
+            self.draft = draft
+            self.status.set("Черновик подготовлен только для ручной проверки." if draft.text is not None else
+                            "Черновик недоступен. Причина показана во вкладке «Черновик».")
+            self._render()
+        self.changed()
+
+    def copy_draft(self) -> None:
+        project, observation, draft = self.project, self.observation, self.draft
+        if (not self._ready or self.editor is not None or project is None or observation is None
+                or draft is None or draft.text is None or not self._draft_matches(self._generation, draft)):
+            return
+        self._generation += 1
+        token = self._generation
+        self.draft = None
+        self.status.set("Повторно сверяю снимок перед копированием…")
+        self._render()
+        self.start(partial(prepare_observed_draft, project, observation, draft.task_id),
+                   partial(self._copied_draft, token, draft), failure=partial(self._failure, token))
+
+    def _copied_draft(self, token: int, expected: DraftObservation, observed: DraftObservation) -> None:
+        if token != self._generation:
+            self.changed()
+            return
+        if not self._draft_matches(token, observed) or observed != expected or observed.text is None:
+            self._failure(token, "Черновик не совпадает с повторно подтверждённым снимком.")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(observed.text)
+        except Exception:  # noqa: BLE001 - a failed explicit copy must never appear successful.
+            self.draft = None
+            self.status.set("Не удалось скопировать. Подготовьте черновик заново.")
+        else:
+            self.draft = observed
+            self.status.set("Черновик скопирован для ручной проверки. Ничего не отправлено.")
+        self._render()
+        self.changed()
+
     def refresh(self, ready: bool) -> None:
         self._ready = ready
         task = self._selected()
@@ -401,6 +506,10 @@ class ProjectTaskPanel:
         self.reload.configure(state="normal" if enabled and self.plan_path is not None else "disabled")
         self.scope_combo.configure(state="readonly" if enabled and task and task.labels else "disabled")
         self.check_button.configure(state="normal" if enabled and task and self.label and not task.unavailable else "disabled")
+        self.prepare_draft_button.configure(state="normal" if enabled and task is not None else "disabled")
+        can_copy = (enabled and self.draft is not None and self.draft.text is not None
+                    and self._draft_matches(self._generation, self.draft))
+        self.copy_draft_button.configure(state="normal" if can_copy else "disabled")
 
     def _render(self) -> None:
         if self.project is None:
@@ -429,4 +538,12 @@ class ProjectTaskPanel:
         self.details.delete("1.0", "end")
         self.details.insert("1.0", text)
         self.details.configure(state="disabled")
+        draft = self.draft
+        draft_text = (draft.text or draft.explanation) if draft is not None else (
+            "Выберите задачу и нажмите «Подготовить черновик». Текст не отправляется и не копируется автоматически. "
+            "Разрешение на исполнение не оценено.")
+        self.draft_text.configure(state="normal")
+        self.draft_text.delete("1.0", "end")
+        self.draft_text.insert("1.0", draft_text)
+        self.draft_text.configure(state="disabled")
         self.refresh(self._ready)
