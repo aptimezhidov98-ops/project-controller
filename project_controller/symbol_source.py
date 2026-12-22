@@ -16,14 +16,12 @@ from .local_file import validate_local_path
 from .python_function_inventory import definition_locations
 from .python_imports import CONTEXT_MAX_TOKENS, definition_start_line
 from .quality import MAX_SOURCE_BYTES
+from .source_paths import bounded_label, permitted_source_path
 
 _MAX_PATH_BYTES = 512
 _MAX_SOURCE_SLICE = 4096
 _MAX_WIRE_BYTES = 16384
 _PHYSICAL_LINES = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
-_SENSITIVE_PARTS = {".git", ".ssh", ".aws", ".codex", ".env", ".config", "secret", "secrets", "credential",
-                    "credentials", "password", "passwords", "token", "tokens", "private_key", "private_keys",
-                    "api_key", "api_keys", "api-key", "api-keys", "private-keys", "private-key"}
 _UNAVAILABLE = (OSError, ValueError, subprocess.SubprocessError)
 
 
@@ -68,24 +66,8 @@ class _Unavailable(ValueError):
     """A fixed reason code; never a source-derived diagnostic."""
 
 
-def _bounded_label(value: str, limit: int) -> bool:
-    try:
-        return bool(value) and value.isprintable() and len(value.encode("utf-8")) <= limit
-    except UnicodeError:
-        return False
-
-
-def _literal_path(path: str) -> bool:
-    if (not _bounded_label(path, _MAX_PATH_BYTES) or not path.endswith(".py")
-            or "\\" in path or ":" in path or looks_sensitive(path)):
-        return False
-    parts = path.split("/")
-    return all(part not in {"", ".", ".."} and part.casefold().removesuffix(".py") not in _SENSITIVE_PARTS
-               for part in parts)
-
-
 def _qualified_name(value: str) -> bool:
-    if not _bounded_label(value, _MAX_PATH_BYTES) or looks_sensitive(value):
+    if not bounded_label(value, _MAX_PATH_BYTES) or looks_sensitive(value):
         return False
     parts = value.split(".")
     if parts[0] == "<locals>" or parts[-1] == "<locals>" or ".<locals>.<locals>." in value:
@@ -112,7 +94,7 @@ def _arguments(argv: list[str]) -> SymbolRequest:
         validate_local_path(repo)
     except ValueError:
         parser.error("Invalid repository path.")
-    if not _bounded_label(repo, 4096) or not exact_oid(commit) or not _literal_path(path) or not _qualified_name(definition):
+    if not bounded_label(repo, 4096) or not exact_oid(commit) or not (path.endswith(".py") and permitted_source_path(path)) or not _qualified_name(definition):
         parser.error("Invalid local identity.")
     line = None
     if args.expect_line is not None:

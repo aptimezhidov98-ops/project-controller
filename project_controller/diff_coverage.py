@@ -11,6 +11,7 @@ from typing import TypedDict
 from .admission import CheckFiles, read_quality_manifest
 from .change_context import render_change_context
 from .context_imports import ReadMode
+from .context_manifest import ContextPins, render_source_manifest
 from .context_read_comparison import compare_direct_import_reads
 from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
@@ -216,12 +217,18 @@ def _report_paths(
     return rows, summary, code
 
 
+class _ManifestParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("Invalid local source manifest arguments; see diff-coverage --help.")
+
+
 def _parser(argv: list[str]) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="project_controller diff-coverage", allow_abbrev=False,
-                                     description="List coverage of exact local Git changes without acceptance.")
+    supplied = {arg.partition("=")[0] for arg in argv}
+    parser_type = _ManifestParser if "--with-source-manifest" in supplied else argparse.ArgumentParser
+    parser = parser_type(prog="project_controller diff-coverage", allow_abbrev=False,
+                         description="List coverage of exact local Git changes without acceptance.")
     for name in ("repository", "base", "result"):
         parser.add_argument("--" + name, required=True, action="append")
-    supplied = {arg.partition("=")[0] for arg in argv}
     value_options = _EVIDENCE_FLAGS + tuple(name for name in PREVIOUS_REPAIR_OPTIONS if "--" + name in supplied)
     for flag in value_options:
         parser.add_argument("--" + flag, action="append")
@@ -246,6 +253,9 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
 
 
 def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    if "--with-source-manifest" in supplied:
+        parser.add_argument("--with-source-manifest", action="count", default=0,
+                            help="report bounded source accounting, not source contents")
     if "--with-static-calls" in supplied:
         parser.add_argument("--with-static-calls", action="count", default=0,
                             help="report bounded syntactic calls and references, never runtime coverage")
@@ -264,6 +274,7 @@ class _ContextOptions:
     mode: ReadMode
     compare: bool
     static_calls: bool
+    manifest: bool
 
 
 def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -272,7 +283,10 @@ def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, 
     uses = getattr(args, "with_static_calls", 0)
     if uses and (uses != 1 or not imports or compare):
         parser.error("Use --with-static-calls once with --format context --with-direct-imports, without comparison.")
-    return _ContextOptions(context, imports, mode, compare, bool(uses))
+    manifest = getattr(args, "with_source_manifest", 0)
+    if manifest and (manifest != 1 or not context or uses or compare):
+        parser.error("Use --with-source-manifest once with --format context, without static calls or comparison.")
+    return _ContextOptions(context, imports, mode, compare, bool(uses), bool(manifest))
 
 
 def _arguments(
@@ -357,6 +371,14 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
     return bool(assess), bool(follow)
 
 
+def _context_report(repository: LocalGit, pins: ContextPins, changes: list[ChangedPath], options: _ContextOptions) -> str:
+    if options.manifest:
+        return render_source_manifest(repository, pins, changes, imports=options.imports, mode=options.mode)
+    return render_change_context(repository, pins.base_commit, pins.result_commit, changes,
+                                 import_tree=pins.result_tree if options.imports else None,
+                                 mode=options.mode, static_calls=options.static_calls)
+
+
 def diff_coverage_command(argv: list[str]) -> int:
     path, base, result, evidence, assess, follow, advisories, context, previous = _arguments(
         _parser(argv), argv)
@@ -367,8 +389,7 @@ def diff_coverage_command(argv: list[str]) -> int:
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
         if context.enabled:
-            print(render_change_context(repository, base, result, changes, import_tree=result_tree if context.imports else None,
-                                        mode=context.mode, static_calls=context.static_calls))
+            print(_context_report(repository, ContextPins(base, base_tree, result, result_tree), changes, context))
             return 0
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
@@ -385,7 +406,8 @@ def diff_coverage_command(argv: list[str]) -> int:
             _attach_advisory(report, repository, changes, advisories)
             encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
     except InventoryError as error:
-        print(f"project-controller: {error}", file=sys.stderr)
+        diagnostic = "Source manifest inventory unavailable." if context.manifest else str(error)
+        print(f"project-controller: {diagnostic}", file=sys.stderr)
         return 1
     except (OSError, ValueError, subprocess.SubprocessError, TimeoutError):
         print("project-controller: Incomplete local change inventory or invalid pinned evidence.", file=sys.stderr)

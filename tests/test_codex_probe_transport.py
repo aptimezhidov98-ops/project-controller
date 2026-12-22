@@ -139,6 +139,20 @@ class ProbeTransportTests(unittest.TestCase):
                 pass
             cleanup.assert_called_once_with()
 
+    def test_persistent_workspace_sharing_violation_surfaces_at_deadline(self):
+        locked = PermissionError("fixture: persistent sharing violation")
+        locked.winerror = 32
+        with (patch("project_controller.codex_probe_transport.TemporaryDirectory") as factory,
+              patch("project_controller.codex_probe_transport.monotonic", side_effect=[10, 10.5, 11]),
+              patch("project_controller.codex_probe_transport.sleep") as delay):
+            cleanup = factory.return_value.cleanup
+            cleanup.side_effect = locked
+            with self.assertRaises(PermissionError) as failure, probe_workspace(self.root):
+                pass
+            self.assertIs(failure.exception, locked)
+            self.assertEqual(cleanup.call_count, 2)
+            delay.assert_called_once_with(0.05)
+
     def test_bounded_process_captures_success_and_refuses_overflow(self):
         with patch.dict(os.environ, {}, clear=False):
             env = dict(os.environ)

@@ -14,6 +14,7 @@ from .git_change_inventory import LocalGit, TreePythonFile
 from .python_call_hints import StaticUses, UseHint, inspect_static_uses
 from .python_imports import ImportRef, collect_tree_imports, parse_python_source
 from .quality import MAX_SOURCE_BYTES
+from .source_paths import permitted_manifest_path
 
 _MAX_SCAN_FILES = 48
 _MIN_BATCH_FILES = 10
@@ -94,27 +95,34 @@ def _matching_imports(path: str, refs: list[ImportRef], targets: dict[str, set[s
 @dataclass(frozen=True)
 class _FileObservation:
     imports: list[ImportHint]
-    unverified: bool
+    reason: str
     uses: StaticUses
+
+    @property
+    def unverified(self) -> bool:
+        return self.reason != "inspected"
 
 
 def _inspect_file(read_blob: Callable[[str], bytes | None], file: TreePythonFile, targets: dict[str, set[str]], *,
                   max_tokens: int, deadline: float | None) -> _FileObservation:
-    missing = _FileObservation([], True, StaticUses(unknown=deadline is not None))
+    unknown = StaticUses(unknown=deadline is not None)
+    missing = _FileObservation([], "read_unavailable_or_size_limit", unknown)
     try:
         data = read_blob(file.blob) if file.blob else None
         if data is None or (deadline is not None and monotonic() >= deadline):
             return missing
-        tree, _ = parse_python_source(data, max_tokens=max_tokens)
+        tree, parse_issues = parse_python_source(data, max_tokens=max_tokens)
         if tree is None:
-            return missing
+            reason = "parse_limit" if "source_too_complex" in parse_issues else "unparseable_or_unsupported_source"
+            return _FileObservation([], reason, unknown)
         refs, issues = collect_tree_imports(tree, file.path)
         partial = bool(issues) or any("*" in ref.members for ref in refs)
         uses = (inspect_static_uses(tree, file.path, targets, import_uncertain=partial)
                 if deadline is not None else StaticUses())
         if deadline is not None and monotonic() >= deadline:
             return missing
-        return _FileObservation(_matching_imports(file.path, refs, targets), partial, uses)
+        return _FileObservation(_matching_imports(file.path, refs, targets),
+                                "inspected_partial" if partial else "inspected", uses)
     except _UNAVAILABLE:
         return missing
 
@@ -132,12 +140,13 @@ def _select_scan_files(files: list[TreePythonFile]) -> list[TreePythonFile]:
     return tests[:test_count] + ordinary[:_MAX_SCAN_FILES - test_count]
 
 
-def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile], *, mode: ReadMode
-                          ) -> tuple[Callable[[str], bytes | None], ReadRoute]:
+def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile], *, mode: ReadMode,
+                          original_regular_count: int | None = None) -> tuple[Callable[[str], bytes | None], ReadRoute]:
     oids = tuple(file.blob for file in selection if file.blob is not None)
     if not oids:
         return partial(repository.blob, limit=MAX_SOURCE_BYTES), "not_run"
-    if mode == "sequential" or len(oids) < _MIN_BATCH_FILES:
+    route_count = len(oids) if original_regular_count is None else original_regular_count
+    if mode == "sequential" or route_count < _MIN_BATCH_FILES:
         return partial(repository.blob, limit=MAX_SOURCE_BYTES), "sequential"
     try:
         blobs = repository.blobs(oids, MAX_SOURCE_BYTES)
@@ -174,3 +183,73 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
         unknown_uses += found.uses.unknown
     return ContextImports(hints, inspected, len(files), unverified, ambiguous, unavailable,
                           selection=tuple(selection), mode_used=route, uses=uses, unknown_uses=unknown_uses)
+
+
+@dataclass(frozen=True)
+class TargetResolution:
+    """Changed modules/files considered for import matching, not result-tree file counts."""
+    resolved_modules: int
+    ambiguous_files: int
+    unavailable_files: int
+
+    @property
+    def state(self) -> Literal["resolved", "no_applicable_target", "partial", "unresolved"]:
+        if self.ambiguous_files or self.unavailable_files:
+            return "partial" if self.resolved_modules else "unresolved"
+        return "resolved" if self.resolved_modules else "no_applicable_target"
+
+
+@dataclass(frozen=True)
+class ScanSources:
+    """The entire enumerated tree supplies counts; only allowed selected paths have details."""
+    total: int
+    counts: Counter[str]
+    details: dict[str, str]
+    targets: TargetResolution
+
+
+def _manifest_selection(files: list[TreePythonFile], *, targets: TargetResolution
+                        ) -> tuple[Counter[str], list[TreePythonFile], int]:
+    canonical = set(_select_scan_files(files)) if targets.resolved_modules else set()
+    eligible: list[TreePythonFile] = []
+    counts: Counter[str] = Counter()
+    for file in files:
+        if not permitted_manifest_path(file.path):
+            counts["filtered_path"] += 1
+        elif not targets.resolved_modules:
+            reason = "target_resolution_unavailable" if targets.state == "unresolved" else "no_applicable_target"
+            counts[reason] += 1
+        elif file not in canonical:
+            counts["omitted_file_cap"] += 1
+        else:
+            eligible.append(file)
+    return counts, sorted(eligible, key=lambda file: (not is_test_path(file.path), file.path)), sum(
+        file.blob is not None for file in canonical)
+
+
+def observe_scan_sources(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
+                         max_tokens: int, mode: ReadMode) -> ScanSources | None:
+    try:
+        files = repository.python_files(tree)
+    except _UNAVAILABLE:
+        return None
+    if len(files) != len({file.path for file in files}):
+        return None
+    targets, ambiguous, unavailable = _targets(changed, files)
+    resolution = TargetResolution(len(targets), ambiguous, unavailable)
+    counts, eligible, regular_count = _manifest_selection(files, targets=resolution)
+    # Do not submit a filtered OID to Git, even as a batch size query.
+    read_blob = None
+    if eligible and monotonic() < repository.deadline:
+        read_blob, _ = _selected_blob_reader(repository, eligible, mode=mode, original_regular_count=regular_count)
+    details: dict[str, str] = {}
+    for file in eligible:
+        if file.blob is None:
+            reason = "unsupported_tree_entry"
+        elif read_blob is None or monotonic() >= repository.deadline:
+            reason = "not_attempted_deadline"
+        else:
+            reason = _inspect_file(read_blob, file, targets, max_tokens=max_tokens, deadline=None).reason
+        counts[reason] += 1
+        details[file.path] = reason
+    return ScanSources(len(files), counts, details, resolution)

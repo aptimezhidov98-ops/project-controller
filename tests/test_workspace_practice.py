@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from project_controller import practice_launcher as launcher
+from project_controller.codex_probe_transport import probe_workspace
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "examples" / "rehearse_coordinator_screen.py"
@@ -84,9 +85,9 @@ class WorkspaceProtocolTests(unittest.TestCase):
             self.assertIsNone(transport.run("A"))
             run.assert_called_once()
 
-    def test_real_transport_discards_oversized_stdout_and_stderr(self):
-        with tempfile.TemporaryDirectory() as directory:
-            examples = Path(directory) / "examples"
+    def _run_oversized_trial(self):
+        with probe_workspace() as directory:
+            examples = directory / "examples"
             examples.mkdir()
             for filename in launcher._REQUIRED:
                 (examples / filename).touch()
@@ -94,6 +95,42 @@ class WorkspaceProtocolTests(unittest.TestCase):
                 "import sys; sys.stderr.write('PRIVATE'); sys.stdout.write('x' * 10000)", encoding="utf-8")
             transport = launcher._PracticeLauncher(examples, sys.executable)
             self.assertIsNone(transport.run("A"))
+
+    def test_real_transport_discards_oversized_stdout_and_stderr(self):
+        self._run_oversized_trial()
+
+    def test_sharing_delay_after_reaped_trial_retries_cleanup_not_the_child(self):
+        # Reproduce the Windows error at the disposal boundary on any host; do
+        # not claim this identifies the process that held the directory in CI.
+        children = []
+        popen = subprocess.Popen
+        real_cleanup = tempfile.TemporaryDirectory.cleanup
+        attempts = 0
+
+        def start(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def delayed_cleanup(directory):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                self.assertEqual(len(children), 1)
+                child = children.pop()
+                self.assertIsNotNone(child.returncode, "child must be reaped before removing its working directory")
+                self.assertTrue(child.stdout.closed)
+                del child
+                error = PermissionError("fixture: temporary sharing violation")
+                error.winerror = 32
+                raise error
+            return real_cleanup(directory)
+
+        with (patch.object(subprocess, "Popen", side_effect=start) as launched,
+              patch.object(tempfile.TemporaryDirectory, "cleanup", delayed_cleanup)):
+            self._run_oversized_trial()
+        self.assertGreaterEqual(attempts, 2)
+        launched.assert_called_once()
 
     def test_previews_must_be_complete_and_exact(self):
         transport = launcher.practice_launcher()
