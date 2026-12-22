@@ -1,0 +1,400 @@
+"""Real, local SQLite workspace contracts; no model, Git, or project file reads."""
+
+import os
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from project_controller.workspace_store import (
+    WorkspaceError,
+    WorkspaceStore,
+    workspace_directory,
+)
+
+
+def uid():
+    return str(uuid4())
+
+
+class WorkspaceStoreTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.data = self.root / "app data"
+        self.first = self.root / "Проект один"
+        self.second = self.root / "Other project"
+        self.first.mkdir()
+        self.second.mkdir()
+        self.store = WorkspaceStore(self.data)
+
+    def test_project_conversations_and_literal_utf8_are_isolated_after_restart(self):
+        first = self.store.add_project(str(self.first))
+        second = self.store.add_project(str(self.second))
+        self.assertNotEqual(first.id, second.id)
+        self.assertEqual(self.store.add_project(str(self.first)).id, first.id)
+        conversation, other = uid(), uid()
+        body = "Сделай проверку.\n'; DROP TABLE messages; --\nHello 🐈"
+        message = self.store.save_draft(first.id, conversation, uid(), body, new_conversation=True)
+        self.store.save_draft(second.id, other, uid(), "Separate", new_conversation=True)
+        reopened = WorkspaceStore(self.data)
+        self.assertEqual({p.id for p in reopened.projects().items}, {first.id, second.id})
+        self.assertEqual([c.id for c in reopened.conversations(first.id).items], [conversation])
+        self.assertEqual([m.body for m in reopened.messages(first.id, conversation).items], [body])
+        with self.assertRaises(WorkspaceError):
+            reopened.messages(first.id, other)
+        self.assertEqual(message.body, body)
+        with self.assertRaises(WorkspaceError):
+            reopened.save_draft(second.id, other, message.id, body, new_conversation=False)
+        self.assertEqual(list(self.first.iterdir()), [])
+        self.assertEqual(list(self.second.iterdir()), [])
+
+    def test_no_empty_record_and_exact_body_byte_limit(self):
+        project = self.store.add_project(str(self.first))
+        cid = uid()
+        for bad in ("", " \n\t", "я" * 8193, "\ud800", b"not text"):
+            with self.subTest(length=len(bad)), self.assertRaises(WorkspaceError):
+                self.store.save_draft(project.id, cid, uid(), bad, new_conversation=True)
+        self.assertEqual(self.store.conversations(project.id).items, ())
+        exact = "я" * 8192
+        self.assertEqual(self.store.save_draft(project.id, cid, uid(), exact, new_conversation=True).body, exact)
+
+    def test_exact_replay_after_uncertain_commit_is_not_a_second_message(self):
+        first = self.store.add_project(str(self.first))
+        cid, mid = uid(), uid()
+        original = sqlite3.connect
+
+        class LostCommit(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                raise sqlite3.OperationalError("simulated lost commit acknowledgement")
+
+        def connect(*args, **kwargs):
+            return original(*args, **kwargs, factory=LostCommit)
+
+        with (patch("project_controller.workspace_store.sqlite3.connect", side_effect=connect),
+              self.assertRaises(WorkspaceError)):
+            self.store.save_draft(first.id, cid, mid, "literal", new_conversation=True)
+        saved = self.store.save_draft(first.id, cid, mid, "literal", new_conversation=True)
+        self.assertEqual(self.store.messages(first.id, cid).items, (saved,))
+        with self.assertRaises(WorkspaceError):
+            self.store.save_draft(first.id, cid, mid, "different", new_conversation=True)
+
+    def test_project_identity_is_not_silently_retargeted(self):
+        project = self.store.add_project(str(self.first))
+        cid = uid()
+        self.store.save_draft(project.id, cid, uid(), "Old", new_conversation=True)
+        self.first.rename(self.root / "Moved")
+        self.assertFalse(self.store.project_available(project))
+        self.first.mkdir()
+        self.assertFalse(self.store.project_available(project))
+        replacement = self.store.add_project(str(self.first))
+        self.assertNotEqual(project.id, replacement.id)
+        self.assertEqual(self.store.conversations(replacement.id).items, ())
+        self.assertEqual(self.store.messages(project.id, cid).items[0].body, "Old")
+        with self.assertRaises(WorkspaceError):
+            self.store.save_draft(project.id, cid, uid(), "No", new_conversation=False)
+
+    def test_project_and_conversation_binding_and_bounded_history(self):
+        first, second = self.store.add_project(str(self.first)), self.store.add_project(str(self.second))
+        cid = uid()
+        for index in range(5):
+            self.store.save_draft(first.id, cid, uid(), str(index), new_conversation=index == 0)
+        with self.assertRaises(WorkspaceError):
+            self.store.save_draft(second.id, cid, uid(), "No", new_conversation=True)
+        with self.assertRaises(WorkspaceError):
+            self.store.save_draft(first.id, uid(), uid(), "No", new_conversation=False)
+        page = self.store.messages(first.id, cid, limit=2)
+        self.assertEqual([m.body for m in page.items], ["4", "3"])
+        page = self.store.messages(first.id, cid, before=page.next_before, limit=2)
+        self.assertEqual([m.body for m in page.items], ["2", "1"])
+        page = self.store.messages(first.id, cid, before=page.next_before, limit=2)
+        self.assertEqual([m.body for m in page.items], ["0"])
+        self.assertIsNone(page.next_before)
+        with self.assertRaises(WorkspaceError):
+            self.store.messages(first.id, cid, limit=10000)
+
+    def test_busy_write_preserves_committed_records_and_can_retry(self):
+        project = self.store.add_project(str(self.first))
+        cid, mid = uid(), uid()
+        with sqlite3.connect(self.store.path) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(WorkspaceError):
+                self.store.save_draft(project.id, cid, mid, "still here", new_conversation=True)
+            lock.rollback()
+        self.assertEqual(self.store.conversations(project.id).items, ())
+        self.store.save_draft(project.id, cid, mid, "still here", new_conversation=True)
+        self.assertEqual(len(self.store.messages(project.id, cid).items), 1)
+
+    def test_concurrent_distinct_messages_are_saved_once(self):
+        project = self.store.add_project(str(self.first))
+        cid = uid()
+        self.store.save_draft(project.id, cid, uid(), "first", new_conversation=True)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def write(body):
+            try:
+                barrier.wait(timeout=5)
+                self.store.save_draft(project.id, cid, uid(), body, new_conversation=False)
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=write, args=(str(i),)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual({m.body for m in self.store.messages(project.id, cid).items}, {"first", "0", "1"})
+
+    def test_incompatible_schema_and_corrupt_file_are_never_reinitialized(self):
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("PRAGMA user_version=9")
+        original = self.store.path.read_bytes()
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(self.data)
+        self.assertEqual(self.store.path.read_bytes(), original)
+        self.store.path.write_bytes(b"not SQLite")
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(self.data)
+        self.assertEqual(self.store.path.read_bytes(), b"not SQLite")
+
+    def test_extra_schema_object_and_private_permissions(self):
+        if os.name != "nt":
+            self.assertEqual(self.store.path.stat().st_mode & 0o077, 0)
+            self.assertEqual(self.data.stat().st_mode & 0o077, 0)
+        with sqlite3.connect(self.store.path) as db:
+            # sqliteX is not the reserved sqlite_ prefix.
+            db.execute("CREATE TABLE sqliteX(a TEXT)")
+        original = self.store.path.read_bytes()
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(self.data)
+        self.assertEqual(self.store.path.read_bytes(), original)
+
+    def test_redirected_project_or_storage_is_not_followed(self):
+        target = self.root / "redirect"
+        try:
+            target.symlink_to(self.first, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            # Some Windows accounts cannot create links; still reject a file
+            # used as a directory, without changing its contents.
+            target.write_text("untouched")
+        with self.assertRaises(WorkspaceError):
+            self.store.add_project(str(target))
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(target / "data")
+        self.assertFalse((self.first / "data").exists())
+
+    def test_missing_database_during_session_is_not_created_again(self):
+        self.store.path.unlink()
+        with self.assertRaises(WorkspaceError):
+            self.store.projects()
+        self.assertFalse(self.store.path.exists())
+
+    def test_unsafe_database_file_or_sidecar_is_rejected(self):
+        outside = self.root / "unrelated.txt"
+        outside.write_text("untouched")
+        try:
+            os.link(outside, self.store.path.with_name(self.store.path.name + "-journal"))
+        except (OSError, NotImplementedError):
+            # Windows filesystems without hardlinks still exercise directory validation.
+            self.store.path.with_name(self.store.path.name + "-journal").mkdir()
+        with self.assertRaises(WorkspaceError):
+            self.store.projects()
+        self.assertEqual(outside.read_text(), "untouched")
+
+    def test_path_validation_is_metadata_only(self):
+        (self.first / "private.txt").write_text("never read")
+        with (patch("pathlib.Path.iterdir", side_effect=AssertionError("source scan")),
+              patch("pathlib.Path.open", side_effect=AssertionError("source read"))):
+            project = self.store.add_project(str(self.first))
+            self.assertTrue(self.store.project_available(project))
+        for value in ("relative", "//server/share", "https://example.com/a", str(self.first / ".." / self.second.name)):
+            with self.assertRaises(WorkspaceError):
+                self.store.add_project(value)
+
+    def test_empty_or_orphaned_database_is_not_recreated(self):
+        self.store.path.unlink()
+        self.store.path.touch(mode=0o600)
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(self.data)
+        self.assertEqual(self.store.path.read_bytes(), b"")
+        self.store.path.unlink()
+        journal = self.store.path.with_name(self.store.path.name + "-journal")
+        journal.write_bytes(b"old recovery data")
+        os.chmod(journal, 0o600)
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(self.data)
+        self.assertFalse(self.store.path.exists())
+        self.assertEqual(journal.read_bytes(), b"old recovery data")
+
+    def test_database_replaced_with_hardlink_is_not_opened(self):
+        outside = self.root / "other.sqlite3"
+        outside.write_bytes(self.store.path.read_bytes())
+        self.store.path.unlink()
+        try:
+            os.link(outside, self.store.path)
+        except (OSError, NotImplementedError):
+            self.store.path.mkdir()
+        original = outside.read_bytes()
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(self.data)
+        self.assertEqual(outside.read_bytes(), original)
+
+    def _damaged_fixture(self, case):
+        store = WorkspaceStore(self.root / f"damaged-{case}")
+        project = store.add_project(str(self.first))
+        cid, mid = uid(), uid()
+        store.save_draft(project.id, cid, mid, "literal", new_conversation=True)
+        return store, project, cid, mid
+
+    def _assert_bad_page(self, store, query):
+        # SQLite's physical and relational checks can pass semantically bad rows.
+        with sqlite3.connect(store.path) as db:
+            self.assertEqual(db.execute("PRAGMA quick_check(1)").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        original = store.path.read_bytes()
+        reopened = WorkspaceStore(store.directory)
+        with self.assertRaises(WorkspaceError):
+            query(reopened)
+        self.assertEqual(store.path.read_bytes(), original)
+
+    def test_semantically_corrupted_message_fields_are_not_returned(self):
+        for field, value in (("body", sqlite3.Binary(b"valid length blob")), ("body", "  "),
+                             ("id", "invalid-message-id"), ("seq", 0),
+                             ("saved_at", "2026-99-99T12:00:00+00:00")):
+            with self.subTest(field=field, value=value):
+                store, project, cid, mid = self._damaged_fixture(uid())
+                with sqlite3.connect(store.path) as db:
+                    db.execute(f"UPDATE messages SET {field}=? WHERE id=?", (value, mid))
+                self._assert_bad_page(store, lambda opened, pid=project.id, cid=cid: opened.messages(pid, cid))
+
+    def test_semantically_corrupted_conversation_fields_are_not_returned(self):
+        for field, value in (("title", sqlite3.Binary(b"title")), ("title", "x" * 61),
+                             ("title", "bad\nlabel"), ("seq", -1),
+                             ("created_at", sqlite3.Binary(b"time"))):
+            with self.subTest(field=field, value=value):
+                store, project, cid, _ = self._damaged_fixture(uid())
+                with sqlite3.connect(store.path) as db:
+                    db.execute(f"UPDATE conversations SET {field}=? WHERE id=?", (value, cid))
+                self._assert_bad_page(store, lambda opened, pid=project.id: opened.conversations(pid))
+                with self.assertRaises(WorkspaceError):
+                    store.messages(project.id, cid)
+
+    def test_semantically_corrupted_project_fields_and_key_are_not_returned(self):
+        for field, value in (("path", sqlite3.Binary(b"path")), ("path", "relative"),
+                             ("path_key", "different"), ("device", "-1"), ("inode", "0"),
+                             ("created_at", "not a timestamp"), ("seq", 0)):
+            with self.subTest(field=field, value=value):
+                store, project, _, _ = self._damaged_fixture(uid())
+                with sqlite3.connect(store.path) as db:
+                    db.execute(f"UPDATE projects SET {field}=? WHERE id=?", (value, project.id))
+                self._assert_bad_page(store, lambda opened: opened.projects())
+                with self.assertRaises(WorkspaceError):
+                    store.conversations(project.id)
+
+    def test_invalid_parent_ids_with_consistent_foreign_keys_are_rejected(self):
+        store, project, cid, _ = self._damaged_fixture(uid())
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE projects SET id='bad-project' WHERE id=?", (project.id,))
+            db.execute("UPDATE conversations SET project_id='bad-project' WHERE project_id=?", (project.id,))
+            db.execute("UPDATE messages SET project_id='bad-project' WHERE project_id=?", (project.id,))
+        self._assert_bad_page(store, lambda opened: opened.projects())
+
+        store, project, cid, _ = self._damaged_fixture(uid())
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE conversations SET id='bad-conversation' WHERE id=?", (cid,))
+            db.execute("UPDATE messages SET conversation_id='bad-conversation' WHERE conversation_id=?", (cid,))
+        self._assert_bad_page(store, lambda opened: opened.conversations(project.id))
+
+    def test_page_lookahead_and_exact_replay_validate_existing_records(self):
+        store, project, cid, mid = self._damaged_fixture(uid())
+        store.save_draft(project.id, cid, uid(), "new", new_conversation=False)
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE messages SET saved_at='bad-time' WHERE id=?", (mid,))
+        self._assert_bad_page(store, lambda opened: opened.messages(project.id, cid, limit=1))
+        original = store.path.read_bytes()
+        with self.assertRaises(WorkspaceError):
+            store.save_draft(project.id, cid, mid, "literal", new_conversation=True)
+        self.assertEqual(store.path.read_bytes(), original)
+
+    def test_replay_validates_parent_and_duplicate_project_key_not_retargeted(self):
+        store, project, cid, mid = self._damaged_fixture(uid())
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE conversations SET title=? WHERE id=?", (sqlite3.Binary(b"title"), cid))
+        original = store.path.read_bytes()
+        with self.assertRaises(WorkspaceError):
+            store.save_draft(project.id, cid, mid, "literal", new_conversation=True)
+        self.assertEqual(store.path.read_bytes(), original)
+        store, project, _, _ = self._damaged_fixture(uid())
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE projects SET path_key='bad-key' WHERE id=?", (project.id,))
+        original = store.path.read_bytes()
+        with self.assertRaises(WorkspaceError):
+            store.add_project(str(self.first))
+        self.assertEqual(store.path.read_bytes(), original)
+
+    def test_corrupted_identity_at_same_path_cannot_be_silently_bypassed(self):
+        store, project, _, _ = self._damaged_fixture(uid())
+        with sqlite3.connect(store.path) as db:
+            db.execute("UPDATE projects SET inode='0' WHERE id=?", (project.id,))
+        original = store.path.read_bytes()
+        with self.assertRaises(WorkspaceError):
+            store.add_project(str(self.first))
+        self.assertEqual(store.path.read_bytes(), original)
+
+    def _same_id_race(self, bodies):
+        store = WorkspaceStore(self.root / uid())
+        project = store.add_project(str(self.first))
+        cid, mid = uid(), uid()
+        results, refused = [], []
+        barrier = threading.Barrier(2)
+
+        def write(body):
+            barrier.wait(timeout=5)
+            try:
+                results.append(store.save_draft(project.id, cid, mid, body, new_conversation=True))
+            except WorkspaceError:
+                refused.append(body)
+
+        threads = [threading.Thread(target=write, args=(body,)) for body in bodies]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        if bodies[0] == bodies[1]:
+            self.assertEqual(len(results), 2)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(refused, [])
+        else:
+            self.assertEqual(len(results), 1)
+            self.assertEqual(len(refused), 1)
+        self.assertEqual(store.messages(project.id, cid).items, (results[0],))
+
+    def test_same_id_concurrent_exact_replays_and_conflicts(self):
+        for bodies in (("same", "same"), ("first", "different")):
+            with self.subTest(bodies=bodies):
+                self._same_id_race(bodies)
+
+    def test_history_cursor_stays_stable_during_new_inserts(self):
+        project = self.store.add_project(str(self.first))
+        cid = uid()
+        for index in range(5):
+            self.store.save_draft(project.id, cid, uid(), str(index), new_conversation=index == 0)
+        first = self.store.messages(project.id, cid, limit=2)
+        self.store.save_draft(project.id, cid, uid(), "later", new_conversation=False)
+        second = self.store.messages(project.id, cid, before=first.next_before, limit=2)
+        third = self.store.messages(project.id, cid, before=second.next_before, limit=2)
+        self.assertEqual([m.body for m in first.items + second.items + third.items], ["4", "3", "2", "1", "0"])
+        self.assertIsNone(third.next_before)
+
+    def test_platform_data_path_never_uses_selected_project(self):
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(self.root), "LOCALAPPDATA": str(self.root)}):
+            self.assertEqual(workspace_directory().parent.parent, self.root)
