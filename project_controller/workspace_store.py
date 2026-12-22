@@ -188,12 +188,16 @@ def _is_redirected(info: os.stat_result) -> bool:
 def _directory_info(path: Path, *, create: bool = False) -> os.stat_result:
     # Metadata only; never resolve through links or enumerate selected contents.
     for part in (*reversed(path.parents), path):
-        if create:
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            if not create:
+                raise
             try:
                 part.mkdir(mode=0o700)
             except FileExistsError:
-                pass
-        info = part.lstat()
+                pass  # A cooperating creator may have won the race.
+            info = part.lstat()
         if not stat.S_ISDIR(info.st_mode) or _is_redirected(info):
             raise WorkspaceError("Папка недоступна или перенаправлена.")
     return info

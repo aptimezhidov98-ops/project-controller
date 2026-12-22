@@ -395,6 +395,70 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.assertEqual([m.body for m in first.items + second.items + third.items], ["4", "3", "2", "1", "0"])
         self.assertIsNone(third.next_before)
 
+    def test_existing_ancestors_are_never_passed_to_mkdir(self):
+        target = self.root / "missing parent" / "workspace-v1"
+        original = Path.mkdir
+        calls = []
+
+        def windows_like_mkdir(path, *args, **kwargs):
+            calls.append(path)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return original(path, *args, **kwargs)
+            # Windows may report ACCESS_DENIED instead of FILE_EXISTS for C:\.
+            denied = PermissionError("fixture WinError 5")
+            denied.winerror = 5
+            raise denied
+
+        with patch.object(Path, "mkdir", windows_like_mkdir):
+            opened = WorkspaceStore(target)
+            self.assertTrue(opened.path.is_file())
+            self.assertEqual(calls, [target.parent, target])
+            calls.clear()
+            WorkspaceStore(target)
+            self.assertEqual(calls, [])
+
+    def test_competing_directory_creation_rechecks_the_result(self):
+        target = self.root / "competing" / "workspace-v1"
+        original = Path.mkdir
+
+        def competing(path, *args, **kwargs):
+            if path == target:
+                original(path, *args, **kwargs)
+                raise FileExistsError("fixture competing directory creation")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", competing):
+            self.assertTrue(WorkspaceStore(target).path.is_file())
+
+        unsafe = self.root / "competing-file"
+        def competing_file(path, *args, **kwargs):
+            if path == unsafe:
+                path.write_bytes(b"untouched")
+                raise FileExistsError("fixture competing non-directory")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", competing_file), self.assertRaises(WorkspaceError):
+            WorkspaceStore(unsafe)
+        self.assertEqual(unsafe.read_bytes(), b"untouched")
+
+    def test_failed_metadata_does_not_trigger_directory_creation(self):
+        target = self.root / "denied"
+        original = Path.lstat
+
+        def inaccessible(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError("fixture cannot inspect directory")
+            return original(path, *args, **kwargs)
+
+        with (patch.object(Path, "lstat", inaccessible),
+              patch.object(Path, "mkdir", autospec=True) as mkdir,
+              self.assertRaises(WorkspaceError)):
+            WorkspaceStore(target)
+        mkdir.assert_not_called()
+        self.assertFalse(target.exists())
+
     def test_platform_data_path_never_uses_selected_project(self):
         with patch.dict(os.environ, {"XDG_DATA_HOME": str(self.root), "LOCALAPPDATA": str(self.root)}):
             self.assertEqual(workspace_directory().parent.parent, self.root)
