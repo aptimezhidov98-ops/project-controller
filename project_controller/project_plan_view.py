@@ -1,0 +1,395 @@
+"""Read-only, project-scoped plan observations and one bounded static rule."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .local_file import (
+    LocalFileError,
+    is_windows_reserved,
+    read_local_bytes,
+    validate_local_path,
+)
+from .quality import (
+    MAX_POLICY_BYTES,
+    MAX_SOURCE_BYTES,
+    QualityError,
+    QualityReport,
+    evaluate_quality_file,
+    is_source_label,
+)
+from .task_plan import (
+    MAX_BYTES,
+    PlanError,
+    coordination_advice,
+    decode_snapshot,
+    inspect_plan,
+    is_input_revision,
+)
+from .windows_probe_pin import lock_executable_path
+from .workspace_store import Project, WorkspaceError, WorkspaceStore
+
+
+class PlanViewError(WorkspaceError):
+    """The observation was not confirmed. No authority or fallback path."""
+
+
+@dataclass(frozen=True)
+class FileStamp:
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+
+@dataclass(frozen=True)
+class _Read:
+    data: bytes
+    stamp: FileStamp
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+
+@dataclass(frozen=True)
+class TaskObservation:
+    id: str
+    goal: str
+    dependencies: tuple[str, ...]
+    criteria: tuple[str, ...]
+    scope: tuple[str, ...]
+    constraints: tuple[str, ...]
+    action: str
+    reason: str
+    explanation: str
+    input_revision: str | None
+    policy_pin: str | None
+    original_pin: str | None
+    claimed_artifact: str | None
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(label for label in self.scope if is_source_label(label)))
+
+    @property
+    def unavailable(self) -> str | None:
+        if not self.input_revision:
+            return "RECHECK: ревизия входа задачи не установлена."
+        if not self.labels:
+            return "RECHECK: в области задачи нет поддерживаемого конкретного файла Python."
+        if not self.policy_pin or not self.original_pin:
+            return "RECHECK: план не закрепляет SHA-256 политики и исходного файла."
+        return None
+
+
+@dataclass(frozen=True)
+class PlanObservation:
+    project_id: str
+    root: str
+    device: str
+    inode: str
+    relative_path: str
+    logical_project: str
+    digest: str
+    stamp: FileStamp
+    observed_at: str
+    tasks: tuple[TaskObservation, ...]
+
+
+@dataclass(frozen=True)
+class QualityObservation:
+    project_id: str
+    plan_digest: str
+    task_id: str
+    label: str
+    policy_path: str
+    original_path: str
+    candidate_path: str
+    report: QualityReport
+    prior_result_matches: bool | None
+    observed_at: str
+    explanation: str
+
+
+_REASONS = {
+    "stale_result": "Результат устарел относительно плана.",
+    "unknown_input": "Неизвестны входные данные задачи.",
+    "review_mismatch": "Заявленное ревью не совпадает с результатом.",
+    "dispatch_unconfirmed": "Назначение записано, отправка не подтверждена.",
+    "result_unverified": "Применимость результата не подтверждена.",
+    "acceptance_unconfirmed": "Приёмка результата не подтверждена.",
+    "changes_requested": "В плане запрошены изменения.",
+    "plan_state_unverified": "Состояние задачи не подтверждено.",
+}
+_PARSE_REASONS = {
+    "Invalid v1 plan schema.": "Файл не соответствует схеме плана v1.",
+    "Plan contains duplicate task IDs.": "В плане повторяются идентификаторы задач.",
+    "Plan contains a missing dependency.": "В плане указана отсутствующая зависимость.",
+    "Plan contains a dependency cycle.": "В плане есть цикл зависимостей.",
+    "Plan JSON nesting exceeds the limit.": "Вложенность плана превышает допустимую.",
+}
+_READ_REASONS = {
+    "unsafe_path": "Недопустимый путь выбранного файла.",
+    "not_regular": "Выбранный файл недоступен или заменён.",
+    "oversize_before_read": "Выбранный файл превышает ограничение размера.",
+    "overflow": "Файл превышает ограничение размера или изменился при чтении.",
+    "changed": "Выбранный файл изменился при чтении.",
+    "digest_mismatch": "Выбранный файл не совпадает с ожидаемыми байтами.",
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _relative(project: Project, value: str) -> Path:
+    try:
+        if type(value) is not str or len(value) > 4096 or "\x00" in value or len(value.encode("utf-8")) > 4096:
+            raise ValueError
+        validate_local_path(value)
+        path = Path(value)
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError
+        relative = path.relative_to(Path(project.path))
+        if not relative.parts:
+            raise ValueError
+        for part in relative.parts:
+            if "\\" in part or (os.name == "nt" and (
+                    ":" in part or part.endswith((".", " ")) or is_windows_reserved(part))):
+                raise ValueError
+        return relative
+    except (ValueError, OSError) as error:
+        raise PlanViewError("Выберите отдельный локальный файл внутри зарегистрированной папки проекта.") from error
+
+
+def _available(project: Project) -> None:
+    if not WorkspaceStore.project_available(project):
+        raise PlanViewError("Папка проекта недоступна или её идентификатор изменился.")
+
+
+def _same_project(project: Project, observation: PlanObservation) -> None:
+    if (project.id, project.path, project.device, project.inode) != (
+            observation.project_id, observation.root, observation.device, observation.inode):
+        raise PlanViewError("Снимок относится к другому проекту или папке.")
+
+
+@contextmanager
+def _posix_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int | None]]:
+    # Resolve components through already opened descriptors, never through an
+    # untrusted intermediate symlink or a renamed textual path.
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise PlanViewError("Безопасный доступ к каталогу на этой платформе недоступен.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root = Path(project.path)
+    with ExitStack() as stack:
+        fd = os.open(root.anchor, flags)
+        stack.callback(os.close, fd)
+        for part in root.parts[1:]:
+            fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if (str(info.st_dev), str(info.st_ino)) != (project.device, project.inode):
+            raise PlanViewError("Папка проекта заменена.")
+        for part in relative.parts[:-1]:
+            fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+            if str(os.fstat(fd).st_dev) != project.device:
+                raise PlanViewError("Переход на другую файловую систему внутри проекта не разрешён.")
+        yield relative.name, fd
+
+
+@contextmanager
+def _windows_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int | None]]:
+    path = Path(project.path) / relative
+    # The existing Windows path lock is a read-only handle pin, not execution.
+    # It denies ordinary rename/delete of ancestors and write/delete of the leaf.
+    with lock_executable_path(path):
+        _available(project)
+        yield str(path), None
+
+
+def _stamp(info: os.stat_result, project: Project) -> FileStamp:
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or str(info.st_dev) != project.device):
+        raise PlanViewError("Нужен обычный файл проекта без ссылок или перенаправлений.")
+    return FileStamp(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _stat_leaf(name: str, parent: int | None, project: Project) -> FileStamp:
+    info = os.lstat(name) if parent is None else os.lstat(name, dir_fd=parent)
+    return _stamp(info, project)
+
+
+@contextmanager
+def _access(project: Project, relative: Path) -> Iterator[tuple[str, int | None, FileStamp]]:
+    try:
+        _available(project)
+        with (_windows_leaf(project, relative) if os.name == "nt" else _posix_leaf(project, relative)) as (name, fd):
+            stamp = _stat_leaf(name, fd, project)
+            yield name, fd, stamp
+            if _stat_leaf(name, fd, project) != stamp:
+                raise PlanViewError("Выбранный файл изменился при проверке.")
+        _available(project)
+    except PlanViewError:
+        raise
+    except LocalFileError as error:
+        raise PlanViewError(_READ_REASONS[error.reason]) from error
+    except (OSError, ValueError, NotImplementedError) as error:
+        raise PlanViewError("Выбранный файл недоступен или путь содержит перенаправление.") from error
+
+
+def _confirm(project: Project, relative: Path, expected: FileStamp) -> None:
+    with _access(project, relative) as (_, _, observed):
+        if observed != expected:
+            raise PlanViewError("Выбранный файл изменился при проверке.")
+
+
+def _read(project: Project, relative: Path, limit: int) -> _Read:
+    with _access(project, relative) as (name, parent, stamp):
+        # A selected path may already have moved since its descriptor was pinned.
+        _confirm(project, relative, stamp)
+        data = read_local_bytes(name, limit, dir_fd=parent, expected_identity=(stamp.device, stamp.inode))
+    # Reopen the current path: a POSIX directory descriptor may have been moved
+    # while we read the originally authorized file.
+    _confirm(project, relative, stamp)
+    return _Read(data, stamp)
+
+
+def _decode(data: bytes):
+    try:
+        plan = decode_snapshot(data)
+        return plan, inspect_plan(plan)
+    except PlanError as error:
+        raise PlanViewError(_PARSE_REASONS.get(str(error), "План v1 не подтверждён.")) from error
+    except ValueError as error:
+        raise PlanViewError("JSON выбранного плана некорректен или содержит повторяющиеся поля.") from error
+
+
+def _explanation(row, task, action: str, reason: str) -> str:
+    if action == "prepare":
+        text = "По плану можно подготовить; проверки и запуск не разрешены."
+        if task["depends_on"]:
+            text += " Приёмка зависимостей заявлена в плане, независимо не проверена."
+        return text
+    if action == "wait":
+        dependencies = [issue["dependency"] for issue in row["issues"] if "dependency" in issue]
+        return "Ожидает принятия: " + ", ".join(dependencies) + "."
+    if action == "none":
+        return "В плане указана приёмка; независимо не проверено."
+    return "RECHECK: " + _REASONS.get(reason, "Состояние задачи не подтверждено.")
+
+
+def _visible(value: str) -> str:
+    # JSON escape sequences may encode lone surrogates which Tcl cannot render.
+    try:
+        value.encode("utf-8")
+    except UnicodeError as error:
+        raise PlanViewError("План содержит недопустимый текст Unicode.") from error
+    if "\x00" in value:
+        raise PlanViewError("План содержит недопустимый нулевой символ.")
+    return value
+
+
+def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
+    tasks = {item["id"]: item for item in plan["tasks"]}
+    observations = []
+    for row in report["tasks"]:
+        task = tasks[row["id"]]
+        advice = coordination_advice(row)
+        policy = task["inputs"].get("quality_policy")
+        original = task["inputs"].get("quality_original")
+        observations.append(TaskObservation(
+            row["id"], _visible(task["goal"]), tuple(task["depends_on"]), tuple(map(_visible, task["criteria"])),
+            tuple(map(_visible, task["scope"])), tuple(map(_visible, task["constraints"])), advice["action"], advice["reason"], _explanation(row, task, advice["action"], advice["reason"]),
+            row["input_revision"], policy if is_input_revision(policy) else None,
+            original if is_input_revision(original) else None, task.get("result", {}).get("artifact_sha256"),
+        ))
+    return tuple(observations)
+
+
+def load_plan(project: Project, path: str) -> PlanObservation:
+    relative = _relative(project, path)
+    observed = _read(project, relative, MAX_BYTES)
+    plan, report = _decode(observed.data)
+    tasks = _project_tasks(plan, report)
+    _confirm(project, relative, observed.stamp)
+    return PlanObservation(project.id, project.path, project.device, project.inode, relative.as_posix(),
+                           plan["project"], observed.digest, observed.stamp, _now(), tasks)
+
+
+def refresh_plan(project: Project, observation: PlanObservation) -> PlanObservation:
+    _same_project(project, observation)
+    return load_plan(project, str(Path(project.path) / observation.relative_path))
+
+
+def _pinned_plan(project: Project, observation: PlanObservation) -> bytes:
+    relative = _relative(project, str(Path(project.path) / observation.relative_path))
+    observed = _read(project, relative, MAX_BYTES)
+    if observed.stamp != observation.stamp or observed.digest != observation.digest:
+        raise PlanViewError("План изменился. Обновите снимок перед проверкой.")
+    return observed.data
+
+
+def _selected_task(observation: PlanObservation, task_id: str, label: str) -> TaskObservation:
+    selected = next((task for task in observation.tasks if task.id == task_id), None)
+    if selected is None or label not in selected.labels:
+        raise PlanViewError("RECHECK: файл не является поддерживаемой областью выбранной задачи.")
+    if selected.unavailable is not None:
+        raise PlanViewError(selected.unavailable)
+    return selected
+
+
+def _quality_explanation(report: QualityReport, matches: bool | None) -> str:
+    text = {
+        "rejected": "STOP: выбранное правило нарушено на этих байтах.",
+        "clear": "Выбранное правило на этих байтах нарушений не выявило.",
+        "unverified": "RECHECK: статическая проверка выбранного правила неполна.",
+    }[report["verdict"]]
+    if matches is False:
+        text += " Предыдущий результат из плана не проверяется: его SHA-256 отличается."
+    elif matches is True:
+        text += " SHA-256 совпадает с указанным результатом; независимое ревью не подтверждено."
+    return text + " Другие файлы и задачи не проверены. Приёмка не оценивалась."
+
+
+def check_task(project: Project, observation: PlanObservation, *, task_id: str, label: str,
+               policy_path: str, original_path: str, candidate_path: str) -> QualityObservation:
+    _same_project(project, observation)
+    task = _selected_task(observation, task_id, label)
+    policy_rel, original_rel, candidate_rel = (
+        _relative(project, path) for path in (policy_path, original_path, candidate_path)
+    )
+    if candidate_rel.as_posix() != label:
+        raise PlanViewError("RECHECK: проверяемый файл должен точно совпадать с областью задачи.")
+    plan, _ = _decode(_pinned_plan(project, observation))
+    policy = _read(project, policy_rel, MAX_POLICY_BYTES)
+    if policy.digest != task.policy_pin:
+        raise PlanViewError("RECHECK: политика не совпадает с SHA-256 из плана.")
+    original = _read(project, original_rel, MAX_SOURCE_BYTES)
+    if original.digest != task.original_pin:
+        raise PlanViewError("RECHECK: исходный файл не совпадает с SHA-256 из плана.")
+    candidate = _read(project, candidate_rel, MAX_SOURCE_BYTES)
+    if task.input_revision is None:
+        raise PlanViewError("RECHECK: ревизия входа задачи не установлена.")
+    try:
+        report = evaluate_quality_file(plan, task_id=task_id, input_revision=task.input_revision, label=label,
+                                       policy=policy.data, original=original.data, candidate=candidate.data)
+    except (QualityError, ValueError) as error:
+        raise PlanViewError("RECHECK: выбранное правило или закреплённые входы не подтверждены.") from error
+    for relative, observed in ((policy_rel, policy), (original_rel, original), (candidate_rel, candidate)):
+        _confirm(project, relative, observed.stamp)
+    _pinned_plan(project, observation)
+    matches = None if task.claimed_artifact is None else report["candidate_sha256"] == task.claimed_artifact
+    return QualityObservation(project.id, observation.digest, task_id, label, policy_rel.as_posix(),
+                              original_rel.as_posix(), candidate_rel.as_posix(), report, matches, _now(),
+                              _quality_explanation(report, matches))

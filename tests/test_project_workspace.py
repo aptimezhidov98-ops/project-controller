@@ -1,5 +1,7 @@
 """Drive real controller callbacks with a temporary store and no graphical display."""
 
+import hashlib
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -81,6 +83,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.store = WorkspaceStore(self.data)
         self.folder = Mock(return_value="")
         self.decide = Mock(return_value=None)
+        self.task_file = Mock(return_value="")
         self.callbacks = []
         self.view, self.widgets, self.window = self.build()
         self.drain()
@@ -92,7 +95,7 @@ class WorkspaceViewTests(unittest.TestCase):
         tk = SimpleNamespace(StringVar=Variable,
                              Text=Mock(side_effect=lambda *a, **k: TextWidget()))
         widgets = SimpleNamespace(**{name: Mock(side_effect=lambda *a, **k: Mock()) for name in
-                                     ("Frame", "Label", "Button", "Scrollbar", "Style")})
+                                     ("Frame", "Label", "Button", "Scrollbar", "Style", "Notebook", "Combobox")})
         widgets.Treeview = Mock(side_effect=lambda *a, **k: TreeWidget())
         thread = patch("project_controller.project_workspace.Thread", side_effect=lambda *, target, daemon:
                        SimpleNamespace(start=target))
@@ -100,7 +103,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.addCleanup(thread.stop)
         view = ProjectWorkspace(tk, widgets, parent, window,
                                 store_factory=lambda: WorkspaceStore(self.data),
-                                choose_folder=self.folder, decide=self.decide)
+                                choose_folder=self.folder, decide=self.decide, choose_task_file=self.task_file)
         return view, widgets, window
 
     def drain(self):
@@ -272,6 +275,136 @@ class WorkspaceViewTests(unittest.TestCase):
             self.view.save()
             self.drain()
         self.assertIn("write text only", self.view.history.content)
+
+    def make_task_files(self):
+        folder = self.first
+        policy = folder / "policy.json"
+        original = folder / "original.py"
+        candidate = folder / "candidate.py"
+        plan = folder / "План.json"
+        policy.write_bytes(b'{"schema_version":1,"rule":{"id":"no-ui","kind":"python_forbidden_import","module":"pkg.ui"}}')
+        original.write_bytes(b"import pkg.domain\n")
+        candidate.write_bytes(b"import pkg.ui\n")
+        document = {"schema_version": 1, "project": "declared-example", "tasks": [{
+            "id": "A", "goal": "Check task", "role": "engineer", "criteria": ["literal criterion"],
+            "scope": ["candidate.py"], "constraints": [], "depends_on": [],
+            "inputs": {"quality_policy": hashlib.sha256(policy.read_bytes()).hexdigest(),
+                       "quality_original": hashlib.sha256(original.read_bytes()).hexdigest()},
+        }, {
+            "id": "B", "goal": "Blocked", "role": "engineer", "criteria": ["wait"],
+            "scope": [], "constraints": [], "depends_on": ["A"], "inputs": {},
+        }]}
+        plan.write_text(json.dumps(document), encoding="utf-8")
+        files = {"plan": str(plan), "policy": str(policy), "original": str(original), "candidate": str(candidate)}
+        self.task_file.side_effect = lambda kind, _root: files[kind]
+        return files
+
+    def test_real_task_tab_reads_only_by_explicit_choice_and_preserves_conversation(self):
+        body = self.prepare("unsubmitted conversation text")
+        self.assertIsNone(self.view.tasks.observation)
+        self.task_file.assert_not_called()
+        self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        self.assertEqual(panel.observation.logical_project, "declared-example")
+        self.assertIn("проверки и запуск не разрешены", panel.details.content)
+        panel.check_quality()
+        self.drain()
+        self.assertEqual(panel.quality.report["verdict"], "rejected")
+        self.assertIn("STOP", panel.details.content)
+        self.assertNotIn("пока не оценивался", panel.details.content)
+        self.assertIn("Приёмка не оценивалась", panel.details.content)
+        self.assertEqual(self.view.composer.content, body)
+        self.assertEqual(self.store.conversations(self.view.project.id).items, ())
+        panel.refresh_plan()
+        self.assertIsNone(panel.quality)
+        self.drain()
+        self.assertIsNone(panel.quality)
+        self.decide.return_value = None
+        self.add(self.second)
+        self.assertEqual(self.view.composer.content, body)
+        self.assertIsNotNone(panel.observation)
+        self.decide.return_value = False
+        self.add(self.second)
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.quality)
+        self.assertIsNone(panel.plan_path)
+
+    def test_cancelled_task_dialog_does_not_read_or_invalidate_snapshot(self):
+        self.prepare()
+        self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        observation = panel.observation
+        self.task_file.side_effect = None
+        self.task_file.return_value = ""
+        with patch("project_controller.project_task_panel.load_plan", side_effect=AssertionError("cancelled read")):
+            panel.choose_plan()
+            self.drain()
+        self.assertEqual(panel.observation, observation)
+        with patch("project_controller.project_task_panel.check_task", side_effect=AssertionError("cancelled check")):
+            panel.check_quality()
+            self.drain()
+        self.assertEqual(panel.observation, observation)
+        self.assertIsNone(panel.quality)
+
+    def test_late_plan_response_never_crosses_project_binding(self):
+        self.prepare()
+        self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        alternate = self.store.add_project(str(self.second))
+        # Actual UI serializes switches while busy; this is the stale callback boundary.
+        panel.bind_project(alternate)
+        self.drain()
+        self.assertEqual(panel.project.id, alternate.id)
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.quality)
+        self.assertNotIn("declared-example", panel.details.content)
+
+    def test_late_quality_result_and_partial_picker_cancel_are_bound_to_selection(self):
+        self.prepare()
+        files = self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        panel.check_quality()
+        self.drain()
+        prior = panel.quality
+        self.task_file.side_effect = [files["policy"], ""]
+        with patch("project_controller.project_task_panel.check_task",
+                   side_effect=AssertionError("partial picker cancellation executed check")):
+            panel.check_quality()
+            self.drain()
+        self.assertEqual(panel.quality, prior)
+        self.task_file.side_effect = lambda kind, _root: files[kind]
+        panel.check_quality()
+        alternate = self.store.add_project(str(self.second))
+        panel.bind_project(alternate)
+        self.drain()
+        self.assertIsNone(panel.quality)
+        self.assertIsNone(panel.observation)
+        self.assertNotIn("STOP", panel.details.content)
+
+    def test_changed_plan_during_task_check_clears_previous_result(self):
+        body = self.prepare("retain editor")
+        files = self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        panel.check_quality()
+        self.drain()
+        self.assertIsNotNone(panel.quality)
+        Path(files["plan"]).write_text("changed")
+        panel.check_quality()
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.quality)
+        self.assertIn("RECHECK", panel.status.get())
+        self.assertNotIn("STOP", panel.details.content)
+        self.assertEqual(self.view.composer.content, body)
 
     def test_corrupted_saved_body_never_reaches_tk_or_drops_editor_text(self):
         self.prepare("saved history")

@@ -1,13 +1,14 @@
 """Check one mandatory rule on explicitly pinned local source files."""
 
 import argparse
+import hashlib
 import json
 import keyword
 import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from .local_file import LocalFileError, read_local_bytes
 from .python_imports import collect_imports
@@ -41,6 +42,11 @@ def _component(value):
     return _COMPONENT.fullmatch(value) is not None and not keyword.iskeyword(value)
 
 
+def is_source_label(value: object) -> bool:
+    """A concrete supported Python file label; not permission to open a path."""
+    return isinstance(value, str) and _label(value)
+
+
 def _label(value):
     return (len(value) <= MAX_LABEL_CHARS and value.endswith(".py")
             and all(_component(part) for part in value[:-3].split("/")))
@@ -64,7 +70,10 @@ def _read_pinned(path, expected, limit):
 
 
 def _read_rule(path, expected):
-    data = _read_pinned(path, expected, MAX_POLICY_BYTES)
+    return _decode_rule(_read_pinned(path, expected, MAX_POLICY_BYTES))
+
+
+def _decode_rule(data: bytes) -> Rule:
     policy = decode_snapshot(data)
     if (not isinstance(policy, dict) or set(policy) != {"schema_version", "rule"}
             or type(policy["schema_version"]) is not int or policy["schema_version"] != 1):
@@ -124,18 +133,53 @@ def _evaluate(rule, source, label):
     return hits, issues
 
 
-def _report(rule, args, policy_sha, original_sha, original, candidate):
+class QualityFinding(TypedDict):
+    rule: str
+    file: str
+    line: int
+    seen_in_original: bool | None
+
+
+class QualityIssue(TypedDict):
+    side: str
+    code: str
+
+
+class QualityReport(TypedDict):
+    schema_version: int
+    task: str
+    input_revision: str
+    policy_sha256: str
+    original_sha256: str
+    candidate_sha256: str
+    file: str
+    rule: str
+    verdict: Literal["rejected", "unverified", "clear"]
+    findings: list[QualityFinding]
+    issues: list[QualityIssue]
+    acceptance: Literal["not_evaluated"]
+
+
+@dataclass(frozen=True)
+class _ObservedFile:
+    task: str
+    input_revision: str
+    label: str
+    candidate_sha256: str
+
+
+def _report(rule, args, policy_sha, original_sha, original, candidate) -> QualityReport:
     old_hits, old_issues = _evaluate(rule, original, args.label)
     new_hits, new_issues = _evaluate(rule, candidate, args.label)
     old_targets = {name for targets in old_hits.values() for name in targets}
-    findings = [{"rule": rule.id, "file": args.label, "line": line,
+    findings: list[QualityFinding] = [{"rule": rule.id, "file": args.label, "line": line,
                  "seen_in_original": True if new_hits[line] <= old_targets
                  else None if old_issues else False}
                 for line in sorted(new_hits)]
-    issues = [{"side": side, "code": code}
+    issues: list[QualityIssue] = [{"side": side, "code": code}
               for side, codes in (("original", old_issues), ("candidate", new_issues))
               for code in sorted(codes)]
-    verdict = "rejected" if findings else "unverified" if issues else "clear"
+    verdict: Literal["rejected", "unverified", "clear"] = "rejected" if findings else "unverified" if issues else "clear"
     return {"schema_version": 1, "task": args.task, "input_revision": args.input_revision,
             "policy_sha256": policy_sha, "original_sha256": original_sha,
             "candidate_sha256": args.candidate_sha256, "file": args.label, "rule": rule.id,
@@ -208,6 +252,34 @@ def _check_files(args, policy_sha, original_sha):
     rule, original = _read_baseline(args.policy, args.original, policy_sha, original_sha)
     candidate = _read_pinned(args.candidate, args.candidate_sha256, MAX_SOURCE_BYTES)
     return _report(rule, args, policy_sha, original_sha, original, candidate)
+
+
+def _verify_bytes(data: bytes, limit: int, expected: str | None = None) -> None:
+    if type(data) is not bytes or len(data) > limit:
+        raise QualityError("Evidence file exceeded its limit or changed during reading.")
+    if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+        raise QualityError("Evidence file does not match its SHA-256 pin.")
+
+
+def evaluate_quality_file(plan: dict[str, object], *, task_id: str, input_revision: str, label: str,
+                          policy: bytes, original: bytes, candidate: bytes) -> QualityReport:
+    """Evaluate the same static rule as CLI on explicitly observed bounded bytes.
+
+    The plan is a validated local observation, not an independently reviewed
+    pin. The candidate hash is computed from these bytes, not a prior artifact.
+    No file reads, external calls, execution or acceptance occur here.
+    """
+    if not is_source_label(label):
+        raise QualityError("Invalid task identity, file label or SHA-256 pin.")
+    _verify_bytes(candidate, MAX_SOURCE_BYTES)
+    evidence = _ObservedFile(task_id, input_revision, label, hashlib.sha256(candidate).hexdigest())
+    _validate_file_args(evidence)
+    task, _, _ = _trusted_task(plan, task_id, input_revision, label)
+    policy_sha, original_sha = _quality_pins(task)
+    _verify_bytes(policy, MAX_POLICY_BYTES, policy_sha)
+    rule = _decode_rule(policy)
+    _verify_bytes(original, MAX_SOURCE_BYTES, original_sha)
+    return _report(rule, evidence, policy_sha, original_sha, original, candidate)
 
 
 def quality_command(argv):

@@ -11,6 +11,7 @@ from threading import Thread
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
+from .project_task_panel import ProjectTaskPanel
 from .workspace_store import (
     Conversation,
     Draft,
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
     from tkinter import ttk
 
 _T = TypeVar("_T")
-_BOUNDARY = "Модель не запускалась; проверки и лимиты не оценивались."
+_BOUNDARY = "В беседе модель не запускалась; приёмка и лимиты не оценивались. Локальные проверки — во вкладке Задачи."
 _LOCAL = "Текст сохраняется локально на этом компьютере. Не вводите пароли и ключи."
 
 
@@ -113,11 +114,13 @@ class ProjectWorkspace:
         store_factory: Callable[[], WorkspaceStore] = _open_store,
         choose_folder: Callable[[], str] | None = None,
         decide: Callable[[], bool | None] | None = None,
+        choose_task_file: Callable[[str, str], str] | None = None,
     ) -> None:
         self.parent, self.root = parent, root
         self.store_factory = store_factory
         self.choose_folder = choose_folder or self._pick_folder
         self.decide = decide or self._decide
+        self.choose_task_file = choose_task_file
         self.store: WorkspaceStore | None = None
         self.project: Project | None = None
         self.available = False
@@ -197,37 +200,48 @@ class ProjectWorkspace:
         self.center = ttk.Frame(body)
         self.center.grid(row=0, column=1, sticky="nsew")
         self.center.columnconfigure(0, weight=1)
-        self.center.rowconfigure(2, weight=1)
-        self.center.rowconfigure(4, weight=0)
-        title = ttk.Label(self.center, textvariable=self.heading, style="Status.TLabel", justify="left")
+        self.center.rowconfigure(0, weight=1)
+        notebook = ttk.Notebook(self.center)
+        notebook.grid(row=0, column=0, sticky="nsew")
+        conversation = ttk.Frame(notebook, padding=4)
+        task_frame = ttk.Frame(notebook, padding=4)
+        notebook.add(conversation, text="Беседа")
+        notebook.add(task_frame, text="Задачи")
+        notebook.select(conversation)
+        self.tasks = ProjectTaskPanel(tk, ttk, task_frame, self.root, start=self._start,
+                                     changed=self._refresh, choose_file=self.choose_task_file)
+        conversation.columnconfigure(0, weight=1)
+        conversation.rowconfigure(2, weight=1)
+        conversation.rowconfigure(4, weight=0)
+        title = ttk.Label(conversation, textvariable=self.heading, style="Status.TLabel", justify="left")
         title.grid(row=0, column=0, sticky="ew")
-        pages = ttk.Frame(self.center)
+        pages = ttk.Frame(conversation)
         pages.grid(row=1, column=0, sticky="ew", pady=(4, 4))
         self.older = ttk.Button(pages, text="Ранее", command=self.older_messages)
         self.older.grid(row=0, column=0, sticky="w")
         self.latest = ttk.Button(pages, text="Последние", command=self.latest_messages)
         self.latest.grid(row=0, column=1, padx=6, sticky="w")
-        history_frame = ttk.Frame(self.center)
+        history_frame = ttk.Frame(conversation)
         history_frame.grid(row=2, column=0, sticky="nsew")
         self.history = _scrolled_text(tk, ttk, history_frame, width=1, height=8)
         self.history.tag_configure("sender", font=("TkDefaultFont", 11, "bold"), spacing1=10, spacing3=4)
         self.history.tag_configure("body", spacing3=12)
-        ttk.Label(self.center, text="Ваше поручение · только локальный черновик").grid(
+        ttk.Label(conversation, text="Ваше поручение · только локальный черновик").grid(
             row=3, column=0, sticky="w", pady=(12, 4))
-        input_frame = ttk.Frame(self.center)
+        input_frame = ttk.Frame(conversation)
         input_frame.grid(row=4, column=0, sticky="nsew")
         self.composer = _scrolled_text(tk, ttk, input_frame, width=1, height=5)
         self.composer.bind("<Tab>", lambda event: self._focus(event, forward=True))
         self.composer.bind("<Shift-Tab>", lambda event: self._focus(event, forward=False))
-        actions = ttk.Frame(self.center)
+        actions = ttk.Frame(conversation)
         actions.grid(row=5, column=0, sticky="ew", pady=(8, 0))
         self.save_button = ttk.Button(actions, text="Сохранить поручение", command=self.save)
         self.save_button.grid(row=0, column=0, sticky="w")
         self.copy_button = ttk.Button(actions, text="Копировать поручение", command=self.copy)
         self.copy_button.grid(row=0, column=1, sticky="w", padx=8)
-        self.status_label = ttk.Label(self.center, textvariable=self.status, justify="left")
+        self.status_label = ttk.Label(conversation, textvariable=self.status, justify="left")
         self.status_label.grid(row=6, column=0, sticky="ew", pady=(8, 0))
-        self.center.bind("<Configure>", lambda event: self._wrap_center(title, event.width))
+        conversation.bind("<Configure>", lambda event: self._wrap_center(title, event.width))
 
     def _wrap_center(self, title, width: int) -> None:
         title.configure(wraplength=max(1, width))
@@ -267,17 +281,19 @@ class ProjectWorkspace:
             self.center.grid_remove()
             self.inspector_frame.grid(column=1)
 
-    def _start(self, work: Callable[[], _T], complete: Callable[[_T], None]) -> None:
+    def _start(self, work: Callable[[], _T], complete: Callable[[_T], None], *,
+               failure: Callable[[str], None] | None = None) -> None:
         if self._busy:
             return
+        fail = failure or self._failure
 
         def run() -> None:
             try:
                 value = work()
             except WorkspaceError as error:
-                callback = partial(self._failure, str(error))
+                callback = partial(fail, str(error))
             except Exception:  # noqa: BLE001 - never disclose storage errors or draft contents.
-                callback = partial(self._failure, "Не удалось подтвердить локальную операцию.")
+                callback = partial(fail, "Не удалось подтвердить локальную операцию.")
             else:
                 callback = partial(complete, value)
             self._results.put(callback)
@@ -287,7 +303,7 @@ class ProjectWorkspace:
         try:
             Thread(target=run, daemon=False).start()
         except RuntimeError:
-            self._results.put(partial(self._failure, "Не удалось начать локальную операцию."))
+            self._results.put(partial(fail, "Не удалось начать локальную операцию."))
         self.parent.after(50, self._poll)
 
     def _poll(self) -> None:
@@ -433,6 +449,7 @@ class ProjectWorkspace:
 
     def _project_loaded(self, selection: ProjectSelection) -> None:
         self.project, self.available = selection.project, selection.available
+        self.tasks.bind_project(selection.project)
         self.project_tree.selection_set(self.project.id)
         self._clear()
         self.conversation_id, self.new = None, False
@@ -611,3 +628,4 @@ class ProjectWorkspace:
         # A failed/uncertain commit pins the same message ID and exact text until
         # retry succeeds or the owner explicitly discards the editor contents.
         self.composer.configure(state="normal" if editing and self.pending is None else "disabled")
+        self.tasks.refresh(ready)
