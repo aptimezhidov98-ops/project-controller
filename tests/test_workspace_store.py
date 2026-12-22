@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from workspace_sqlite_fixture import fixture_connection, require_explicit_sqlite_close
+
 from project_controller.workspace_store import (
     WorkspaceError,
     WorkspaceStore,
@@ -24,6 +26,7 @@ class WorkspaceStoreTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
+        require_explicit_sqlite_close(self)
         self.root = Path(temporary.name).resolve()
         self.data = self.root / "app data"
         self.first = self.root / "Проект один"
@@ -31,6 +34,21 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.first.mkdir()
         self.second.mkdir()
         self.store = WorkspaceStore(self.data)
+
+    def test_fixture_transaction_closes_on_success_and_exception(self):
+        path = self.root / "fixture-only.sqlite3"
+        with fixture_connection(path) as db:
+            db.execute("CREATE TABLE fixture(body TEXT)")
+            db.execute("INSERT INTO fixture VALUES(?)", ("committed",))
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT * FROM fixture")
+        with self.assertRaises(RuntimeError), fixture_connection(path) as db:
+            db.execute("INSERT INTO fixture VALUES(?)", ("rolled back",))
+            raise RuntimeError("fixture failure")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT * FROM fixture")
+        with fixture_connection(path) as db:
+            self.assertEqual(db.execute("SELECT body FROM fixture").fetchall(), [("committed",)])
 
     def test_project_conversations_and_literal_utf8_are_isolated_after_restart(self):
         first = self.store.add_project(str(self.first))
@@ -121,7 +139,7 @@ class WorkspaceStoreTests(unittest.TestCase):
     def test_busy_write_preserves_committed_records_and_can_retry(self):
         project = self.store.add_project(str(self.first))
         cid, mid = uid(), uid()
-        with sqlite3.connect(self.store.path) as lock:
+        with fixture_connection(self.store.path) as lock:
             lock.execute("BEGIN IMMEDIATE")
             with self.assertRaises(WorkspaceError):
                 self.store.save_draft(project.id, cid, mid, "still here", new_conversation=True)
@@ -154,7 +172,7 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.assertEqual({m.body for m in self.store.messages(project.id, cid).items}, {"first", "0", "1"})
 
     def test_incompatible_schema_and_corrupt_file_are_never_reinitialized(self):
-        with sqlite3.connect(self.store.path) as db:
+        with fixture_connection(self.store.path) as db:
             db.execute("PRAGMA user_version=9")
         original = self.store.path.read_bytes()
         with self.assertRaises(WorkspaceError):
@@ -169,7 +187,7 @@ class WorkspaceStoreTests(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(self.store.path.stat().st_mode & 0o077, 0)
             self.assertEqual(self.data.stat().st_mode & 0o077, 0)
-        with sqlite3.connect(self.store.path) as db:
+        with fixture_connection(self.store.path) as db:
             # sqliteX is not the reserved sqlite_ prefix.
             db.execute("CREATE TABLE sqliteX(a TEXT)")
         original = self.store.path.read_bytes()
@@ -256,7 +274,7 @@ class WorkspaceStoreTests(unittest.TestCase):
 
     def _assert_bad_page(self, store, query):
         # SQLite's physical and relational checks can pass semantically bad rows.
-        with sqlite3.connect(store.path) as db:
+        with fixture_connection(store.path) as db:
             self.assertEqual(db.execute("PRAGMA quick_check(1)").fetchall(), [("ok",)])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         original = store.path.read_bytes()
@@ -271,7 +289,7 @@ class WorkspaceStoreTests(unittest.TestCase):
                              ("saved_at", "2026-99-99T12:00:00+00:00")):
             with self.subTest(field=field, value=value):
                 store, project, cid, mid = self._damaged_fixture(uid())
-                with sqlite3.connect(store.path) as db:
+                with fixture_connection(store.path) as db:
                     db.execute(f"UPDATE messages SET {field}=? WHERE id=?", (value, mid))
                 self._assert_bad_page(store, lambda opened, pid=project.id, cid=cid: opened.messages(pid, cid))
 
@@ -281,7 +299,7 @@ class WorkspaceStoreTests(unittest.TestCase):
                              ("created_at", sqlite3.Binary(b"time"))):
             with self.subTest(field=field, value=value):
                 store, project, cid, _ = self._damaged_fixture(uid())
-                with sqlite3.connect(store.path) as db:
+                with fixture_connection(store.path) as db:
                     db.execute(f"UPDATE conversations SET {field}=? WHERE id=?", (value, cid))
                 self._assert_bad_page(store, lambda opened, pid=project.id: opened.conversations(pid))
                 with self.assertRaises(WorkspaceError):
@@ -293,7 +311,7 @@ class WorkspaceStoreTests(unittest.TestCase):
                              ("created_at", "not a timestamp"), ("seq", 0)):
             with self.subTest(field=field, value=value):
                 store, project, _, _ = self._damaged_fixture(uid())
-                with sqlite3.connect(store.path) as db:
+                with fixture_connection(store.path) as db:
                     db.execute(f"UPDATE projects SET {field}=? WHERE id=?", (value, project.id))
                 self._assert_bad_page(store, lambda opened: opened.projects())
                 with self.assertRaises(WorkspaceError):
@@ -301,14 +319,14 @@ class WorkspaceStoreTests(unittest.TestCase):
 
     def test_invalid_parent_ids_with_consistent_foreign_keys_are_rejected(self):
         store, project, cid, _ = self._damaged_fixture(uid())
-        with sqlite3.connect(store.path) as db:
+        with fixture_connection(store.path) as db:
             db.execute("UPDATE projects SET id='bad-project' WHERE id=?", (project.id,))
             db.execute("UPDATE conversations SET project_id='bad-project' WHERE project_id=?", (project.id,))
             db.execute("UPDATE messages SET project_id='bad-project' WHERE project_id=?", (project.id,))
         self._assert_bad_page(store, lambda opened: opened.projects())
 
         store, project, cid, _ = self._damaged_fixture(uid())
-        with sqlite3.connect(store.path) as db:
+        with fixture_connection(store.path) as db:
             db.execute("UPDATE conversations SET id='bad-conversation' WHERE id=?", (cid,))
             db.execute("UPDATE messages SET conversation_id='bad-conversation' WHERE conversation_id=?", (cid,))
         self._assert_bad_page(store, lambda opened: opened.conversations(project.id))
@@ -316,7 +334,7 @@ class WorkspaceStoreTests(unittest.TestCase):
     def test_page_lookahead_and_exact_replay_validate_existing_records(self):
         store, project, cid, mid = self._damaged_fixture(uid())
         store.save_draft(project.id, cid, uid(), "new", new_conversation=False)
-        with sqlite3.connect(store.path) as db:
+        with fixture_connection(store.path) as db:
             db.execute("UPDATE messages SET saved_at='bad-time' WHERE id=?", (mid,))
         self._assert_bad_page(store, lambda opened: opened.messages(project.id, cid, limit=1))
         original = store.path.read_bytes()
@@ -326,14 +344,14 @@ class WorkspaceStoreTests(unittest.TestCase):
 
     def test_replay_validates_parent_and_duplicate_project_key_not_retargeted(self):
         store, project, cid, mid = self._damaged_fixture(uid())
-        with sqlite3.connect(store.path) as db:
+        with fixture_connection(store.path) as db:
             db.execute("UPDATE conversations SET title=? WHERE id=?", (sqlite3.Binary(b"title"), cid))
         original = store.path.read_bytes()
         with self.assertRaises(WorkspaceError):
             store.save_draft(project.id, cid, mid, "literal", new_conversation=True)
         self.assertEqual(store.path.read_bytes(), original)
         store, project, _, _ = self._damaged_fixture(uid())
-        with sqlite3.connect(store.path) as db:
+        with fixture_connection(store.path) as db:
             db.execute("UPDATE projects SET path_key='bad-key' WHERE id=?", (project.id,))
         original = store.path.read_bytes()
         with self.assertRaises(WorkspaceError):
@@ -342,7 +360,7 @@ class WorkspaceStoreTests(unittest.TestCase):
 
     def test_corrupted_identity_at_same_path_cannot_be_silently_bypassed(self):
         store, project, _, _ = self._damaged_fixture(uid())
-        with sqlite3.connect(store.path) as db:
+        with fixture_connection(store.path) as db:
             db.execute("UPDATE projects SET inode='0' WHERE id=?", (project.id,))
         original = store.path.read_bytes()
         with self.assertRaises(WorkspaceError):

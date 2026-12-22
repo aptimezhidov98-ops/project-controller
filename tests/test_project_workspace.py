@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from workspace_sqlite_fixture import fixture_connection, require_explicit_sqlite_close
+
 from project_controller.project_workspace import ProjectWorkspace
 from project_controller.workspace_store import WorkspaceError, WorkspaceStore
 
@@ -69,6 +71,7 @@ class WorkspaceViewTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        require_explicit_sqlite_close(self)
         self.root = Path(temp.name).resolve()
         self.data = self.root / "data"
         self.first = self.root / "Проект A"
@@ -191,7 +194,7 @@ class WorkspaceViewTests(unittest.TestCase):
 
     def test_busy_or_lost_reply_keeps_exact_id_and_text_until_retry(self):
         body = self.prepare("retry exactly")
-        with sqlite3.connect(self.store.path) as lock:
+        with fixture_connection(self.store.path) as lock:
             lock.execute("BEGIN IMMEDIATE")
             self.view.save()
             self.drain()
@@ -277,7 +280,7 @@ class WorkspaceViewTests(unittest.TestCase):
         project = self.view.project
         cid = self.view.conversation_id
         message = self.store.messages(project.id, cid).items[0]
-        with sqlite3.connect(self.store.path) as db:
+        with fixture_connection(self.store.path) as db:
             db.execute("UPDATE messages SET body=? WHERE id=?", (sqlite3.Binary(b"valid length blob"), message.id))
         original = self.store.path.read_bytes()
         self.view.composer.content = "keep unsaved draft"
