@@ -14,7 +14,13 @@ from .quality import (
     _trusted_task,
     _validate_file_args,
 )
-from .repair_draft import build_repair_draft
+from .repair_draft import (
+    PREVIOUS_REPAIR_OPTIONS,
+    PreviousRepair,
+    build_repair_draft,
+    compare_pinned_repair,
+    previous_repair_request,
+)
 from .task_plan import (
     PlanError,
     coordination_advice,
@@ -82,7 +88,7 @@ def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
     return quality, review, verdict
 
 
-def _gate_report(args):
+def _gate_report(args, previous: PreviousRepair | None = None):
     _validate_file_args(args)
     if not is_input_revision(args.reviewed_plan_sha256) or not is_tree_sha(args.tree):
         raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
@@ -96,7 +102,10 @@ def _gate_report(args):
               "quality": quality, "review_status": review, "verdict": verdict,
               "acceptance": "not_evaluated"}
     if args.draft_fix:
-        report["repair_draft"] = build_repair_draft(task, row, report)
+        repair = build_repair_draft(task, row, report)
+        report["repair_draft"] = repair
+        if previous is not None:
+            report["repair_progress"] = compare_pinned_repair(repair, previous)
     if args.with_dependents or args.with_coordination:
         status = {"blocked": "stop", "unverified": "recheck", "verified_for_scope": "no_local_veto"}[verdict]
         scope = "evaluated_task_only"
@@ -124,12 +133,19 @@ def gate_command(argv):
         ("reviewed-plan-sha256", "tree"),
         flags=(("with-dependents", "show downstream impact for this evaluated task only"),
                ("with-coordination", argparse.SUPPRESS), ("draft-fix", argparse.SUPPRESS)),
+        optional_options=PREVIOUS_REPAIR_OPTIONS,
     )
     if args.draft_fix and (args.with_dependents or args.with_coordination):
         print("project-controller: A correction draft cannot be combined with coordination reports.", file=sys.stderr)
         return 2
     try:
-        report = _gate_report(args)
+        previous = previous_repair_request(getattr(args, "previous_repair", None),
+                                           getattr(args, "previous_repair_sha256", None), enabled=args.draft_fix)
+    except ValueError as error:
+        print(f"project-controller: {error}", file=sys.stderr)
+        return 2
+    try:
+        report = _gate_report(args, previous)
     except (PlanError, QualityError) as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
