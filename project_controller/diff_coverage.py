@@ -10,6 +10,8 @@ from typing import TypedDict
 
 from .admission import CheckFiles, read_quality_manifest
 from .change_context import render_change_context
+from .context_imports import ReadMode
+from .context_read_comparison import compare_direct_import_reads
 from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
 from .diff_module_calls import compare_module_calls
@@ -235,6 +237,7 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     if "--with-direct-imports" in supplied:
         parser.add_argument("--with-direct-imports", action="count", default=0,
                             help="include bounded literal Python import hints in context")
+    _add_direct_read_options(parser, supplied)
     for name, help_text in _ADVISORY_FLAGS.items():
         flag = "--" + name
         if flag in supplied:
@@ -242,9 +245,18 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     return parser
 
 
+def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    if "--direct-import-read-mode" in supplied:
+        parser.add_argument("--direct-import-read-mode", action="append", choices=("sequential",),
+                            help="use sequential reads, without changing analysis limits")
+    if "--compare-direct-import-reads" in supplied:
+        parser.add_argument("--compare-direct-import-reads", action="count", default=0,
+                            help="compare sequential and automatic local reads")
+
+
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], bool, bool, set[str], bool, bool, PreviousRepair | None]:
+) -> tuple[str, str, str, list[str], bool, bool, set[str], bool, bool, PreviousRepair | None, ReadMode, bool]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -267,7 +279,18 @@ def _arguments(
     if imports and (not context or imports != 1):
         parser.error("Use --with-direct-imports once with --format context.")
     previous = _previous_flags(args, parser, assess)
-    return args.repository[0], base, result, evidence, assess, follow, advisories, context, bool(imports), previous
+    mode, compare = _direct_read_flags(args, parser, imports=bool(imports))
+    return args.repository[0], base, result, evidence, assess, follow, advisories, context, bool(imports), previous, mode, compare
+
+
+def _direct_read_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
+                       imports: bool) -> tuple[ReadMode, bool]:
+    mode = getattr(args, "direct_import_read_mode", None)
+    compare = getattr(args, "compare_direct_import_reads", 0)
+    if ((mode is not None and mode != ["sequential"]) or compare > 1
+            or (mode is not None and compare) or ((mode is not None or compare) and not imports)):
+        parser.error("Choose one direct-import read option once with --format context --with-direct-imports.")
+    return ("sequential" if mode else "auto"), bool(compare)
 
 
 def _previous_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, assess: bool) -> PreviousRepair | None:
@@ -314,13 +337,17 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow, advisories, context, imports, previous = _arguments(_parser(argv), argv)
+    path, base, result, evidence, assess, follow, advisories, context, imports, previous, mode, compare = _arguments(
+        _parser(argv), argv)
     try:
+        if compare:
+            return compare_direct_import_reads(path, base, result)
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
         if context:
-            print(render_change_context(repository, base, result, changes, import_tree=result_tree if imports else None))
+            print(render_change_context(repository, base, result, changes, import_tree=result_tree if imports else None,
+                                        mode=mode))
             return 0
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,

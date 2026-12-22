@@ -3,8 +3,9 @@
 import subprocess
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
+from typing import Literal
 
 from .diff_complexity import ComplexityFile
 from .diff_test_loss import is_test_path
@@ -15,6 +16,9 @@ from .quality import MAX_SOURCE_BYTES
 _MAX_SCAN_FILES = 48
 _MIN_BATCH_FILES = 10
 _UNAVAILABLE = (OSError, ValueError, subprocess.SubprocessError)
+
+ReadMode = Literal["auto", "sequential"]
+ReadRoute = Literal["batch", "sequential", "not_run"]
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,13 @@ class ContextImports:
     ambiguous: int = 0
     unavailable_targets: int = 0
     listing_unavailable: bool = False
+    selection: tuple[TreePythonFile, ...] = ()
+    mode_used: ReadRoute = field(default="not_run", compare=False)
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.listing_unavailable or self.unverified or self.ambiguous
+                    or self.unavailable_targets or self.scanned < self.total)
 
 
 def _module(path: str) -> str | None:
@@ -101,20 +112,23 @@ def _select_scan_files(files: list[TreePythonFile]) -> list[TreePythonFile]:
     return tests[:test_count] + ordinary[:_MAX_SCAN_FILES - test_count]
 
 
-def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile]) -> Callable[[str], bytes | None]:
+def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile], *, mode: ReadMode
+                          ) -> tuple[Callable[[str], bytes | None], ReadRoute]:
     oids = tuple(file.blob for file in selection if file.blob is not None)
-    if len(oids) < _MIN_BATCH_FILES:
-        return partial(repository.blob, limit=MAX_SOURCE_BYTES)
+    if not oids:
+        return partial(repository.blob, limit=MAX_SOURCE_BYTES), "not_run"
+    if mode == "sequential" or len(oids) < _MIN_BATCH_FILES:
+        return partial(repository.blob, limit=MAX_SOURCE_BYTES), "sequential"
     try:
         blobs = repository.blobs(oids, MAX_SOURCE_BYTES)
     except _UNAVAILABLE:
         # A failed or ambiguous transport cannot supply trustworthy hints.
         blobs = {}
-    return blobs.get
+    return blobs.get, "batch"
 
 
 def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
-                           max_tokens: int) -> ContextImports:
+                           max_tokens: int, mode: ReadMode = "auto") -> ContextImports:
     try:
         files = repository.python_files(tree)
     except _UNAVAILABLE:
@@ -123,11 +137,12 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
     if not targets:
         return ContextImports([], total=len(files), ambiguous=ambiguous, unavailable_targets=unavailable)
     selection = _select_scan_files(files)
-    read_blob = _selected_blob_reader(repository, selection)
+    read_blob, route = _selected_blob_reader(repository, selection, mode=mode)
     hints: list[ImportHint] = []
     unverified = 0
     for file in selection:
         found, unknown = _inspect_file(read_blob, file, targets, max_tokens=max_tokens)
         hints.extend(found)
         unverified += unknown
-    return ContextImports(hints, len(selection), len(files), unverified, ambiguous, unavailable)
+    return ContextImports(hints, len(selection), len(files), unverified, ambiguous, unavailable,
+                          selection=tuple(selection), mode_used=route)
