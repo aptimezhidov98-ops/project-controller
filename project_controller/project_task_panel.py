@@ -1,11 +1,15 @@
-"""One project's explicitly selected plan and read-only scoped quality results."""
+"""One project's selected plan, manual definitions, and scoped quality results."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
+from .plan_authoring import PlanDraft, copy_plan
+from .project_plan_editor import PlanEditor
+from .project_plan_save import save_plan
 from .project_plan_view import (
     PlanObservation,
     QualityObservation,
@@ -79,13 +83,15 @@ def _quality_text(value: QualityObservation) -> str:
 
 
 class ProjectTaskPanel:
-    """Snapshot UI, using the workspace's serialized background worker."""
+    """Snapshot and editor UI, using the workspace's serialized background worker."""
 
     def __init__(
         self, tk, ttk, parent: ttk.Frame, root: tkinter.Tk, *,
         start: _Job, changed: Callable[[], None], choose_file: Callable[[str, str], str] | None = None,
     ) -> None:
         self.parent, self.root = parent, root
+        self.tk, self.ttk = tk, ttk
+        self.editor: PlanEditor | None = None
         self.start, self.changed = start, changed
         self.choose_file = choose_file or self._pick
         self.project: Project | None = None
@@ -113,6 +119,10 @@ class ProjectTaskPanel:
         self.choose.grid(row=0, column=0, sticky="w")
         self.reload = ttk.Button(controls, text="Обновить заново", command=self.refresh_plan)
         self.reload.grid(row=0, column=1, padx=6, sticky="w")
+        self.create = ttk.Button(controls, text="Создать план…", command=self.create_plan)
+        self.create.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.edit = ttk.Button(controls, text="Редактировать копию…", command=self.edit_copy)
+        self.edit.grid(row=1, column=1, padx=6, pady=(4, 0), sticky="w")
         self.summary_label = ttk.Label(frame, textvariable=self.summary, justify="left")
         self.summary_label.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         rows = ttk.Frame(frame)
@@ -156,10 +166,16 @@ class ProjectTaskPanel:
         self.summary_label.configure(wraplength=max(1, event.width))
         self.status_label.configure(wraplength=max(1, event.width))
         self.scope_label.configure(wraplength=max(1, event.width))
-        if event.width < self.choose.winfo_reqwidth() + self.reload.winfo_reqwidth() + 12:
+        width = max(self.choose.winfo_reqwidth() + self.reload.winfo_reqwidth(),
+                    self.create.winfo_reqwidth() + self.edit.winfo_reqwidth())
+        if event.width < width + 12:
             self.reload.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
+            self.create.grid(row=2, column=0, sticky="w", padx=0, pady=(4, 0))
+            self.edit.grid(row=3, column=0, sticky="w", padx=0, pady=(4, 0))
         else:
             self.reload.grid(row=0, column=1, sticky="w", padx=6, pady=0)
+            self.create.grid(row=1, column=0, sticky="w", pady=(4, 0))
+            self.edit.grid(row=1, column=1, sticky="w", padx=6, pady=(4, 0))
 
     def _pick(self, kind: str, folder: str) -> str:
         from tkinter import filedialog
@@ -200,8 +216,79 @@ class ProjectTaskPanel:
             return ""
         return path
 
+    def _open_editor(self, project: Project, draft: PlanDraft, source: PlanObservation | None) -> None:
+        self.editor = PlanEditor(self.tk, self.ttk, self.root, project, draft, source=source,
+                                 submit=self._save_editor, closed=self._editor_closed)
+        self.status.set("Редактор плана открыт. Файл записывается только при явном сохранении.")
+        self.changed()
+
+    def create_plan(self) -> None:
+        if self._ready and self.project is not None and self.editor is None:
+            self._open_editor(self.project, PlanDraft(self.project.id), None)
+
+    def edit_copy(self) -> None:
+        project, source = self.project, self.observation
+        if not self._ready or self.editor is not None or project is None or source is None:
+            return
+        self._generation += 1
+        token = self._generation
+        self.status.set("Читаю определения из точного выбранного снимка…")
+        self.start(partial(copy_plan, project, source), partial(self._copied, token, project, source),
+                   failure=partial(self._failure, token))
+
+    def _copied(self, token: int, project: Project, source: PlanObservation, draft: PlanDraft) -> None:
+        if (token == self._generation and self.project == project and self.observation == source
+                and self.editor is None):
+            self._open_editor(project, draft, source)
+        else:
+            self.changed()
+
+    def _editor_closed(self, editor: PlanEditor, saved: bool) -> None:
+        if self.editor is editor:
+            self.editor = None
+            if not saved and self.project == editor.project and not self.status.get().startswith("RECHECK:"):
+                self.status.set("Редактор закрыт. Выбранный снимок не обновлялся.")
+        self.changed()
+
+    def _save_editor(self, editor: PlanEditor, draft: PlanDraft, path: str,
+                     after: Callable[[], None] | None) -> None:
+        if self.editor is not editor or self.project != editor.project or not self._ready:
+            editor.failed("Проект или выбранный снимок изменился. Черновик не записан.")
+            return
+        self._generation += 1
+        token = self._generation
+        self.start(partial(save_plan, editor.project, draft, path, source=editor.source),
+                   partial(self._editor_saved, token, editor, after),
+                   failure=partial(self._editor_failed, token, editor))
+
+    def _editor_saved(self, token: int, editor: PlanEditor, after: Callable[[], None] | None,
+                      observation: PlanObservation) -> None:
+        if (token != self._generation or self.editor is not editor or self.project != editor.project
+                or observation.project_id != editor.project.id):
+            if self.editor is editor:
+                editor.failed("Сохранение относится к другому выбору. Проверьте новое имя и откройте план заново.")
+            self.changed()
+            return
+        self._clear_observation()
+        self.plan_path = str(Path(editor.project.path) / observation.relative_path)
+        self._loaded(token, observation)
+        self.status.set("Новый план сохранён и заново открыт. Назначения, приёмка и запуск не разрешены.")
+        editor.finished(after, saved=True)
+
+    def _editor_failed(self, token: int, editor: PlanEditor, message: str) -> None:
+        if self.editor is editor:
+            current = token == self._generation and self.project == editor.project
+            if current and editor.source is not None:
+                # A failed copy save may have invalidated the observed original.
+                self._clear_observation()
+                self.status.set("RECHECK: Сохранение копии не подтверждено. Обновите исходный снимок перед проверкой.")
+                self._render()
+            editor.failed(message if current else
+                          "Выбор изменился; результат не подтверждён. Черновик остался в редакторе.")
+        self.changed()
+
     def choose_plan(self) -> None:
-        if not self._ready or self.project is None:
+        if not self._ready or self.editor is not None or self.project is None:
             return
         path = self._choose("plan", self._generation, self.project)
         if path:
@@ -209,7 +296,7 @@ class ProjectTaskPanel:
             self.refresh_plan()
 
     def refresh_plan(self) -> None:
-        if not self._ready or self.project is None or self.plan_path is None:
+        if not self._ready or self.editor is not None or self.project is None or self.plan_path is None:
             return
         self._generation += 1
         token = self._generation
@@ -250,7 +337,7 @@ class ProjectTaskPanel:
         selection = self.tree.selection()
         if not selection or selection[0] == self.task_id or self.observation is None:
             return
-        if not self._ready:
+        if not self._ready or self.editor is not None:
             self.tree.selection_set(self.task_id or ())
             return
         task = next((item for item in self.observation.tasks if item.id == selection[0]), None)
@@ -263,7 +350,7 @@ class ProjectTaskPanel:
     def scope_selected(self, _event=None) -> None:
         task = self._selected()
         label = self.scope.get()
-        if not self._ready or task is None or label not in task.labels:
+        if not self._ready or self.editor is not None or task is None or label not in task.labels:
             self.scope.set(self.label)
         elif label != self.label:
             self._generation += 1
@@ -274,7 +361,7 @@ class ProjectTaskPanel:
 
     def check_quality(self) -> None:
         project, observation, task = self.project, self.observation, self._selected()
-        if not self._ready or project is None or observation is None or task is None or not self.label:
+        if not self._ready or self.editor is not None or project is None or observation is None or task is None or not self.label:
             return
         if task.unavailable:
             self.status.set(task.unavailable)
@@ -307,7 +394,9 @@ class ProjectTaskPanel:
     def refresh(self, ready: bool) -> None:
         self._ready = ready
         task = self._selected()
-        enabled = ready and self.project is not None
+        enabled = ready and self.project is not None and self.editor is None
+        self.create.configure(state="normal" if enabled else "disabled")
+        self.edit.configure(state="normal" if enabled and self.observation is not None else "disabled")
         self.choose.configure(state="normal" if enabled else "disabled")
         self.reload.configure(state="normal" if enabled and self.plan_path is not None else "disabled")
         self.scope_combo.configure(state="readonly" if enabled and task and task.labels else "disabled")
@@ -324,9 +413,8 @@ class ProjectTaskPanel:
         self.summary.set(summary)
         if self.observation is None:
             text = ("План ещё не выбран или снимок не подтверждён. Поручение в беседе не становится задачей "
-                    "планировщика; выберите существующий файл плана Project Controller (JSON v1) внутри папки проекта. "
-                    "Если плана пока нет, учебный образец формата приведён в README, раздел «Локальная проверка "
-                    "плана задач». Приложение не создаёт план автоматически и не открывает ссылки из него.")
+                    "планировщика. Выберите существующий план или нажмите «Создать план…», чтобы заполнить задачи в редакторе. "
+                    "Приложение сохранит новый JSON v1 только по вашему выбору и не открывает ссылки из плана.")
             if self.plan_path is not None:
                 text += "\n\nВыбранный путь: " + self.plan_path
         else:

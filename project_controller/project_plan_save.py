@@ -1,0 +1,131 @@
+"""One explicitly chosen, new definitions-only JSON file in a registered root."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from .plan_authoring import PlanDraft, serialize_plan
+from .project_plan_view import (
+    PlanObservation,
+    PlanViewError,
+    load_plan,
+    project_root_access,
+    read_observed_plan,
+    require_project_available,
+    selected_project_path,
+)
+from .workspace_store import Project
+
+_EXISTS = "Файл с таким именем уже существует. Выберите новое имя; перезапись запрещена."
+_UNCERTAIN = ("Сохранение не подтверждено: файл мог быть создан. Не повторяйте запись наугад. "
+              "Проверьте выбранное имя и откройте план заново; существующие файлы не удалены.")
+
+
+def _name(project: Project, path: str) -> str:
+    relative = selected_project_path(project, path)
+    if len(relative.parts) != 1 or relative.suffix.lower() != ".json":
+        raise PlanViewError("Выберите новое имя .json непосредственно в папке проекта, без вложенных папок.")
+    return relative.name
+
+
+def _at(project: Project, name: str, parent: int | None) -> str:
+    return name if parent is not None else str(Path(project.path) / name)
+
+
+def _ensure_absent(target: str, parent: int | None) -> None:
+    try:
+        os.lstat(target, dir_fd=parent)
+    except FileNotFoundError:
+        return
+    raise PlanViewError(_EXISTS)
+
+
+def _write_bytes(fd: int, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written <= 0:
+            raise OSError("Incomplete plan write")
+        remaining = remaining[written:]
+    os.fsync(fd)
+
+
+@contextmanager
+def _temporary(project: Project, parent: int | None, data: bytes) -> Iterator[tuple[str, tuple[int, int]]]:
+    name = _at(project, f".pc-plan-{uuid4().hex}.tmp", parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(name, flags, 0o600, dir_fd=parent)
+    try:
+        try:
+            _write_bytes(fd, data)
+            info = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+        finally:
+            # Close before publication and cleanup, including on Windows.
+            os.close(fd)
+        yield name, identity
+    finally:
+        try:
+            os.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
+            # A successful Windows no-clobber rename consumed this temporary name.
+            if parent is not None:
+                raise
+
+
+def _publish(temp: str, target: str, parent: int | None) -> None:
+    try:
+        if parent is None:
+            # On Windows rename to an existing destination fails; never use replace.
+            os.rename(temp, target)
+        else:
+            os.link(temp, target, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+    except FileExistsError as error:
+        raise PlanViewError(_EXISTS) from error
+
+
+def _source_current(project: Project, source: PlanObservation | None) -> None:
+    if source is not None:
+        read_observed_plan(project, source)
+    require_project_available(project)
+
+
+def save_plan(project: Project, draft: PlanDraft, path: str, *,
+              source: PlanObservation | None = None) -> PlanObservation:
+    """Never overwrite a file; publish a verified observation only after reopening it."""
+    data = serialize_plan(draft)
+    name = _name(project, path)
+    publication_possible = False
+    try:
+        with project_root_access(project) as parent:
+            target = _at(project, name, parent)
+            _source_current(project, source)
+            _ensure_absent(target, parent)
+            with _temporary(project, parent, data) as (temp, identity):
+                _source_current(project, source)
+                publication_possible = True
+                try:
+                    _publish(temp, target, parent)
+                except PlanViewError:
+                    # The no-clobber operation reported a definite collision.
+                    publication_possible = False
+                    raise
+            require_project_available(project)
+            observation = load_plan(project, str(Path(project.path) / name))
+            if (observation.digest != hashlib.sha256(data).hexdigest()
+                    or (observation.stamp.device, observation.stamp.inode) != identity):
+                raise PlanViewError(_UNCERTAIN)
+            return observation
+    except Exception as error:  # noqa: BLE001 - any post-publication failure leaves the outcome unconfirmed.
+        if publication_possible:
+            raise PlanViewError(_UNCERTAIN) from error
+        if isinstance(error, PlanViewError):
+            raise
+        if isinstance(error, (OSError, ValueError, NotImplementedError)):
+            raise PlanViewError("Не удалось записать новый план. Проверьте доступ к папке; исходный файл не перезаписывался.") from error
+        raise

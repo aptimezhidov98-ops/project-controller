@@ -33,7 +33,7 @@ from .task_plan import (
     inspect_plan,
     is_input_revision,
 )
-from .windows_probe_pin import lock_executable_path
+from .windows_probe_pin import lock_directory_path, lock_executable_path
 from .workspace_store import Project, WorkspaceError, WorkspaceStore
 
 
@@ -151,7 +151,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _relative(project: Project, value: str) -> Path:
+def selected_project_path(project: Project, value: str) -> Path:
     try:
         if type(value) is not str or len(value) > 4096 or "\x00" in value or len(value.encode("utf-8")) > 4096:
             raise ValueError
@@ -171,7 +171,7 @@ def _relative(project: Project, value: str) -> Path:
         raise PlanViewError("Выберите отдельный локальный файл внутри зарегистрированной папки проекта.") from error
 
 
-def _available(project: Project) -> None:
+def require_project_available(project: Project) -> None:
     if not WorkspaceStore.project_available(project):
         raise PlanViewError("Папка проекта недоступна или её идентификатор изменился.")
 
@@ -183,7 +183,7 @@ def _same_project(project: Project, observation: PlanObservation) -> None:
 
 
 @contextmanager
-def _posix_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int | None]]:
+def _posix_directory(project: Project, parts: tuple[str, ...]) -> Iterator[int]:
     # Resolve components through already opened descriptors, never through an
     # untrusted intermediate symlink or a renamed textual path.
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
@@ -199,12 +199,32 @@ def _posix_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int | N
         info = os.fstat(fd)
         if (str(info.st_dev), str(info.st_ino)) != (project.device, project.inode):
             raise PlanViewError("Папка проекта заменена.")
-        for part in relative.parts[:-1]:
+        for part in parts:
             fd = os.open(part, flags, dir_fd=fd)
             stack.callback(os.close, fd)
             if str(os.fstat(fd).st_dev) != project.device:
                 raise PlanViewError("Переход на другую файловую систему внутри проекта не разрешён.")
+        yield fd
+
+
+@contextmanager
+def _posix_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int | None]]:
+    with _posix_directory(project, relative.parts[:-1]) as fd:
         yield relative.name, fd
+
+
+@contextmanager
+def project_root_access(project: Project) -> Iterator[int | None]:
+    """Hold the registered root for an explicit new file operation only."""
+    require_project_available(project)
+    if os.name == "nt":
+        with lock_directory_path(Path(project.path)):
+            require_project_available(project)
+            yield None
+    else:
+        with _posix_directory(project, ()) as fd:
+            require_project_available(project)
+            yield fd
 
 
 @contextmanager
@@ -213,7 +233,7 @@ def _windows_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int |
     # The existing Windows path lock is a read-only handle pin, not execution.
     # It denies ordinary rename/delete of ancestors and write/delete of the leaf.
     with lock_executable_path(path):
-        _available(project)
+        require_project_available(project)
         yield str(path), None
 
 
@@ -233,13 +253,13 @@ def _stat_leaf(name: str, parent: int | None, project: Project) -> FileStamp:
 @contextmanager
 def _access(project: Project, relative: Path) -> Iterator[tuple[str, int | None, FileStamp]]:
     try:
-        _available(project)
+        require_project_available(project)
         with (_windows_leaf(project, relative) if os.name == "nt" else _posix_leaf(project, relative)) as (name, fd):
             stamp = _stat_leaf(name, fd, project)
             yield name, fd, stamp
             if _stat_leaf(name, fd, project) != stamp:
                 raise PlanViewError("Выбранный файл изменился при проверке.")
-        _available(project)
+        require_project_available(project)
     except PlanViewError:
         raise
     except LocalFileError as error:
@@ -318,7 +338,7 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
 
 
 def load_plan(project: Project, path: str) -> PlanObservation:
-    relative = _relative(project, path)
+    relative = selected_project_path(project, path)
     observed = _read(project, relative, MAX_BYTES)
     plan, report = _decode(observed.data)
     tasks = _project_tasks(plan, report)
@@ -333,11 +353,17 @@ def refresh_plan(project: Project, observation: PlanObservation) -> PlanObservat
 
 
 def _pinned_plan(project: Project, observation: PlanObservation) -> bytes:
-    relative = _relative(project, str(Path(project.path) / observation.relative_path))
+    relative = selected_project_path(project, str(Path(project.path) / observation.relative_path))
     observed = _read(project, relative, MAX_BYTES)
     if observed.stamp != observation.stamp or observed.digest != observation.digest:
         raise PlanViewError("План изменился. Обновите снимок перед проверкой.")
     return observed.data
+
+
+def read_observed_plan(project: Project, observation: PlanObservation) -> bytes:
+    """Read the exact explicitly observed plan; do not follow its references."""
+    _same_project(project, observation)
+    return _pinned_plan(project, observation)
 
 
 def _selected_task(observation: PlanObservation, task_id: str, label: str) -> TaskObservation:
@@ -367,7 +393,7 @@ def check_task(project: Project, observation: PlanObservation, *, task_id: str, 
     _same_project(project, observation)
     task = _selected_task(observation, task_id, label)
     policy_rel, original_rel, candidate_rel = (
-        _relative(project, path) for path in (policy_path, original_path, candidate_path)
+        selected_project_path(project, path) for path in (policy_path, original_path, candidate_path)
     )
     if candidate_rel.as_posix() != label:
         raise PlanViewError("RECHECK: проверяемый файл должен точно совпадать с областью задачи.")

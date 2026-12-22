@@ -360,7 +360,7 @@ class ProjectWorkspace:
         _replace(self.composer, "", readonly=False)
 
     def _guard(self, action: Callable[[], None]) -> None:
-        if self._busy:
+        if self._busy or self.tasks.editor is not None:
             return
         if not self._body() and self.pending is None:
             action()
@@ -376,13 +376,16 @@ class ProjectWorkspace:
         if self._busy:
             self.status.set("Дождитесь окончания локальной операции перед закрытием.")
             return False
+        if self.tasks.editor is not None:
+            self.tasks.editor.request_close(close)
+            return False
         if not self._body() and self.pending is None:
             return True
         self._guard(close)
         return False
 
     def add_folder(self) -> None:
-        if self.store is None or self._busy:
+        if self.store is None or self._busy or self.tasks.editor is not None:
             return
         try:
             value = self.choose_folder()
@@ -531,7 +534,7 @@ class ProjectWorkspace:
         self._render()
 
     def save(self, *, after: Callable[[], None] | None = None) -> None:
-        if self._busy or self.store is None or self.project is None or self.conversation_id is None:
+        if self._busy or self.tasks.editor is not None or self.store is None or self.project is None or self.conversation_id is None:
             return
         body = self._body()
         try:
@@ -607,7 +610,8 @@ class ProjectWorkspace:
         self._refresh()
 
     def _refresh(self) -> None:
-        ready = self.store is not None and not self._busy
+        worker_ready = self.store is not None and not self._busy
+        ready = worker_ready and self.tasks.editor is None
         editing = ready and self.project is not None and self.conversation_id is not None and self.available
         states = (
             (self.add, ready), (self.retry_open, not self._busy and self.store is None),
@@ -628,4 +632,4 @@ class ProjectWorkspace:
         # A failed/uncertain commit pins the same message ID and exact text until
         # retry succeeds or the owner explicitly discards the editor contents.
         self.composer.configure(state="normal" if editing and self.pending is None else "disabled")
-        self.tasks.refresh(ready)
+        self.tasks.refresh(worker_ready)

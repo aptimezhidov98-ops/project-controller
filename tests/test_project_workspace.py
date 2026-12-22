@@ -69,6 +69,24 @@ class TreeWidget(Mock):
         self.selected = (value,) if isinstance(value, str) else tuple(value)
 
 
+class ListboxWidget(Mock):
+    def _get_child_mock(self, **kwargs):
+        return Mock(**kwargs)
+
+    def __init__(self):
+        super().__init__()
+        self.items = []
+        self.selected = set()
+        self.insert.side_effect = lambda _index, value: self.items.append(value)
+        self.delete.side_effect = self._delete
+        self.curselection.side_effect = lambda: tuple(sorted(self.selected))
+        self.selection_set.side_effect = self.selected.add
+
+    def _delete(self, *args):
+        self.items.clear()
+        self.selected.clear()
+
+
 class WorkspaceViewTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -92,10 +110,11 @@ class WorkspaceViewTests(unittest.TestCase):
         window = Mock()
         parent = Mock()
         parent.after.side_effect = lambda _, callback: self.callbacks.append(callback)
-        tk = SimpleNamespace(StringVar=Variable,
-                             Text=Mock(side_effect=lambda *a, **k: TextWidget()))
+        tk = SimpleNamespace(StringVar=Variable, Toplevel=Mock(side_effect=lambda *a, **k: Mock()),
+                             Text=Mock(side_effect=lambda *a, **k: TextWidget()),
+                             Listbox=Mock(side_effect=lambda *a, **k: ListboxWidget()))
         widgets = SimpleNamespace(**{name: Mock(side_effect=lambda *a, **k: Mock()) for name in
-                                     ("Frame", "Label", "Button", "Scrollbar", "Style", "Notebook", "Combobox")})
+                                     ("Frame", "Label", "Button", "Scrollbar", "Style", "Notebook", "Combobox", "Entry")})
         widgets.Treeview = Mock(side_effect=lambda *a, **k: TreeWidget())
         thread = patch("project_controller.project_workspace.Thread", side_effect=lambda *, target, daemon:
                        SimpleNamespace(start=target))
@@ -405,6 +424,313 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIn("RECHECK", panel.status.get())
         self.assertNotIn("STOP", panel.details.content)
         self.assertEqual(self.view.composer.content, body)
+
+    def fill_plan_task(self, editor, goal="Новая задача"):
+        editor.add_task()
+        editor.goal.content = goal
+        editor.criteria.content = "Критерий"
+
+    def test_create_plan_from_fields_and_activate_only_after_confirmed_save(self):
+        body = self.prepare("conversation stays")
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.assertIsNotNone(editor)
+        self.fill_plan_task(editor, "Написать тест")
+        self.fill_plan_task(editor, "Проверить")
+        editor.dependencies.selection_set(0)
+        target = self.first / "Новый план.json"
+        editor.choose_path = Mock(return_value=str(target))
+        with (patch("subprocess.Popen", side_effect=AssertionError("unexpected process")),
+              patch("socket.create_connection", side_effect=AssertionError("unexpected network")),
+              patch("pathlib.Path.iterdir", side_effect=AssertionError("unexpected scan"))):
+            editor.save()
+            self.assertIsNone(panel.observation)
+            self.assertIs(panel.editor, editor)
+            self.drain()
+        self.assertIsNone(panel.editor)
+        self.assertEqual(panel.plan_path, str(target))
+        self.assertEqual([task.action for task in panel.observation.tasks], ["prepare", "wait"])
+        self.assertEqual([task.id for task in panel.observation.tasks], ["T1", "T2"])
+        self.assertEqual(self.view.composer.content, body)
+        self.assertIn("сохранён", panel.status.get())
+        self.assertIsNone(panel.quality)
+
+    def test_plan_editor_cancel_collision_and_dirty_close_keep_unsaved_fields(self):
+        self.prepare("other unsaved text")
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "Не терять")
+        editor.choose_path = Mock(return_value="")
+        editor.save()
+        self.assertIs(panel.editor, editor)
+        self.assertEqual(editor.goal.content, "Не терять")
+        existing = self.first / "Existing.json"
+        existing.write_bytes(b"old")
+        editor.choose_path.return_value = str(existing)
+        editor.save()
+        self.drain()
+        self.assertIn("существует", editor.status.get())
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertEqual(editor.goal.content, "Не терять")
+        editor.decide_close = Mock(return_value=None)
+        close = Mock()
+        self.assertFalse(self.view.request_close(close))
+        close.assert_not_called()
+        self.add(self.second)
+        self.assertEqual(self.view.project.path, str(self.first))
+        self.assertIs(panel.editor, editor)
+        editor.decide_close.return_value = True
+        editor.choose_path.return_value = ""
+        self.assertFalse(self.view.request_close(close))
+        close.assert_not_called()
+        self.assertIs(panel.editor, editor)
+        editor.decide_close.return_value = False
+        editor.request_close()
+        self.assertIsNone(panel.editor)
+        self.assertEqual(self.view.composer.content, "other unsaved text")
+        self.assertIsNone(panel.observation)
+
+    def test_edit_copy_reopens_verified_new_file_and_clears_previous_quality(self):
+        body = self.prepare("keep conversation")
+        files = self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        original = Path(files["plan"]).read_bytes()
+        panel.check_quality()
+        self.drain()
+        self.assertIsNotNone(panel.quality)
+        panel.edit_copy()
+        self.assertIsNone(panel.editor)
+        self.drain()
+        editor = panel.editor
+        self.assertEqual(editor.goal.content, "Check task")
+        editor.goal.content = "Новая цель"
+        new = self.first / "Copy.json"
+        editor.choose_path = Mock(return_value=str(new))
+        editor.save()
+        self.drain()
+        self.assertIsNone(panel.editor)
+        self.assertEqual(panel.observation.relative_path, new.name)
+        self.assertEqual(panel.observation.tasks[0].goal, "Новая цель")
+        self.assertIsNone(panel.quality)
+        self.assertNotIn("STOP", panel.details.content)
+        self.assertEqual(Path(files["plan"]).read_bytes(), original)
+        self.assertEqual(self.view.composer.content, body)
+
+    def test_changed_source_keeps_copy_editor_and_stale_copy_does_not_cross_project(self):
+        self.prepare()
+        files = self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        panel.check_quality()
+        self.drain()
+        self.assertIn("STOP", panel.details.content)
+        self.assertIsNotNone(panel.quality)
+        panel.edit_copy()
+        self.drain()
+        editor = panel.editor
+        editor.goal.content = "retain this change"
+        source = Path(files["plan"])
+        changed_plan = json.loads(source.read_text(encoding="utf-8"))
+        changed_plan["tasks"][0]["goal"] = "Goal changed outside the editor"
+        source.write_text(json.dumps(changed_plan), encoding="utf-8")
+        changed_bytes = source.read_bytes()
+        destination = self.first / "Copy.json"
+        editor.choose_path = Mock(return_value=str(destination))
+        editor.save()
+        self.drain()
+        self.assertIs(panel.editor, editor)
+        self.assertEqual(editor.goal.content, "retain this change")
+        self.assertIn("Обновите", editor.status.get())
+        self.assertFalse(destination.exists())
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.quality)
+        self.assertIn("RECHECK", panel.status.get())
+        editor.decide_close = Mock(return_value=False)
+        editor.request_close()
+        self.assertIsNone(panel.editor)
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.quality)
+        self.assertNotIn("STOP", panel.details.content)
+        self.assertIn("RECHECK", panel.status.get())
+        self.assertEqual(panel.plan_path, str(source))
+        self.assertEqual(source.read_bytes(), changed_bytes)
+        self.assertFalse(destination.exists())
+        panel.refresh_plan()
+        self.drain()
+        self.assertIsNone(panel.quality)
+        self.assertEqual(panel.observation.tasks[0].goal, "Goal changed outside the editor")
+        panel.edit_copy()
+        alternate = self.store.add_project(str(self.second))
+        panel.bind_project(alternate)
+        self.drain()
+        self.assertIsNone(panel.editor)
+        self.assertIsNone(panel.observation)
+
+    def test_cancelled_copy_save_does_not_invalidate_current_snapshot_or_quality(self):
+        self.prepare()
+        self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        panel.check_quality()
+        self.drain()
+        original, quality = panel.observation, panel.quality
+        self.assertIsNotNone(quality)
+        panel.edit_copy()
+        self.drain()
+        editor = panel.editor
+        editor.goal.content = "unsaved copy"
+        editor.choose_path = Mock(return_value="")
+        editor.save()
+        self.assertIs(panel.editor, editor)
+        self.assertEqual(editor.goal.content, "unsaved copy")
+        editor.decide_close = Mock(return_value=False)
+        editor.request_close()
+        self.assertEqual(panel.observation, original)
+        self.assertEqual(panel.quality, quality)
+        self.assertIn("STOP", panel.details.content)
+        self.assertNotIn("RECHECK", panel.status.get())
+
+    def test_late_copy_save_failure_does_not_change_other_project_status(self):
+        self.prepare()
+        files = self.make_task_files()
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        panel.edit_copy()
+        self.drain()
+        editor = panel.editor
+        editor.goal.content = "retain this copy"
+        source = Path(files["plan"])
+        source.write_bytes(source.read_bytes() + b" ")
+        target = self.first / "Copy.json"
+        editor.choose_path = Mock(return_value=str(target))
+        editor.save()
+        alternate = self.store.add_project(str(self.second))
+        panel.bind_project(alternate)
+        self.drain()
+        self.assertIs(panel.editor, editor)
+        self.assertEqual(editor.goal.content, "retain this copy")
+        self.assertEqual(panel.project, alternate)
+        self.assertEqual(panel.status.get(), "")
+        self.assertFalse(target.exists())
+        editor.decide_close = Mock(return_value=False)
+        editor.request_close()
+        self.assertEqual(panel.status.get(), "")
+        self.assertIsNone(panel.plan_path)
+        self.assertIsNone(panel.observation)
+
+    def test_copy_preserves_unedited_multiline_fields_unknown_inputs_and_role(self):
+        self.prepare()
+        files = self.make_task_files()
+        source = Path(files["plan"])
+        plan = json.loads(source.read_text(encoding="utf-8"))
+        row = plan["tasks"][0]
+        row.update(criteria=["one\ncontinued", "two"], scope=["literal\nrecord"],
+                   constraints=["  spaces stay  "], role="reviewer-local",
+                   inputs={"declared": "version=one\ncontinued", "unknown": None})
+        source.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        panel.edit_copy()
+        self.drain()
+        editor = panel.editor
+        self.assertEqual(editor.role.get(), "reviewer-local")
+        editor.logical_project.set("new-plan")
+        destination = self.first / "Exact copy.json"
+        editor.choose_path = Mock(return_value=str(destination))
+        editor.save()
+        self.drain()
+        saved = json.loads(destination.read_text(encoding="utf-8"))
+        self.assertEqual(saved["tasks"], plan["tasks"])
+        self.assertEqual(saved["project"], "new-plan")
+        self.assertIsNone(panel.editor)
+        self.assertEqual(panel.observation.tasks[0].reason, "unknown_input")
+
+    def test_root_close_waits_for_confirmed_plan_save_and_recovers_from_failure(self):
+        self.prepare("conversation not silently discarded")
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "Ready")
+        editor.decide_close = Mock(return_value=True)
+        target = self.first / "close.json"
+        editor.choose_path = Mock(return_value=str(target))
+        close = Mock()
+        with patch("project_controller.project_task_panel.save_plan", side_effect=WorkspaceError("Сохранение не подтверждено.")):
+            self.assertFalse(self.view.request_close(close))
+            self.drain()
+        close.assert_not_called()
+        self.assertIs(panel.editor, editor)
+        self.assertEqual(editor.goal.content, "Ready")
+        self.assertFalse(target.exists())
+        self.assertFalse(self.view.request_close(close))
+        close.assert_not_called()
+        self.drain()
+        close.assert_called_once()
+        self.assertTrue(target.exists())
+        self.assertIsNone(panel.editor)
+        self.assertEqual(self.view.composer.content, "conversation not silently discarded")
+
+    def test_late_save_result_is_not_activated_in_another_project(self):
+        self.prepare()
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "Bound to original project")
+        target = self.first / "late.json"
+        editor.choose_path = Mock(return_value=str(target))
+        editor.save()
+        alternate = self.store.add_project(str(self.second))
+        panel.bind_project(alternate)
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.quality)
+        self.assertIs(panel.editor, editor)
+        self.assertEqual(editor.goal.content, "Bound to original project")
+        self.assertIn("другому выбору", editor.status.get())
+        self.assertTrue(target.exists())
+        self.assertEqual(list(self.second.iterdir()), [])
+
+    def test_deleted_task_id_is_not_reused_in_the_same_editor(self):
+        self.prepare()
+        self.view.tasks.create_plan()
+        editor = self.view.tasks.editor
+        self.fill_plan_task(editor)
+        editor.confirm_delete = Mock(return_value=True)
+        editor.delete_task()
+        self.fill_plan_task(editor)
+        self.assertEqual(editor.current, "T2")
+        self.assertEqual(editor.tree.ids, ["T2"])
+
+    def test_invalid_task_selection_and_referenced_delete_do_not_drop_fields(self):
+        self.prepare()
+        self.view.tasks.create_plan()
+        editor = self.view.tasks.editor
+        self.fill_plan_task(editor, "First")
+        self.fill_plan_task(editor, "Second")
+        editor.dependencies.selection_set(0)
+        editor.tree.selection_set("T1")
+        editor.task_selected()
+        editor.confirm_delete = Mock(return_value=True)
+        editor.delete_task()
+        self.assertIn("завис", editor.status.get().lower())
+        self.assertEqual(editor.tree.ids, ["T1", "T2"])
+        editor.goal.content = ""
+        editor.tree.selection_set("T2")
+        editor.task_selected()
+        self.assertEqual(editor.tree.selection(), ("T1",))
+        self.assertEqual(editor.goal.content, "")
+        editor.choose_path = Mock(return_value=str(self.first / "bad.json"))
+        editor.save()
+        editor.choose_path.assert_not_called()
+        self.assertFalse((self.first / "bad.json").exists())
 
     def test_corrupted_saved_body_never_reaches_tk_or_drops_editor_text(self):
         self.prepare("saved history")
