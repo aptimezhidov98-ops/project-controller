@@ -1,6 +1,7 @@
 """Public acceptance of the single-file offline gate and its evidence boundaries."""
 
 import builtins
+import copy
 import io
 import json
 import os
@@ -151,6 +152,131 @@ class GateLocalTests(unittest.TestCase):
         self.assertEqual(content["reviewed_plan_sha256"], self.flags["--reviewed-plan-sha256"])
         self.assertIn("independent review", content["recheck"])
         self.assertEqual(self.invoke(extra=("--draft-fix",)), (code, out, err))
+
+    def previous(self, payload, *, pin=None):
+        path = self.directory / "previous-repair.json"
+        data = payload if isinstance(payload, bytes) else raw(payload)
+        path.write_bytes(data)
+        return ("--previous-repair", path, "--previous-repair-sha256", pin or sha(data))
+
+    def compare_repair(self, previous, baseline, *, expected, code=3):
+        actual, out, err = self.invoke(extra=("--draft-fix", *previous))
+        self.assertEqual((actual, err), (code, ""))
+        report = json.loads(out)
+        progress = report.pop("repair_progress")
+        self.assertEqual(progress["status"], expected)
+        self.assertEqual(report, baseline)
+        self.assertNotIn("PRIVATE", out)
+        return progress
+
+    def test_same_observed_repair_is_only_an_informational_warning_on_fresh_gate(self):
+        for candidate in (FORBIDDEN, FORBIDDEN * 3, FORBIDDEN * 64):
+            with self.subTest(candidate=candidate):
+                self.fixture(candidate)
+                legacy = self.invoke(extra=("--draft-fix",))
+                baseline = json.loads(legacy[1])
+                flags = self.previous(baseline["repair_draft"])
+                before = {path: path.read_bytes() for path in self.directory.iterdir()}
+                with (patch("subprocess.Popen", side_effect=AssertionError("unexpected process")),
+                      patch("socket.socket.connect", side_effect=AssertionError("unexpected network"))):
+                    progress = self.compare_repair(flags, baseline, expected="same_observed_violation")
+                self.assertEqual(progress["advice"], "review_cause_before_repeating")
+                self.assertEqual(self.invoke(extra=("--draft-fix",)), legacy)
+                self.assertEqual({path: path.read_bytes() for path in self.directory.iterdir()}, before)
+
+    def test_each_changed_binding_is_not_comparable_not_proof_of_progress(self):
+        self.fixture(FORBIDDEN)
+        baseline = json.loads(self.invoke(extra=("--draft-fix",))[1])
+        for key, value in (("file", "pkg/other.py"), ("lines", [2]), ("rule", "other-rule"),
+                           ("input_revision", "e" * 64), ("tree", "c" * 40),
+                           ("candidate_sha256", "d" * 64), ("reviewed_plan_sha256", "e" * 64),
+                           ("policy_sha256", "f" * 64)):
+            with self.subTest(key=key):
+                prior = copy.deepcopy(baseline["repair_draft"])
+                prior["draft"][key] = value
+                self.compare_repair(self.previous(prior), baseline, expected="not_comparable")
+
+    def test_actual_different_task_and_project_revisions_are_not_comparable(self):
+        from project_controller.task_plan import inspect_plan
+        for key in ("project", "task"):
+            with self.subTest(binding=key):
+                self.fixture(FORBIDDEN)
+                prior = json.loads(self.invoke(extra=("--draft-fix",))[1])["repair_draft"]
+                if key == "project":
+                    self.plan["project"] = "another-project"
+                else:
+                    self.task["id"] = "another-task"
+                    self.flags["--task"] = self.task["id"]
+                row, = inspect_plan(self.plan)["tasks"]
+                self.task["result"].update(input_revision=row["input_revision"], definition_revision=row["definition_revision"])
+                self.task["review"]["input_revision"] = row["input_revision"]
+                self.flags["--input-revision"] = row["input_revision"]
+                self.flags["--reviewed-plan-sha256"] = self.write_plan()
+                baseline = json.loads(self.invoke(extra=("--draft-fix",))[1])
+                self.assertNotEqual(baseline["repair_draft"]["draft"]["input_revision"], prior["draft"]["input_revision"])
+                self.compare_repair(self.previous(prior), baseline, expected="not_comparable")
+
+    def test_unknown_prior_record_is_never_used_as_gate_or_repair_evidence(self):
+        self.fixture(FORBIDDEN)
+        baseline = json.loads(self.invoke(extra=("--draft-fix",))[1])
+        prior = baseline["repair_draft"]
+        invalid = [None, [], {}, {**prior, "status": "not_prepared"}, {**prior, "draft": None},
+                   {**prior, "authorization": "accepted"}, {**prior, "extra": True},
+                   b'{"status":"prepared",' + raw(prior)[1:], b'{"value":NaN}', b" " * (16 * 1024 + 1),
+                   b"[" * 8 + b"0" + b"]" * 8]
+        for key, value in (("lines", [True]), ("lines", [0]), ("lines", [2, 1]), ("lines", [1, 1]),
+                           ("lines", list(range(1, 66))), ("lines", []), ("lines", [1.0]),
+                           ("rule", "invalid rule"), ("file", "notes.txt"), ("tree", "C" * 40),
+                           ("candidate_sha256", "B" * 64), ("input_revision", None),
+                           ("change", "Different correction text"), ("reason", "different")):
+            invalid.append({**prior, "draft": {**prior["draft"], key: value}})
+        incomplete = copy.deepcopy(prior)
+        incomplete["draft"].pop("reviewed_plan_sha256")
+        invalid.append(incomplete)
+        for payload in invalid:
+            with self.subTest(payload=str(payload)[:80]):
+                self.compare_repair(self.previous(payload), baseline, expected="unknown")
+        self.compare_repair(self.previous(prior, pin="0" * 64), baseline, expected="unknown")
+        flags = self.previous(prior)
+        (self.directory / "previous-repair.json").unlink()
+        self.compare_repair(flags, baseline, expected="unknown")
+
+    def test_current_without_prepared_repair_never_reads_previous_or_alters_verdict(self):
+        self.fixture(FORBIDDEN)
+        flags = self.previous(json.loads(self.invoke(extra=("--draft-fix",))[1])["repair_draft"])
+        for candidate, code in ((CLEAR, 0), (b"from pkg import *\n", 4), (FORBIDDEN * 65, 3)):
+            with self.subTest(candidate=candidate[:40]):
+                self.fixture(candidate)
+                baseline = json.loads(self.invoke(extra=("--draft-fix",))[1])
+                self.assertIsNone(baseline["repair_draft"]["draft"])
+                with patch("project_controller.repair_draft.read_local_bytes", side_effect=AssertionError("no current repair")):
+                    self.compare_repair(flags, baseline, expected="not_evaluated", code=code)
+
+    def test_previous_record_byte_limit_is_inclusive_and_checked_on_exact_bytes(self):
+        self.fixture(FORBIDDEN)
+        baseline = json.loads(self.invoke(extra=("--draft-fix",))[1])
+        prior = raw(baseline["repair_draft"])
+        bounded = prior + b" " * (16 * 1024 - len(prior))
+        self.compare_repair(self.previous(bounded), baseline, expected="same_observed_violation")
+        self.compare_repair(self.previous(bounded + b" "), baseline, expected="unknown")
+
+    def test_incomplete_current_binding_cannot_be_compared(self):
+        from project_controller.repair_draft import compare_manual_repair
+        self.fixture(FORBIDDEN)
+        prior = json.loads(self.invoke(extra=("--draft-fix",))[1])["repair_draft"]
+        current = copy.deepcopy(prior)
+        current["draft"].pop("input_revision")
+        self.assertEqual(compare_manual_repair(current, prior)["status"], "not_comparable")
+        self.assertEqual(compare_manual_repair(None, prior)["status"], "not_evaluated")
+
+    def test_previous_repair_options_require_exact_pair_and_draft_mode(self):
+        self.fixture(FORBIDDEN)
+        flags = self.previous(json.loads(self.invoke(extra=("--draft-fix",))[1])["repair_draft"])
+        with patch("project_controller.gate.read_snapshot", side_effect=AssertionError("invalid options must not read")):
+            for extra in (flags, ("--draft-fix", *flags[:2]), ("--draft-fix", *flags[2:]),
+                          ("--draft-fix", *flags, *flags[:2]), ("--draft-fix", *flags[:3], "short")):
+                with self.subTest(extra=extra):
+                    self.assert_invalid(self.invoke(extra=extra), code=2)
 
     def test_repair_draft_is_withheld_without_proven_current_file_violation(self):
         for candidate, decision, tree, code, reason in (

@@ -19,7 +19,14 @@ from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_o
 from .indirect_imports import ImportAssessment, assess_indirect_imports
 from .python_function_inventory import read_function_diffs
 from .quality import MAX_SOURCE_BYTES, preparation_rule
-from .repair_draft import RepairReport, build_repair_draft
+from .repair_draft import (
+    PREVIOUS_REPAIR_OPTIONS,
+    PreviousRepair,
+    RepairReport,
+    build_repair_draft,
+    compare_pinned_repair,
+    previous_repair_request,
+)
 from .task_plan import inspect_plan, is_input_revision, read_snapshot
 
 _MAX_REPORT_BYTES = 192 * 1024
@@ -178,6 +185,7 @@ def _follow_checked_path(repository: LocalGit, change: ChangedPath, checked: Sco
 def _report_paths(
     repository: LocalGit, changes: list[ChangedPath], tree: str,
     proofs: dict[str, list[ScopedProof]], *, assessment_pin: str | None, follow_imports: bool,
+    previous: PreviousRepair | None = None,
 ) -> tuple[list[ChangeReport], dict[str, object] | None, int]:
     rows: list[ChangeReport] = []
     repair: RepairReport | None = None
@@ -199,6 +207,8 @@ def _report_paths(
     if not assessing:
         return rows, None, 0
     summary, code = _summarize_changes(rows, repair)
+    if previous is not None:
+        summary["repair_progress"] = compare_pinned_repair(repair, previous)
     if follow_imports:
         summary["indirect_import_scope"] = "same_top_level_package_static"
     return rows, summary, code
@@ -209,15 +219,16 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
                                      description="List coverage of exact local Git changes without acceptance.")
     for name in ("repository", "base", "result"):
         parser.add_argument("--" + name, required=True, action="append")
-    for flag in _EVIDENCE_FLAGS:
+    supplied = {arg.partition("=")[0] for arg in argv}
+    value_options = _EVIDENCE_FLAGS + tuple(name for name in PREVIOUS_REPAIR_OPTIONS if "--" + name in supplied)
+    for flag in value_options:
         parser.add_argument("--" + flag, action="append")
-    if any(arg.partition("=")[0] == "--assess-change" for arg in argv):
+    if "--assess-change" in supplied:
         parser.add_argument("--assess-change", action="count", default=0,
                             help="report whole-change coverage and an optional manual correction")
-    if any(arg.partition("=")[0] == "--follow-local-imports" for arg in argv):
+    if "--follow-local-imports" in supplied:
         parser.add_argument("--follow-local-imports", action="count", default=0,
                             help="trace literal imports in the same pinned local Python package")
-    supplied = {arg.partition("=")[0] for arg in argv}
     if "--format" in supplied:
         parser.add_argument("--format", action="append", choices=("context",),
                             help="show a short local Git change context, without other reports")
@@ -233,7 +244,7 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
 
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], bool, bool, set[str], bool, bool]:
+) -> tuple[str, str, str, list[str], bool, bool, set[str], bool, bool, PreviousRepair | None]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -255,7 +266,20 @@ def _arguments(
     imports = getattr(args, "with_direct_imports", 0)
     if imports and (not context or imports != 1):
         parser.error("Use --with-direct-imports once with --format context.")
-    return args.repository[0], base, result, evidence, assess, follow, advisories, context, bool(imports)
+    previous = _previous_flags(args, parser, assess)
+    return args.repository[0], base, result, evidence, assess, follow, advisories, context, bool(imports), previous
+
+
+def _previous_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, assess: bool) -> PreviousRepair | None:
+    paths, pins = (getattr(args, name.replace("-", "_"), None) for name in PREVIOUS_REPAIR_OPTIONS)
+    if paths is None and pins is None:
+        return None
+    if paths is None or pins is None or len(paths) != 1 or len(pins) != 1:
+        parser.error("Provide one previous repair and exact SHA-256 pin with --assess-change.")
+    try:
+        return previous_repair_request(paths[0], pins[0], enabled=assess)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 def _context_format(args: argparse.Namespace, parser: argparse.ArgumentParser, *, has_other_modes: bool) -> bool:
@@ -290,7 +314,7 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow, advisories, context, imports = _arguments(_parser(argv), argv)
+    path, base, result, evidence, assess, follow, advisories, context, imports, previous = _arguments(_parser(argv), argv)
     try:
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
@@ -300,7 +324,7 @@ def diff_coverage_command(argv: list[str]) -> int:
             return 0
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
-                                                assessment_pin=evidence[1] if assess else None, follow_imports=follow)
+                                                assessment_pin=evidence[1] if assess else None, follow_imports=follow, previous=previous)
         report = {"schema_version": 1, "base_commit": base, "result_commit": result,
                   "base_tree": base_tree, "result_tree": result_tree, "changes": rows,
                   "acceptance": "not_evaluated", "authorization": "not_evaluated"}
