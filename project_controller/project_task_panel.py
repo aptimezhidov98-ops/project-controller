@@ -1,0 +1,344 @@
+"""One project's explicitly selected plan and read-only scoped quality results."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from functools import partial
+from typing import TYPE_CHECKING, Protocol, TypeVar
+
+from .project_plan_view import (
+    PlanObservation,
+    QualityObservation,
+    TaskObservation,
+    check_task,
+    load_plan,
+)
+from .workspace_store import Project
+
+if TYPE_CHECKING:
+    import tkinter
+    from tkinter import ttk
+
+_T = TypeVar("_T")
+_TITLES = {
+    "plan": "Выберите существующий план Project Controller (JSON v1)",
+    "policy": "Выберите закреплённый файл политики (JSON v1)",
+    "original": "Выберите закреплённый исходный файл Python",
+    "candidate": "Выберите проверяемый файл Python из области задачи",
+}
+_ACTIONS = {"prepare": "подготовка", "wait": "ожидание", "recheck": "перепроверка", "none": "приёмка заявлена"}
+_ISSUES = {
+    "unsupported_source": "Неподдерживаемый формат исходника.",
+    "source_too_complex": "Достигнут предел сложности разбора.",
+    "unparseable_source": "Исходник не удалось разобрать.",
+    "relative_import_unresolved": "Относительный импорт не разрешён.",
+    "dynamic_import_unresolved": "Динамический импорт не разрешён.",
+    "wildcard_import_unresolved": "Импорт * не удалось разрешить.",
+}
+
+
+class _Job(Protocol):
+    def __call__(self, work: Callable[[], _T], complete: Callable[[_T], None], *,
+                 failure: Callable[[str], None] | None = None) -> None: ...
+
+
+def _time(value: str) -> str:
+    return value.replace("T", " ")[:19] + " UTC"
+
+
+def _task_text(task: TaskObservation, *, checked: bool) -> str:
+    text = (f"Задача {task.id}\n{task.goal}\n\n"
+            f"Состояние по плану: {task.explanation}\n"
+            f"Зависит от: {', '.join(task.dependencies) or 'нет'}\n\n"
+            + "Критерии:\n" + "\n".join(f"• {item}" for item in task.criteria)
+            + "\n\nОбласть задачи:\n" + ("\n".join(task.scope) or "Не указана"))
+    if task.constraints:
+        text += "\n\nОграничения:\n" + "\n".join(task.constraints)
+    if task.unavailable:
+        text += "\n\n" + task.unavailable
+    elif not checked:
+        text += "\n\nРезультат выбранного локального правила пока не оценивался."
+    return text
+
+
+def _quality_text(value: QualityObservation) -> str:
+    report = value.report
+    text = (f"\n\nЛокальная проверка · {_time(value.observed_at)}\n{value.explanation}\n"
+            f"Задача {value.task_id} · правило {report['rule']}\n"
+            f"Файл: {value.label}\nРевизия входа: {report['input_revision']}\n"
+            f"SHA-256 проверенных байтов: {report['candidate_sha256']}\n"
+            f"Политика: {value.policy_path}\nSHA-256: {report['policy_sha256']}\n"
+            f"Исходник: {value.original_path}\nSHA-256: {report['original_sha256']}\n")
+    for item in report["findings"]:
+        previous = {True: "есть и в исходнике", False: "новое нарушение", None: "исходник не подтверждён"}
+        text += f"Строка {item['line']}: нарушение правила {item['rule']} ({previous[item['seen_in_original']]}).\n"
+    for issue in report["issues"]:
+        side = "Исходник" if issue["side"] == "original" else "Проверяемый файл"
+        text += f"{side}: {_ISSUES.get(issue['code'], 'Сведения неполны.')}\n"
+    return text
+
+
+class ProjectTaskPanel:
+    """Snapshot UI, using the workspace's serialized background worker."""
+
+    def __init__(
+        self, tk, ttk, parent: ttk.Frame, root: tkinter.Tk, *,
+        start: _Job, changed: Callable[[], None], choose_file: Callable[[str, str], str] | None = None,
+    ) -> None:
+        self.parent, self.root = parent, root
+        self.start, self.changed = start, changed
+        self.choose_file = choose_file or self._pick
+        self.project: Project | None = None
+        self.plan_path: str | None = None
+        self.observation: PlanObservation | None = None
+        self.quality: QualityObservation | None = None
+        self.task_id: str | None = None
+        self.label = ""
+        self._generation = 0
+        self._ready = False
+        self.summary = tk.StringVar()
+        self.status = tk.StringVar()
+        self.scope = tk.StringVar()
+        self._build(tk, ttk)
+        self._render()
+
+    def _build(self, tk, ttk) -> None:
+        frame = self.parent
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        frame.rowconfigure(5, weight=2)
+        controls = ttk.Frame(frame)
+        controls.grid(row=0, column=0, sticky="ew", pady=(4, 6))
+        self.choose = ttk.Button(controls, text="Выбрать план…", command=self.choose_plan)
+        self.choose.grid(row=0, column=0, sticky="w")
+        self.reload = ttk.Button(controls, text="Обновить заново", command=self.refresh_plan)
+        self.reload.grid(row=0, column=1, padx=6, sticky="w")
+        self.summary_label = ttk.Label(frame, textvariable=self.summary, justify="left")
+        self.summary_label.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        rows = ttk.Frame(frame)
+        rows.grid(row=2, column=0, sticky="nsew")
+        rows.rowconfigure(0, weight=1)
+        rows.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(rows, show="tree", selectmode="browse", height=4)
+        self.tree.column("#0", width=140, stretch=True)
+        scroll = ttk.Scrollbar(rows, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<<TreeviewSelect>>", self.task_selected)
+
+        scope = ttk.Frame(frame)
+        scope.grid(row=3, column=0, sticky="ew", pady=(8, 4))
+        scope.columnconfigure(0, weight=1)
+        self.scope_label = ttk.Label(scope, text="Область выбранной задачи · один Python-файл", justify="left")
+        self.scope_label.grid(row=0, column=0, sticky="ew")
+        self.scope_combo = ttk.Combobox(scope, textvariable=self.scope, state="disabled", width=1)
+        self.scope_combo.grid(row=1, column=0, sticky="ew")
+        self.scope_combo.bind("<<ComboboxSelected>>", self.scope_selected)
+        self.check_button = ttk.Button(frame, text="Проверить выбранный файл…", command=self.check_quality)
+        self.check_button.grid(row=4, column=0, sticky="w", pady=(0, 6))
+
+        details = ttk.Frame(frame)
+        details.grid(row=5, column=0, sticky="nsew")
+        details.rowconfigure(0, weight=1)
+        details.columnconfigure(0, weight=1)
+        self.details = tk.Text(details, wrap="word", font="TkDefaultFont", width=1, height=8, padx=8, pady=6,
+                               state="disabled")
+        details_scroll = ttk.Scrollbar(details, orient="vertical", command=self.details.yview)
+        self.details.configure(yscrollcommand=details_scroll.set)
+        self.details.grid(row=0, column=0, sticky="nsew")
+        details_scroll.grid(row=0, column=1, sticky="ns")
+        self.status_label = ttk.Label(frame, textvariable=self.status, justify="left")
+        self.status_label.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        frame.bind("<Configure>", self._resize)
+
+    def _resize(self, event) -> None:
+        self.summary_label.configure(wraplength=max(1, event.width))
+        self.status_label.configure(wraplength=max(1, event.width))
+        self.scope_label.configure(wraplength=max(1, event.width))
+        if event.width < self.choose.winfo_reqwidth() + self.reload.winfo_reqwidth() + 12:
+            self.reload.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
+        else:
+            self.reload.grid(row=0, column=1, sticky="w", padx=6, pady=0)
+
+    def _pick(self, kind: str, folder: str) -> str:
+        from tkinter import filedialog
+
+        filters = [("JSON", "*.json")] if kind in ("plan", "policy") else [("Python", "*.py")]
+        value = filedialog.askopenfilename(parent=self.root, initialdir=folder, title=_TITLES[kind],
+                                           filetypes=(*filters, ("Все файлы", "*")))
+        return value if isinstance(value, str) else ""
+
+    def _selected(self) -> TaskObservation | None:
+        if self.observation is None:
+            return None
+        return next((task for task in self.observation.tasks if task.id == self.task_id), None)
+
+    def bind_project(self, project: Project | None) -> None:
+        self.project = project
+        self.plan_path = None
+        self._generation += 1
+        self._clear_observation()
+        self.status.set("")
+        self._render()
+
+    def _clear_observation(self) -> None:
+        self.observation = self.quality = None
+        self.task_id = None
+        self.label = ""
+        self.scope.set("")
+        self.scope_combo.configure(values=())
+        self.tree.delete(*self.tree.get_children())
+
+    def _choose(self, kind: str, generation: int, project: Project) -> str:
+        try:
+            path = self.choose_file(kind, project.path)
+        except Exception:  # noqa: BLE001 - picker errors do not expose internal paths.
+            self.status.set("Не удалось открыть выбор файла.")
+            return ""
+        if self._generation != generation or self.project != project or not self._ready:
+            return ""
+        return path
+
+    def choose_plan(self) -> None:
+        if not self._ready or self.project is None:
+            return
+        path = self._choose("plan", self._generation, self.project)
+        if path:
+            self.plan_path = path
+            self.refresh_plan()
+
+    def refresh_plan(self) -> None:
+        if not self._ready or self.project is None or self.plan_path is None:
+            return
+        self._generation += 1
+        token = self._generation
+        self._clear_observation()
+        self.status.set("Читаю новый снимок плана…")
+        self._render()
+        self.start(partial(load_plan, self.project, self.plan_path), partial(self._loaded, token),
+                   failure=partial(self._failure, token))
+
+    def _loaded(self, token: int, observation: PlanObservation) -> None:
+        if token == self._generation and self.project is not None and observation.project_id == self.project.id:
+            self.observation = observation
+            for task in observation.tasks:
+                first_line = " ".join(task.goal.split())[:80]
+                self.tree.insert("", "end", iid=task.id, text=f"{task.id} · {_ACTIONS[task.action]} · {first_line}")
+            if observation.tasks:
+                self._set_task(observation.tasks[0])
+            self.status.set("Снимок плана получен. Никакой запуск или приёмка не разрешены.")
+            self._render()
+        self.changed()
+
+    def _failure(self, token: int, message: str) -> None:
+        if token == self._generation:
+            self._clear_observation()
+            self.status.set("RECHECK: " + message.removeprefix("RECHECK: "))
+            self._render()
+        self.changed()
+
+    def _set_task(self, task: TaskObservation) -> None:
+        self.task_id = task.id
+        self.quality = None
+        self.tree.selection_set(task.id)
+        self.scope_combo.configure(values=task.labels)
+        self.label = task.labels[0] if task.labels else ""
+        self.scope.set(self.label)
+
+    def task_selected(self, _event=None) -> None:
+        selection = self.tree.selection()
+        if not selection or selection[0] == self.task_id or self.observation is None:
+            return
+        if not self._ready:
+            self.tree.selection_set(self.task_id or ())
+            return
+        task = next((item for item in self.observation.tasks if item.id == selection[0]), None)
+        if task is not None:
+            self._generation += 1
+            self._set_task(task)
+            self.status.set("Выбрана задача. Проверка не выполнялась для этого выбора.")
+            self._render()
+
+    def scope_selected(self, _event=None) -> None:
+        task = self._selected()
+        label = self.scope.get()
+        if not self._ready or task is None or label not in task.labels:
+            self.scope.set(self.label)
+        elif label != self.label:
+            self._generation += 1
+            self.label = label
+            self.quality = None
+            self.status.set("Выбран файл. Проверка ещё не выполнялась.")
+            self._render()
+
+    def check_quality(self) -> None:
+        project, observation, task = self.project, self.observation, self._selected()
+        if not self._ready or project is None or observation is None or task is None or not self.label:
+            return
+        if task.unavailable:
+            self.status.set(task.unavailable)
+            return
+        before = self._generation
+        paths = []
+        for kind in ("policy", "original", "candidate"):
+            path = self._choose(kind, before, project)
+            if not path:
+                return
+            paths.append(path)
+        self._generation += 1
+        token = self._generation
+        self.quality = None
+        self.status.set("Проверяю один файл по закреплённому локальному правилу…")
+        self._render()
+        work = partial(check_task, project, observation, task_id=task.id, label=self.label,
+                       policy_path=paths[0], original_path=paths[1], candidate_path=paths[2])
+        self.start(work, partial(self._checked, token), failure=partial(self._failure, token))
+
+    def _checked(self, token: int, quality: QualityObservation) -> None:
+        if (token == self._generation and self.project is not None and self.observation is not None
+                and quality.project_id == self.project.id and quality.plan_digest == self.observation.digest
+                and quality.task_id == self.task_id and quality.label == self.label):
+            self.quality = quality
+            self.status.set(quality.explanation)
+            self._render()
+        self.changed()
+
+    def refresh(self, ready: bool) -> None:
+        self._ready = ready
+        task = self._selected()
+        enabled = ready and self.project is not None
+        self.choose.configure(state="normal" if enabled else "disabled")
+        self.reload.configure(state="normal" if enabled and self.plan_path is not None else "disabled")
+        self.scope_combo.configure(state="readonly" if enabled and task and task.labels else "disabled")
+        self.check_button.configure(state="normal" if enabled and task and self.label and not task.unavailable else "disabled")
+
+    def _render(self) -> None:
+        if self.project is None:
+            summary = "Выберите папку проекта слева."
+        elif self.observation is None:
+            summary = f"Папка: {self.project.path}"
+        else:
+            summary = (f"План заявляет ID: {self.observation.logical_project} (принадлежность не проверялась)\n"
+                       f"Снимок на {_time(self.observation.observed_at)}; текущие изменения не отслеживаются.")
+        self.summary.set(summary)
+        if self.observation is None:
+            text = ("План ещё не выбран или снимок не подтверждён. Поручение в беседе не становится задачей "
+                    "планировщика; выберите существующий файл плана Project Controller (JSON v1) внутри папки проекта. "
+                    "Если плана пока нет, учебный образец формата приведён в README, раздел «Локальная проверка "
+                    "плана задач». Приложение не создаёт план автоматически и не открывает ссылки из него.")
+            if self.plan_path is not None:
+                text += "\n\nВыбранный путь: " + self.plan_path
+        else:
+            text = (f"Папка проекта: {self.observation.root}\nПлан: {self.observation.relative_path}\n"
+                    f"Заявленный ID плана: {self.observation.logical_project}\n"
+                    f"SHA-256 снимка: {self.observation.digest}\n\n")
+            task = self._selected()
+            text += _task_text(task, checked=self.quality is not None) if task is not None else "В плане нет задач."
+            if self.quality is not None:
+                text += _quality_text(self.quality)
+        self.details.configure(state="normal")
+        self.details.delete("1.0", "end")
+        self.details.insert("1.0", text)
+        self.details.configure(state="disabled")
+        self.refresh(self._ready)

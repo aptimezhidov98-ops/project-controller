@@ -118,6 +118,19 @@ class QualityPythonTests(unittest.TestCase):
                                b'\ndef action():\n    from pkg.ui import render\n')
         self.assert_report(self.invoke(), 3, "rejected", findings=[(5, False)])
 
+    def test_public_bytes_evaluation_matches_cli_on_the_same_pinned_inputs(self):
+        from project_controller.quality import evaluate_quality_file
+
+        for candidate in (b"import pkg.ui\n", b"import pkg.domain\n", b"def (\n"):
+            self.fixture(candidate=candidate)
+            code, out, err = self.invoke()
+            self.assertIn(code, (0, 3, 4))
+            self.assertEqual(err, "")
+            result = evaluate_quality_file(self.plan, task_id=TASK, input_revision=self.input_revision,
+                                           label=FILE, policy=self.payloads["policy"],
+                                           original=self.payloads["original"], candidate=candidate)
+            self.assertEqual(result, json.loads(out))
+
     def test_corrected_source_requires_new_digest_and_does_not_grant_acceptance(self):
         self.fixture(candidate=b"from pkg.ui import render\n")
         changed = b"from pkg.domain import render\n"
