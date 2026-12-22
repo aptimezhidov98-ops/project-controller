@@ -9,6 +9,7 @@ import warnings
 from dataclasses import dataclass
 
 MAX_TOKENS = 1024
+CONTEXT_MAX_TOKENS = 4096
 MAX_NESTING = 64
 MAX_FSTRING_CHARS = 1024
 _FSTRING_START = getattr(token, "FSTRING_START", -1)
@@ -111,6 +112,59 @@ def parse_python_source(data: bytes, *, max_tokens: int = MAX_TOKENS) -> tuple[a
         return None, {"source_too_complex"}
 
     return tree, set()
+
+
+@dataclass(frozen=True)
+class _DecoratorStatement:
+    line: int
+    column: int
+    end_line: int
+
+
+def _decorators_match(pending: list[_DecoratorStatement], decorators: tuple[tuple[int, int | None], ...],
+                      column: int) -> bool:
+    return len(pending) == len(decorators) and all(
+        statement.column == column and end is not None and statement.line <= line <= end <= statement.end_line
+        for statement, (line, end) in zip(pending, decorators)
+    )
+
+
+def _definition_start(source: str, def_line: int, column: int,
+                      decorators: tuple[tuple[int, int | None], ...], max_tokens: int) -> int | None:
+    # Only the first token of a logical statement can introduce a decorator.
+    # NL (inside brackets), comments and indentation do not start a statement.
+    pending: list[_DecoratorStatement] = []
+    first: tokenize.TokenInfo | None = None
+    count = 0
+    for part in _bounded_tokens(source):
+        if part.type not in _IGNORED:
+            count += 1
+            if count > max_tokens:
+                return None
+            if first is None:
+                first = part
+        if part.type != tokenize.NEWLINE or first is None:
+            continue
+        line, indent = first.start
+        if line == def_line:
+            if first.string not in ("def", "async") or indent != column or not _decorators_match(pending, decorators, column):
+                return None
+            return pending[0].line if pending else def_line
+        if first.type == tokenize.OP and first.string == "@":
+            pending.append(_DecoratorStatement(line, indent, part.end[0]))
+        else:
+            pending.clear()
+        first = None
+    return None
+
+
+def definition_start_line(data: bytes, *, def_line: int, column: int,
+                          decorators: tuple[tuple[int, int | None], ...], max_tokens: int) -> int | None:
+    """Pair the AST's decorator expression ranges with bounded logical @ statements."""
+    try:
+        return _definition_start(_text(data), def_line, column, decorators, max_tokens)
+    except (UnicodeError, ValueError, tokenize.TokenError, SyntaxError, _FStringTooLong, RecursionError, MemoryError):
+        return None
 
 
 def collect_imports(data: bytes, label: str, *, max_tokens: int = MAX_TOKENS) -> tuple[list[ImportRef], set[str]]:

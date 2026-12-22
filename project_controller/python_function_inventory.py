@@ -64,13 +64,36 @@ def _body_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
     return mode + ":" + _syntax_digest(ast.Module(body=body, type_ignores=[]))
 
 
+@dataclass(frozen=True)
+class DefinitionLocation:
+    def_line: int
+    end_line: int | None
+    column: int
+    decorators: tuple[tuple[int, int | None], ...]
+    conditional: bool
+
+
 class _Definitions(ast.NodeVisitor):
-    def __init__(self, *, with_body: bool) -> None:
+    def __init__(self, *, with_body: bool, with_locations: bool = False) -> None:
         self._with_body = with_body
+        self._with_locations = with_locations
+        self._conditional = 0
         self.functions: dict[str, Function] = {}
+        self.locations: dict[str, DefinitionLocation] = {}
         self._scope: tuple[str, ...] = ()
         self._seen: set[tuple[str, ...]] = set()
         self.issue: str | None = None
+
+    def generic_visit(self, node: ast.AST) -> None:
+        # Functions/classes have their own visitors. A definition reached through
+        # another statement is conditional for source selection, without changing
+        # the historical complexity and duplication observations.
+        conditional = self._with_locations and isinstance(node, ast.stmt)
+        self._conditional += conditional
+        try:
+            super().generic_visit(node)
+        finally:
+            self._conditional -= conditional
 
     def _walk_body(self, scope: tuple[str, ...], body: list[ast.stmt]) -> None:
         original = self._scope
@@ -98,11 +121,29 @@ class _Definitions(ast.NodeVisitor):
         identity = self._register(node.name)
         if self.issue is None:
             signature = _body_signature(node) if self._with_body else None
-            self.functions[".".join(identity)] = Function(node.lineno, _score(node.body), _syntax_digest(node), signature)
+            name = ".".join(identity)
+            self.functions[name] = Function(node.lineno, _score(node.body), _syntax_digest(node), signature)
+            if self._with_locations:
+                self.locations[name] = DefinitionLocation(node.lineno, node.end_lineno, node.col_offset,
+                                                          tuple((item.lineno, item.end_lineno) for item in node.decorator_list),
+                                                          bool(self._conditional))
             self._walk_body((*identity, "<locals>"), node.body)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self.visit_FunctionDef(node)
+
+
+def definition_locations(data: bytes, *, max_tokens: int) -> tuple[dict[str, DefinitionLocation], str | None]:
+    """Locate unambiguous Python functions using the existing bounded visitor."""
+    try:
+        tree, issues = parse_python_source(data, max_tokens=max_tokens)
+        if tree is None:
+            return {}, min(issues, default="source_unavailable")
+        result = _Definitions(with_body=False, with_locations=True)
+        result.visit(tree)
+    except (RecursionError, MemoryError):
+        return {}, "source_too_complex"
+    return result.locations, result.issue
 
 
 def _definitions(repository: LocalGit, oid: str | None, *, with_body: bool, max_tokens: int
