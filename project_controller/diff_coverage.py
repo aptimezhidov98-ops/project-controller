@@ -24,6 +24,7 @@ from .diff_test_loss import compare_tests, is_test_path
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
 from .indirect_imports import ImportAssessment, assess_indirect_imports
+from .manifest_pages import PageRequest, manifest_page_report, parse_page
 from .python_function_inventory import read_function_diffs
 from .quality import MAX_SOURCE_BYTES, preparation_rule
 from .repair_draft import (
@@ -228,7 +229,7 @@ class _ManifestParser(argparse.ArgumentParser):
 
 def _parser(argv: list[str]) -> argparse.ArgumentParser:
     supplied = {arg.partition("=")[0] for arg in argv}
-    parser_type = _ManifestParser if "--with-source-manifest" in supplied else argparse.ArgumentParser
+    parser_type = _ManifestParser if {"--with-source-manifest", "--manifest-page"} & supplied else argparse.ArgumentParser
     parser = parser_type(prog="project_controller diff-coverage", allow_abbrev=False,
                          description="List coverage of exact local Git changes without acceptance.")
     for name in ("repository", "base", "result"):
@@ -263,6 +264,9 @@ def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]
     if "--compare-context-parse-reuse" in supplied:
         parser.add_argument("--compare-context-parse-reuse", action="count", default=0,
                             help="compare two independent observations, without and with syntax reuse")
+    if "--manifest-page" in supplied:
+        parser.add_argument("--manifest-page", action="append", type=parse_page, metavar="first|CURSOR",
+                            help="show one bounded page of the local source manifest")
     if "--with-source-manifest" in supplied:
         parser.add_argument("--with-source-manifest", action="count", default=0,
                             help="report bounded source accounting, not source contents")
@@ -287,6 +291,17 @@ class _ContextOptions:
     manifest: bool
     parse_mode: ParseMode | None
     compare_parse: bool
+    page: PageRequest | None
+
+
+def _manifest_page_flag(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
+                        manifest: bool) -> PageRequest | None:
+    pages = getattr(args, "manifest_page", None)
+    if pages is None:
+        return None
+    if not manifest or len(pages) != 1:
+        parser.error("Use --manifest-page once with --format context --with-source-manifest.")
+    return pages[0]
 
 
 def _parse_reuse_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -310,7 +325,8 @@ def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, 
     if manifest and (manifest != 1 or not context or uses or compare):
         parser.error("Use --with-source-manifest once with --format context, without static calls or comparison.")
     parse_mode, compare_parse = _parse_reuse_flags(args, parser, allowed=imports and not (uses or compare or manifest))
-    return _ContextOptions(context, imports, mode, compare, bool(uses), bool(manifest), parse_mode, compare_parse)
+    return _ContextOptions(context, imports, mode, compare, bool(uses), bool(manifest), parse_mode, compare_parse,
+                           _manifest_page_flag(args, parser, manifest=bool(manifest)))
 
 
 def _arguments(
@@ -403,14 +419,27 @@ def _context_report(repository: LocalGit, pins: ContextPins, changes: list[Chang
                                  mode=options.mode, static_calls=options.static_calls, parse_mode=options.parse_mode)
 
 
+def _context_action(path: str, base: str, result: str, options: _ContextOptions) -> int | None:
+    """Page and comparison reports own their observations; ordinary reports share one inventory."""
+    if options.page is not None:
+        report_page, page_code = manifest_page_report(path, base, result, options.page,
+                                                      imports=options.imports, mode=options.mode)
+        print(report_page)
+        return page_code
+    if options.compare_parse:
+        return compare_context_parse_reuse(path, base, result, mode=options.mode)
+    if options.compare:
+        return compare_direct_import_reads(path, base, result)
+    return None
+
+
 def diff_coverage_command(argv: list[str]) -> int:
     path, base, result, evidence, assess, follow, advisories, context, previous = _arguments(
         _parser(argv), argv)
     try:
-        if context.compare_parse:
-            return compare_context_parse_reuse(path, base, result, mode=context.mode)
-        if context.compare:
-            return compare_direct_import_reads(path, base, result)
+        special = _context_action(path, base, result, context)
+        if special is not None:
+            return special
         repository = LocalGit(path)
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)

@@ -114,10 +114,30 @@ def _run_git(executable: str, root: Path, args: tuple[str, ...], limit: int, dea
         return output
 
 
+def _repository_location(output: bytes) -> tuple[bytes, Path]:
+    """Accept exactly two records; never trim characters from a repository path."""
+    records = output.split(b"\n")
+    if len(records) != 3 or records[2]:
+        raise InventoryError("Local repository identity unavailable.")
+    bare, raw_metadata = records[:2]
+    if bare.endswith(b"\r") and raw_metadata.endswith(b"\r"):
+        bare, raw_metadata = bare[:-1], raw_metadata[:-1]
+    admin = Path(raw_metadata.decode("utf-8"))
+    validate_local_path(str(admin))
+    if not admin.is_absolute() or not str(admin).isprintable():
+        raise InventoryError("Local repository identity unavailable.")
+    try:
+        admin = admin.resolve(strict=True)
+    except RuntimeError as error:
+        raise InventoryError("Local repository identity unavailable.") from error
+    validate_local_path(str(admin))
+    return bare, admin
+
+
 class LocalGit:
     """Only fixed read-only plumbing commands, never repository hooks or filters."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, identify_root: bool = False) -> None:
         validate_local_path(path)
         try:
             self.root = Path(path).resolve(strict=True)
@@ -126,12 +146,18 @@ class LocalGit:
         except RuntimeError as error:
             raise InventoryError("Cannot resolve the selected local repository.") from error
         self.deadline = monotonic() + _TOTAL_SECONDS
-        self._check_root()
+        self.metadata_root: Path | None = None
+        self._check_root(identify_root=identify_root)
 
-    def _check_root(self) -> None:
+    def _check_root(self, *, identify_root: bool) -> None:
         if not self.root.is_dir():
             raise InventoryError("Select the root of an existing local Git repository.")
-        bare = self._read(("rev-parse", "--is-bare-repository"), 16).strip()
+        if identify_root:
+            # One existing call, not a second Git scan; the ordinary path is unchanged.
+            output = self._read(("rev-parse", "--is-bare-repository", "--absolute-git-dir"), 8192)
+            bare, self.metadata_root = _repository_location(output)
+        else:
+            bare = self._read(("rev-parse", "--is-bare-repository"), 16).strip()
         if bare not in (b"true", b"false"):
             raise InventoryError("Local Git returned an invalid repository type.")
         query = "--absolute-git-dir" if bare == b"true" else "--show-toplevel"
