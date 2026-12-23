@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from typing import TypedDict
 
+from .added_python import AddedRuleObservation, AddedRuleSelection, observe_added_file
 from .admission import read_quality_manifest
 from .advisory_comparison import compare_advisory_parse_reuse
 from .advisory_syntax import AdvisorySyntax
@@ -40,7 +41,13 @@ from .finding_locations import (
     observed_locations,
     selectable_file,
 )
-from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
+from .git_change_inventory import (
+    ChangedPath,
+    InventoryError,
+    LocalChangeSet,
+    LocalGit,
+    exact_oid,
+)
 from .indirect_imports import ImportAssessment, assess_indirect_imports
 from .manifest_pages import PageRequest, manifest_page_report, parse_page
 from .quality import preparation_rule
@@ -55,6 +62,7 @@ from .scoped_file_check import ScopedCheck, ScopedProof, check_scoped_file
 from .task_plan import is_input_revision
 
 _MAX_REPORT_BYTES = 192 * 1024
+_MAX_ADDED_FILES = 8
 _EVIDENCE_FLAGS = ("reviewed-plan", "reviewed-plan-sha256", "required-quality", "required-quality-sha256")
 
 
@@ -67,6 +75,7 @@ class FindingSummary(TypedDict):
 class _FindingField(TypedDict, total=False):
     finding: FindingSummary
     indirect_imports: ImportAssessment
+    added_rule_observation: AddedRuleObservation
 
 
 class ChangeReport(_FindingField):
@@ -156,6 +165,7 @@ class _AssessmentOptions:
     follow_imports: bool
     previous: PreviousRepair | None
     selected_file: str | None
+    added_files: dict[str, AddedRuleSelection]
 
 
 def _assess_checked_path(repository: LocalGit, change: ChangedPath, checked: ScopedCheck, row: ChangeReport,
@@ -181,10 +191,24 @@ def _selected_locations(row: ChangeReport, checked: ScopedCheck | None, plan_pin
                               candidate=evidence.candidate_sha256, tree=evidence.tree, plan_pin=plan_pin)
 
 
+def _include_added_rules(rows: list[ChangeReport], selections: dict[str, AddedRuleSelection],
+                         plan: ReviewedFilePlan, pair: CommitPair, diff: LocalChangeSet) -> None:
+    for row in rows:
+        selected = selections.get(row["path"])
+        if selected is not None:
+            result = observe_added_file(selected, plan, pair, lambda: diff)
+            row["added_rule_observation"] = result
+            if result["status"] == "violation_observed":
+                row["coverage"], row["reason"] = "blocked", "forbidden_import"
+
+
 def _assess_paths(
-    repository: LocalGit, changes: list[ChangedPath], tree: str, pair: CommitPair,
-    evidence: list[str], options: _AssessmentOptions,
+    diff: LocalChangeSet, evidence: list[str], options: _AssessmentOptions,
 ) -> tuple[list[ChangeReport], dict[str, object], int, FindingLocations | None]:
+    repository, changes, tree = diff.repository, diff.changes, diff.tree
+    pair = CommitPair(diff.base_commit, diff.result_commit)
+    if options.added_files and options.added_files.keys() - {change.path for change in changes if change.status == "added"}:
+        raise InventoryError("Select only files added in the pinned change inventory.")
     plan_path, plan_pin, manifest, manifest_pin = evidence
     plan = ReviewedFilePlan(plan_path, plan_pin)
     inventory = FileEvidenceInventory(plan, {change.path for change in changes})
@@ -204,12 +228,33 @@ def _assess_paths(
             repair = _assess_checked_path(repository, change, checked, row, repair, plan_pin, options.follow_imports)
         if change.path == options.selected_file:
             locations = _selected_locations(row, checked, plan_pin)
+    if options.added_files:
+        _include_added_rules(rows, options.added_files, plan, pair, diff)
     summary, code = _summarize_changes(rows, repair, incomplete=bool(inventory.issues))
     if options.previous is not None:
         summary["repair_progress"] = compare_pinned_repair(repair, options.previous)
     if options.follow_imports:
         summary["indirect_import_scope"] = "same_top_level_package_static"
     return rows, summary, code, locations
+
+
+class _AddedParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("Use --observe-added with --assess-change, pinned evidence and up to eight distinct local selections.")
+
+
+def _added_selections(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str, AddedRuleSelection]:
+    entries = getattr(args, "observe_added", []) or []
+    if len(entries) > _MAX_ADDED_FILES:
+        parser.error("too many new files")
+    try:
+        selections = [AddedRuleSelection(*entry) for entry in entries]
+    except ValueError:
+        parser.error("invalid new file")
+    by_path = {selection.label: selection for selection in selections}
+    if len(by_path) != len(entries) or len({selection.task for selection in selections}) != len(entries):
+        parser.error("duplicate selection")
+    return by_path
 
 
 class _FindingParser(argparse.ArgumentParser):
@@ -223,6 +268,8 @@ class _ManifestParser(argparse.ArgumentParser):
 
 
 def _parser_type(supplied: set[str]) -> type[argparse.ArgumentParser]:
+    if "--observe-added" in supplied:
+        return _AddedParser
     if supplied & FOCUS_FLAGS:
         return FocusParser
     parser_type = _ManifestParser if {"--with-source-manifest", "--manifest-page"} & supplied else argparse.ArgumentParser
@@ -254,6 +301,13 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
 
 
 def _add_assessment_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    if "--observe-added" in supplied:
+        allowed = {"--repository", "--base", "--result", "--assess-change", "--observe-added", "--help",
+                   *("--"+flag for flag in _EVIDENCE_FLAGS)}
+        if "--assess-change" not in supplied or any(flag.startswith("--") and flag not in allowed for flag in supplied):
+            parser.error("select an ordinary pinned assessment")
+        parser.add_argument("--observe-added", action="append", nargs=5,
+                            metavar=("TASK", "INPUT_REV", "LABEL", "POLICY_FILE", "POLICY_SHA256"))
     if "--assess-change" in supplied:
         parser.add_argument("--assess-change", action="count", default=0,
                             help="report whole-change coverage and an optional manual correction")
@@ -365,7 +419,7 @@ def _arguments(
     previous = _previous_flags(args, parser, assess)
     context = _context_options(args, parser, context=enabled, imports=bool(imports))
     selected = _location_option(args, parser, assess)
-    assessment = _AssessmentOptions(assess, follow, previous, selected)
+    assessment = _AssessmentOptions(assess, follow, previous, selected, _added_selections(args, parser))
     return args.repository[0], base, result, evidence, assessment, advisories, context
 
 
@@ -459,8 +513,8 @@ def _inventory_command(argv: list[str]) -> int:
         if special is not None:
             return special
         repository = LocalGit(path)
-        base_tree, result_tree = repository.tree(base), repository.tree(result)
-        changes = repository.changes(base_tree, result_tree)
+        diff = LocalChangeSet.read(repository, base, result)
+        base_tree, result_tree, changes = diff.base_tree, diff.tree, diff.changes
         if context.enabled:
             text, code = _context_report(repository, ContextPins(base, base_tree, result, result_tree), changes, context)
             print(text)
@@ -468,8 +522,7 @@ def _inventory_command(argv: list[str]) -> int:
         locations = assessment = None
         code = 0
         if options.enabled:
-            rows, assessment, code, locations = _assess_paths(repository, changes, result_tree, CommitPair(base, result),
-                                                             evidence, options)
+            rows, assessment, code, locations = _assess_paths(diff, evidence, options)
         else:
             rows = _ordinary_inventory(repository, changes, result_tree, evidence)
         report = {"schema_version": 1, "base_commit": base, "result_commit": result,

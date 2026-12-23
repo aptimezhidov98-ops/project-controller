@@ -4,10 +4,18 @@ import argparse
 import hashlib
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, NoReturn, TypedDict
 
-from .git_change_inventory import ChangedPath, LocalGit, exact_oid, git_blob_digest
+from .file_evidence_inventory import CommitPair, ReviewedFilePlan
+from .git_change_inventory import (
+    ChangedPath,
+    LocalChangeSet,
+    LocalGit,
+    exact_oid,
+    git_blob_digest,
+)
 from .handoff import looks_sensitive
 from .import_rule import evaluate_import_rule
 from .local_file import validate_local_path
@@ -15,23 +23,40 @@ from .manual_draft import compact_json
 from .quality import MAX_SOURCE_BYTES, read_quality_rule
 from .quality_report import is_source_label
 from .source_paths import bounded_label, permitted_manifest_path
-from .task_plan import inspect_plan, is_input_revision, is_task_id, read_snapshot
+from .task_plan import is_input_revision, is_task_id
 
 _MAX_LINES = 32
 
 
 @dataclass(frozen=True)
-class _Request:
-    repository: str
-    base: str
-    result: str
-    plan: str
-    reviewed_plan_sha256: str
+class AddedRuleSelection:
     task: str
     input_revision: str
     label: str
     policy: str
     policy_sha256: str
+
+    def __post_init__(self) -> None:
+        if not (is_source_label(self.label) and permitted_manifest_path(self.label)
+                and is_task_id(self.task) and not looks_sensitive(self.task)
+                and is_input_revision(self.input_revision) and is_input_revision(self.policy_sha256)):
+            raise ValueError("Invalid selected file or input pins.")
+        _local_path(self.policy)
+
+
+def _local_path(path: str) -> None:
+    if not bounded_label(path, 4096):
+        raise ValueError("Invalid local path.")
+    validate_local_path(path)
+
+
+@dataclass(frozen=True)
+class _Request:
+    repository: str
+    pair: CommitPair
+    plan: str
+    reviewed_plan_sha256: str
+    selection: AddedRuleSelection
 
 
 class _Parser(argparse.ArgumentParser):
@@ -48,39 +73,33 @@ def _arguments(argv: list[str]) -> _Request:
     args = vars(parser.parse_args(argv))
     if any(len(value) != 1 for value in args.values()):
         parser.error("ambiguous argument")
-    req = _Request(**{key: values[0] for key, values in args.items()})
-    if not (is_source_label(req.label) and permitted_manifest_path(req.label)
-            and is_task_id(req.task) and not looks_sensitive(req.task)):
-        parser.error("invalid task or path")
-    if not (exact_oid(req.base) and exact_oid(req.result)
-            and all(is_input_revision(value) for value in (req.input_revision, req.reviewed_plan_sha256, req.policy_sha256))):
+    values = {key: items[0] for key, items in args.items()}
+    if not (exact_oid(values["base"]) and exact_oid(values["result"]) and is_input_revision(values["reviewed_plan_sha256"])):
         parser.error("invalid pin")
-    for path in (req.repository, req.plan, req.policy):
-        if not bounded_label(path, 4096):
-            parser.error("invalid local path")
-        try:
-            validate_local_path(path)
-        except ValueError:
-            parser.error("invalid local path")
-    return req
+    try:
+        _local_path(values["repository"])
+        _local_path(values["plan"])
+        selection = AddedRuleSelection(*(values[k] for k in ("task", "input_revision", "label", "policy", "policy_sha256")))
+    except ValueError:
+        parser.error("invalid selection or local path")
+    return _Request(values["repository"], CommitPair(values["base"], values["result"]), values["plan"],
+                    values["reviewed_plan_sha256"], selection)
 
 
 class _Unverified(ValueError):
     """Fixed local reason code, never source text or an external diagnostic."""
 
 
-def _bound_result(req: _Request) -> dict | None:
-    plan = read_snapshot(req.plan, expected_sha256=req.reviewed_plan_sha256)
-    rows = inspect_plan(plan)["tasks"]
-    row = next((r for r in rows if r["id"] == req.task), None)
+def _bound_result(req: AddedRuleSelection, plan: ReviewedFilePlan, pair: CommitPair) -> dict | None:
+    row = plan.rows.get(req.task)
     if row is None or row["input_revision"] != req.input_revision:
         raise _Unverified("task_revision_unconfirmed")
-    task = next(item for item in plan["tasks"] if item["id"] == req.task)
+    task = plan.tasks[req.task]
     inputs = task["inputs"]
     if task["scope"] != [req.label] or "quality_original" in inputs:
         raise _Unverified("new_file_scope_unconfirmed")
     if (inputs.get("review_base_commit"), inputs.get("review_result_commit"), inputs.get("quality_policy")) != (
-            req.base, req.result, req.policy_sha256):
+            pair.base, pair.result, req.policy_sha256):
         raise _Unverified("task_pins_unconfirmed")
     if row["result_status"] not in ("applicable", "none") or row["issues"]:
         raise _Unverified("task_record_unconfirmed")
@@ -113,10 +132,12 @@ class _Evidence(TypedDict):
     result_sha256: str
 
 
-def _candidate(req: _Request, recorded: dict | None) -> tuple[bytes, _Evidence]:
-    repository = LocalGit(req.repository)
-    base_tree, tree = repository.tree(req.base), repository.tree(req.result)
-    change = _new_entry(repository.changes(base_tree, tree), req.label)
+def _candidate(req: AddedRuleSelection, recorded: dict | None, diff: LocalChangeSet,
+               pair: CommitPair, plan_pin: str) -> tuple[bytes, _Evidence]:
+    if (diff.base_commit, diff.result_commit) != (pair.base, pair.result):
+        raise _Unverified("task_pins_unconfirmed")
+    repository, base_tree, tree = diff.repository, diff.base_tree, diff.tree
+    change = _new_entry(diff.changes, req.label)
     if not repository.path_absent(base_tree, req.label):
         raise _Unverified("base_absence_unconfirmed")
     if recorded is not None and recorded["tree"] != tree:
@@ -131,15 +152,15 @@ def _candidate(req: _Request, recorded: dict | None) -> tuple[bytes, _Evidence]:
     if recorded is not None and recorded["artifact_sha256"] != digest:
         raise _Unverified("recorded_result_mismatch")
     return data, {"task": req.task, "input_revision": req.input_revision, "file": req.label,
-                  "reviewed_plan_sha256": req.reviewed_plan_sha256, "policy_sha256": req.policy_sha256,
-                  "base_commit": req.base, "base_tree": base_tree, "base_state": "absent",
-                  "result_commit": req.result, "result_tree": tree, "result_blob": blob, "result_sha256": digest}
+                  "reviewed_plan_sha256": plan_pin, "policy_sha256": req.policy_sha256,
+                  "base_commit": pair.base, "base_tree": base_tree, "base_state": "absent",
+                  "result_commit": pair.result, "result_tree": tree, "result_blob": blob, "result_sha256": digest}
 
 
 _Status = Literal["violation_observed", "clear_for_rule_only", "unverified"]
 
 
-class _Observation(TypedDict):
+class AddedRuleObservation(TypedDict):
     schema_version: int
     kind: str
     status: _Status
@@ -153,15 +174,21 @@ class _Observation(TypedDict):
     authorization: str
 
 
-def _observe(req: _Request) -> _Observation:
-    report: _Observation = {"schema_version": 1, "kind": "new_file_forbidden_import_observation",
-                            "status": "unverified", "reason": "local_inputs_unconfirmed", "evidence": None,
-                            "lines": [], "omitted_lines": 0, "issues": [], "review": "not_evaluated",
-                            "acceptance": "not_evaluated", "authorization": "not_evaluated"}
+def _unverified_observation() -> AddedRuleObservation:
+    return {"schema_version": 1, "kind": "new_file_forbidden_import_observation",
+            "status": "unverified", "reason": "local_inputs_unconfirmed", "evidence": None,
+            "lines": [], "omitted_lines": 0, "issues": [], "review": "not_evaluated",
+            "acceptance": "not_evaluated", "authorization": "not_evaluated"}
+
+
+def observe_added_file(req: AddedRuleSelection, plan: ReviewedFilePlan, pair: CommitPair,
+                       get_changes: Callable[[], LocalChangeSet]) -> AddedRuleObservation:
+    """Check selected inputs before asking for the local Git observation; never execute the candidate."""
+    report = _unverified_observation()
     try:
-        recorded = _bound_result(req)
+        recorded = _bound_result(req, plan, pair)
         rule = read_quality_rule(req.policy, req.policy_sha256)
-        data, evidence = _candidate(req, recorded)
+        data, evidence = _candidate(req, recorded, get_changes(), pair, plan.pin)
         hits, issues = evaluate_import_rule(rule, data, req.label)
     except _Unverified as error:
         report["reason"] = str(error)
@@ -183,7 +210,11 @@ def _observe(req: _Request) -> _Observation:
 def observe_added_python_command(argv: list[str]) -> int:
     req = _arguments(argv)
     try:
-        report = _observe(req)
+        plan = ReviewedFilePlan(req.plan, req.reviewed_plan_sha256)
+        report = observe_added_file(req.selection, plan, req.pair,
+                                    lambda: LocalChangeSet.read(LocalGit(req.repository), req.pair.base, req.pair.result))
+    except (OSError, ValueError):
+        report = _unverified_observation()
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130

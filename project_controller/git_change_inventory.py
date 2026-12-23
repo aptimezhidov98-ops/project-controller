@@ -267,6 +267,23 @@ class LocalGit:
                         input_data=input_data)
 
 
+@dataclass(frozen=True)
+class LocalChangeSet:
+    """One bounded read of two exact commits, their trees and actual changed paths."""
+
+    repository: LocalGit
+    base_commit: str
+    result_commit: str
+    base_tree: str
+    tree: str
+    changes: list[ChangedPath]
+
+    @classmethod
+    def read(cls, repository: LocalGit, base: str, result: str) -> "LocalChangeSet":
+        base_tree, tree = repository.tree(base), repository.tree(result)
+        return cls(repository, base, result, base_tree, tree, repository.changes(base_tree, tree))
+
+
 def _tree_python_file(row: bytes) -> TreePythonFile:
     meta, sep, raw_path = row.partition(b"\t")
     fields = meta.decode("ascii").split(" ")
