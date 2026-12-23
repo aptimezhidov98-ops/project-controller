@@ -10,6 +10,14 @@ from typing import TypedDict
 from .admission import read_quality_manifest
 from .change_context import render_change_context
 from .composed_file_checks import compose_command
+from .context_focus import (
+    FOCUS_FLAGS,
+    FocusParser,
+    FocusRequest,
+    add_focus_options,
+    focus_request,
+    render_focus,
+)
 from .context_imports import ReadMode
 from .context_manifest import ContextPins, render_source_manifest
 from .context_parse_reuse import ParseMode
@@ -212,13 +220,20 @@ class _ManifestParser(argparse.ArgumentParser):
         super().error("Invalid local source manifest arguments; see diff-coverage --help.")
 
 
-def _parser(argv: list[str]) -> argparse.ArgumentParser:
-    supplied = {arg.partition("=")[0] for arg in argv}
+def _parser_type(supplied: set[str]) -> type[argparse.ArgumentParser]:
+    if supplied & FOCUS_FLAGS:
+        return FocusParser
     parser_type = _ManifestParser if {"--with-source-manifest", "--manifest-page"} & supplied else argparse.ArgumentParser
     if "--finding-locations" in supplied:
         parser_type = _FindingParser
-    parser = parser_type(prog="project_controller diff-coverage", allow_abbrev=False,
+    return parser_type
+
+
+def _parser(argv: list[str]) -> argparse.ArgumentParser:
+    supplied = {arg.partition("=")[0] for arg in argv}
+    parser = _parser_type(supplied)(prog="project_controller diff-coverage", allow_abbrev=False,
                          description="List coverage of exact local Git changes without acceptance.")
+    add_focus_options(parser, supplied)
     for name in ("repository", "base", "result"):
         parser.add_argument("--" + name, required=True, action="append")
     value_options = _EVIDENCE_FLAGS + tuple(name for name in PREVIOUS_REPAIR_OPTIONS if "--" + name in supplied)
@@ -286,6 +301,7 @@ class _ContextOptions:
     parse_mode: ParseMode | None
     compare_parse: bool
     page: PageRequest | None
+    focus: FocusRequest | None
 
 
 def _manifest_page_flag(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -320,7 +336,7 @@ def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, 
         parser.error("Use --with-source-manifest once with --format context, without static calls or comparison.")
     parse_mode, compare_parse = _parse_reuse_flags(args, parser, allowed=imports and not (uses or compare or manifest))
     return _ContextOptions(context, imports, mode, compare, bool(uses), bool(manifest), parse_mode, compare_parse,
-                           _manifest_page_flag(args, parser, manifest=bool(manifest)))
+                           _manifest_page_flag(args, parser, manifest=bool(manifest)), focus_request(args, parser, imports=imports))
 
 
 def _arguments(
@@ -416,12 +432,14 @@ def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser,
     return bool(assess), bool(follow)
 
 
-def _context_report(repository: LocalGit, pins: ContextPins, changes: list[ChangedPath], options: _ContextOptions) -> str:
+def _context_report(repository: LocalGit, pins: ContextPins, changes: list[ChangedPath], options: _ContextOptions) -> tuple[str, int]:
+    if options.focus is not None:
+        return render_focus(repository, pins, changes, options.focus)
     if options.manifest:
-        return render_source_manifest(repository, pins, changes, imports=options.imports, mode=options.mode)
+        return render_source_manifest(repository, pins, changes, imports=options.imports, mode=options.mode), 0
     return render_change_context(repository, pins.base_commit, pins.result_commit, changes,
                                  import_tree=pins.result_tree if options.imports else None,
-                                 mode=options.mode, static_calls=options.static_calls, parse_mode=options.parse_mode)
+                                 mode=options.mode, static_calls=options.static_calls, parse_mode=options.parse_mode), 0
 
 
 def _context_action(path: str, base: str, result: str, options: _ContextOptions) -> int | None:
@@ -454,8 +472,9 @@ def _inventory_command(argv: list[str]) -> int:
         base_tree, result_tree = repository.tree(base), repository.tree(result)
         changes = repository.changes(base_tree, result_tree)
         if context.enabled:
-            print(_context_report(repository, ContextPins(base, base_tree, result, result_tree), changes, context))
-            return 0
+            text, code = _context_report(repository, ContextPins(base, base_tree, result, result_tree), changes, context)
+            print(text)
+            return code
         proofs = _proofs(*evidence) if evidence else {}
         rows, assessment, code, locations = _report_paths(repository, changes, result_tree, proofs, options)
         report = {"schema_version": 1, "base_commit": base, "result_commit": result,

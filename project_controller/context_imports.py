@@ -32,6 +32,15 @@ class ImportHint:
     symbol: str
 
 
+TargetState = Literal["resolved", "ambiguous_module", "unavailable_target", "no_result_side_top_level_changes"]
+
+
+@dataclass(frozen=True)
+class FocusTarget:
+    state: TargetState
+    symbols: frozenset[str] = frozenset()
+
+
 @dataclass(frozen=True)
 class ContextImports:
     hints: list[ImportHint]
@@ -45,6 +54,7 @@ class ContextImports:
     mode_used: ReadRoute = field(default="not_run", compare=False)
     uses: list[UseHint] = field(default_factory=list)
     unknown_uses: int = 0
+    focus: FocusTarget | None = None
 
     @property
     def incomplete(self) -> bool:
@@ -61,27 +71,34 @@ def _module(path: str) -> str | None:
     return ".".join(parts)
 
 
-def _targets(changed: list[ComplexityFile], files: list[TreePythonFile]) -> tuple[dict[str, set[str]], int, int]:
+def _target(row: ComplexityFile, counts: Counter[str | None]) -> tuple[TargetState, str | None, set[str]]:
+    if row["reason"] is not None:
+        return "unavailable_target", None, set()
+    names = {function["name"] for function in row["functions"]
+             if "." not in function["name"] and function["change"] != "removed"}
+    if not names:
+        return "no_result_side_top_level_changes", None, names
+    module = _module(row["path"])
+    if module is None:
+        return "unavailable_target", None, names
+    return ("resolved" if counts[module] == 1 else "ambiguous_module"), module, names
+
+
+def _targets(changed: list[ComplexityFile], files: list[TreePythonFile], *, focus_file: str | None = None
+             ) -> tuple[dict[str, set[str]], int, int, FocusTarget | None]:
     counts = Counter(_module(file.path) for file in files)
     targets: dict[str, set[str]] = {}
-    ambiguous = 0
-    unavailable = 0
+    states: Counter[TargetState] = Counter()
+    focus = None
     for row in changed:
-        if row["reason"] is not None:
-            unavailable += 1
-            continue
-        module = _module(row["path"])
-        names = {function["name"] for function in row["functions"]
-                 if "." not in function["name"] and function["change"] != "removed"}
-        if not names:
-            continue
-        if module is None:
-            unavailable += 1
-        elif counts[module] == 1:
+        state, module, names = _target(row, counts)
+        states[state] += 1
+        if state == "resolved" and module is not None:
             targets[module] = names
-        else:
-            ambiguous += 1
-    return targets, ambiguous, unavailable
+        if focus_file == row["path"]:
+            symbols = frozenset(f"{module}.{name}" for name in names) if state == "resolved" else frozenset()
+            focus = FocusTarget(state, symbols)
+    return targets, states["ambiguous_module"], states["unavailable_target"], focus
 
 
 def _matching_imports(path: str, refs: list[ImportRef], targets: dict[str, set[str]]) -> list[ImportHint]:
@@ -161,14 +178,14 @@ def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile],
 
 def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
                            max_tokens: int, mode: ReadMode = "auto", static_calls: bool = False,
-                           reuse: ContextParseReuse | None = None) -> ContextImports:
+                           reuse: ContextParseReuse | None = None, focus_file: str | None = None) -> ContextImports:
     try:
         files = repository.python_files(tree)
     except _UNAVAILABLE:
         return ContextImports([], listing_unavailable=True)
-    targets, ambiguous, unavailable = _targets(changed, files)
+    targets, ambiguous, unavailable, focus = _targets(changed, files, focus_file=focus_file)
     if not targets:
-        return ContextImports([], total=len(files), ambiguous=ambiguous, unavailable_targets=unavailable)
+        return ContextImports([], total=len(files), ambiguous=ambiguous, unavailable_targets=unavailable, focus=focus)
     selection = _select_scan_files(files)
     read_blob, route = _selected_blob_reader(repository, selection, mode=mode)
     hints: list[ImportHint] = []
@@ -187,7 +204,7 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
         uses.extend(found.uses.hints)
         unknown_uses += found.uses.unknown
     return ContextImports(hints, inspected, len(files), unverified, ambiguous, unavailable,
-                          selection=tuple(selection), mode_used=route, uses=uses, unknown_uses=unknown_uses)
+                          selection=tuple(selection), mode_used=route, uses=uses, unknown_uses=unknown_uses, focus=focus)
 
 
 @dataclass(frozen=True)
@@ -240,7 +257,7 @@ def observe_scan_sources(repository: LocalGit, tree: str, changed: list[Complexi
         return None
     if len(files) != len({file.path for file in files}):
         return None
-    targets, ambiguous, unavailable = _targets(changed, files)
+    targets, ambiguous, unavailable, _ = _targets(changed, files)
     resolution = TargetResolution(len(targets), ambiguous, unavailable)
     counts, eligible, regular_count = _manifest_selection(files, targets=resolution)
     # Do not submit a filtered OID to Git, even as a batch size query.
