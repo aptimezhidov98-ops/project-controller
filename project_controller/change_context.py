@@ -20,21 +20,25 @@ from .python_call_hints import UseHint
 from .python_function_inventory import FunctionFile, read_function_diffs
 from .python_imports import CONTEXT_MAX_TOKENS as _MAX_SOURCE_TOKENS
 
-_MAX_BYTES = 4096
+CONTEXT_MAX_BYTES = 4096
 _MAX_LABEL_CHARS = 512
 _OMITTED_LABEL = "[name omitted]"
 
 
+def visible_context_label(value: str) -> bool:
+    return len(value) <= _MAX_LABEL_CHARS and not looks_sensitive(value)
+
+
 def _label(value: str) -> str:
-    if len(value) > _MAX_LABEL_CHARS or looks_sensitive(value):
+    if not visible_context_label(value):
         return _OMITTED_LABEL
     # ASCII escaping keeps repository labels on one line and out of terminal control sequences.
     return json.dumps(value, ensure_ascii=True)
 
 
-def _function_line(path: str, function: FunctionChange) -> str:
+def function_detail_line(path: str, function: FunctionChange) -> str:
     before, after = function["before_line"], function["after_line"]
-    return (f'  {path}: {_label(function["name"])} ({function["change"]}; '
+    return (f'  {_label(path)}: {_label(function["name"])} ({function["change"]}; '
             f'before line {before or "-"}; after line {after or "-"}).')
 
 
@@ -50,12 +54,12 @@ def _details(changes: list[ChangedPath], files: dict[str, ComplexityFile]) -> It
             continue
         yield f'- {path} ({change.status}): {len(observed["functions"])} changed function definitions.'
         for function in observed["functions"]:
-            yield _function_line(path, function)
+            yield function_detail_line(change.path, function)
 
 
 def _detail_capacity(header: list[str]) -> int:
     # Rendered lines are ASCII. Count CRLF so Windows fits and leave room for the omission footer.
-    return _MAX_BYTES - sum(len(line) + 2 for line in header) - 48
+    return CONTEXT_MAX_BYTES - sum(len(line) + 2 for line in header) - 48
 
 
 def _bounded(header: list[str], details: Iterator[str]) -> tuple[str, set[str]]:
@@ -86,7 +90,7 @@ def _hint_header(scan: ContextImports) -> str:
             f"unavailable targets: {scan.unavailable_targets}; not calls or test coverage.")
 
 
-def _import_detail(hint: ImportHint) -> str:
+def import_detail_line(hint: ImportHint) -> str:
     kind = "Possible test" if is_test_path(hint.path) else "Import"
     return f"{kind}: {_label(hint.path)}:{hint.line} -> {_label(hint.symbol)}."
 
@@ -113,7 +117,7 @@ def _reserved_hints(header: list[str], hints: list[ImportHint], visible: set[str
     for index, hint in enumerate(hints):
         if _OMITTED_LABEL in (_label(hint.path), _label(hint.symbol)):
             continue
-        line = _import_detail(hint)
+        line = import_detail_line(hint)
         category = is_test_path(hint.path)
         if line in visible:
             covered.add(category)
@@ -138,11 +142,11 @@ def _bounded_with_hints(header: list[str], changes: list[ChangedPath], files: di
                         scan: ContextImports) -> str:
     hints = scan.hints
     baseline, visible = _bounded(header, chain(map(_use_detail, scan.uses), _details(changes, files),
-                                               map(_import_detail, hints)))
+                                               map(import_detail_line, hints)))
     reserved = _reserved_hints(header, hints, visible)
     if not reserved:
         return baseline
-    remainder = (_import_detail(hint) for index, hint in enumerate(hints) if index not in reserved)
+    remainder = (import_detail_line(hint) for index, hint in enumerate(hints) if index not in reserved)
     return _bounded(header, chain(reserved.values(), map(_use_detail, scan.uses), _details(changes, files), remainder))[0]
 
 
@@ -153,6 +157,7 @@ class ContextObservation:
     brief: str
     changed_unverified: int
     parse_stats: ParseStats | None = field(default=None, compare=False)
+    focus_file: ComplexityFile | None = field(default=None, compare=False)
 
     @property
     def incomplete(self) -> bool:
@@ -161,7 +166,8 @@ class ContextObservation:
 
 def observe_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
                            import_tree: str | None = None, mode: ReadMode = "auto",
-                           static_calls: bool = False, parse_mode: ParseMode | None = None) -> ContextObservation:
+                           static_calls: bool = False, parse_mode: ParseMode | None = None,
+                           focus_file: str | None = None) -> ContextObservation:
     """List file changes and bounded Python definitions without printing or running source."""
     reuse = (ContextParseReuse(import_tree, parse_mode, repository.deadline)
              if parse_mode is not None and import_tree is not None else None)
@@ -180,12 +186,13 @@ def observe_change_context(repository: LocalGit, base: str, result: str, changes
     if import_tree is None:
         return ContextObservation(inventory, None, _bounded(header, _details(changes, files))[0], unverified)
     scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS,
-                                  mode=mode, static_calls=static_calls, reuse=reuse)
+                                  mode=mode, static_calls=static_calls, reuse=reuse, focus_file=focus_file)
     header.append(_hint_header(scan))
     if static_calls:
         header.append(_use_header(scan))
     return ContextObservation(inventory, scan, _bounded_with_hints(header, changes, files, scan), unverified,
-                              reuse.stats() if reuse is not None else None)
+                              reuse.stats() if reuse is not None else None,
+                              files.get(focus_file) if focus_file is not None else None)
 
 
 def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
