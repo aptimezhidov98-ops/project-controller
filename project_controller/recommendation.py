@@ -58,6 +58,7 @@ class BudgetAssessment:
     remaining: int | None
     details: dict[str, object]
     reason: str = ""
+    declared_limits: tuple[int, int, int] | None = None
 
     def covers(self, cost: int) -> bool:
         return not self.reason and self.remaining is not None and cost <= self.remaining
@@ -101,7 +102,7 @@ def _all_cost_limits(policy: dict[str, object], task_balance: BudgetBalance) -> 
     effective = None if unknown else min(balances)
     return BudgetAssessment(
         effective, {**task_balance, "budgets": budgets, "effective_remaining_budget": effective},
-        " ".join(reasons),
+        " ".join(reasons), (task_balance["budget"], budgets["project"]["budget"], budgets["period"]["budget"]),
     )
 
 
@@ -207,9 +208,8 @@ def _manual_outcome(
     return "within_policy", "The requested pair meets the declared effort, availability and budget constraints."
 
 
-def _check_choice(task: str, minimum: str, pairs: list[ModelPair], assessment: BudgetAssessment,
+def _check_choice(task: str, minimum: str, pair: ModelPair | None, assessment: BudgetAssessment,
                   choice: ManualChoice) -> dict[str, object]:
-    pair = next((p for p in pairs if p.model == choice.model and p.effort == choice.effort), None)
     status, reason = _manual_outcome(pair, minimum, assessment)
     return {
         "mode": "manual_pair_check", "task": task, "minimum_effort": minimum,
@@ -218,9 +218,16 @@ def _check_choice(task: str, minimum: str, pairs: list[ModelPair], assessment: B
     }
 
 
-def recommend(task: str, policy: object, minimum_effort: str | None = None, *,
-              spent: object = _SPENT_UNSET, all_budgets: bool = False,
-              check_pair: ManualChoice | None = None) -> dict[str, object]:
+@dataclass(frozen=True)
+class PolicyEvaluation:
+    report: dict[str, object]
+    manual_estimate: int | None
+    declared_limits: tuple[int, int, int] | None
+
+
+def evaluate_policy(task: str, policy: object, minimum_effort: str | None = None, *,
+                    spent: object = _SPENT_UNSET, all_budgets: bool = False,
+                    check_pair: ManualChoice | None = None) -> PolicyEvaluation:
     """Evaluate validated policy and reported spending without calling a provider."""
     task_minimum = TASK_MINIMUM[task]
     required_effort = max(task_minimum, minimum_effort or task_minimum, key=EFFORT_ORDER.__getitem__)
@@ -229,6 +236,16 @@ def recommend(task: str, policy: object, minimum_effort: str | None = None, *,
     if check_pair is not None:
         if not isinstance(check_pair, ManualChoice) or all_budgets is not True:
             raise ValueError("expected a manual model choice and all three budgets")
-        return _check_choice(task, required_effort, pairs, assessment, check_pair)
+        pair = next((p for p in pairs if (p.model, p.effort) == (check_pair.model, check_pair.effort)), None)
+        report = _check_choice(task, required_effort, pair, assessment, check_pair)
+        return PolicyEvaluation(report, pair.cost if pair else None, assessment.declared_limits)
     selected = None if assessment.reason else _select_model(pairs, required_effort)
-    return _format_recommendation(task, required_effort, budget, assessment, selected)
+    report = _format_recommendation(task, required_effort, budget, assessment, selected)
+    return PolicyEvaluation(report, None, assessment.declared_limits)
+
+
+def recommend(task: str, policy: object, minimum_effort: str | None = None, *,
+              spent: object = _SPENT_UNSET, all_budgets: bool = False,
+              check_pair: ManualChoice | None = None) -> dict[str, object]:
+    return evaluate_policy(task, policy, minimum_effort, spent=spent, all_budgets=all_budgets,
+                           check_pair=check_pair).report

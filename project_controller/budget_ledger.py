@@ -66,6 +66,12 @@ class Budget:
         return self.kind, self.project, self.label
 
 
+def scoped_budgets(project: str, task: str, period: str, limits: tuple[int, int, int]) -> tuple[Budget, Budget, Budget]:
+    task_limit, project_limit, period_limit = limits
+    return (Budget("task", project, task, task_limit), Budget("project", project, "", project_limit),
+            Budget("period", "", period, period_limit))
+
+
 @dataclass(frozen=True)
 class Reservation:
     project: str
@@ -120,17 +126,24 @@ def _ledger_path(directory: str) -> Path:
     return path
 
 
-def _ensure_schema(db: sqlite3.Connection, *, bind: bool, guarded: bool) -> int:
+def _schema_version(db: sqlite3.Connection) -> int:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     # Include views/triggers/explicit indexes so an unexpected schema fails closed.
     definitions = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
     if version == 0 and not definitions:
+        return 0
+    if version not in _SCHEMAS or not _matches_schema(definitions, version):
+        raise ValueError("Unknown budget ledger schema.")
+    return version
+
+
+def _ensure_schema(db: sqlite3.Connection, *, bind: bool, guarded: bool) -> int:
+    version = _schema_version(db)
+    if version == 0:
         db.execute(_BUDGETS)
         db.execute(_RESERVATIONS)
         db.execute("PRAGMA user_version=1")
         version = 1
-    elif version not in _SCHEMAS or not _matches_schema(definitions, version):
-        raise ValueError("Unknown budget ledger schema.")
     if version == 1 and bind:
         db.execute(_BINDINGS)
         db.execute("PRAGMA user_version=2")
@@ -153,19 +166,46 @@ def _report(status: str, reason: str, *, blocked: list[Scope] | None = None,
             "status": status, "reason": reason, "blocked_scopes": blocked or [], "remaining": remaining}
 
 
+def _read_balance(db: sqlite3.Connection, budget: Budget) -> tuple[int, int] | None:
+    record = db.execute("SELECT initial, remaining FROM budgets WHERE kind=? AND project=? AND label=?",
+                        budget.key).fetchone()
+    if record is None:
+        return None
+    initial, left = record
+    if type(initial) is not int or type(left) is not int or not 0 <= left <= initial <= MAX_BUDGET_UNITS:
+        raise ValueError("Invalid budget amounts in ledger.")
+    return initial, left
+
+
+def read_budget_rows(directory: str, budgets: tuple[Budget, Budget, Budget]) -> dict[Scope, tuple[int, int] | None]:
+    """Observe three existing balances at one instant; do not initialize, migrate or reserve."""
+    path = _ledger_path(directory)
+    with path.open("rb") as stream:
+        header = stream.read(20)
+    # Reject WAL before attaching SQLite, so even an archived WAL database
+    # without sidecars cannot cause the reader to create shared-memory files.
+    if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
+        raise ValueError("Expected an existing rollback-mode SQLite ledger.")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=_LEDGER_BUSY_TIMEOUT,
+                                 isolation_level=None)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete" or _schema_version(db) == 0:
+            raise ValueError("Uninitialized or unsupported budget ledger.")
+        return {budget.kind: _read_balance(db, budget) for budget in budgets}
+
+
 def _balances(db: sqlite3.Connection, request: Reservation, replay: bool) -> dict[Scope, int] | None:
     remaining: dict[Scope, int] = {}
     for budget in request.budgets:
-        record = db.execute("SELECT initial, remaining FROM budgets WHERE kind=? AND project=? AND label=?",
-                            budget.key).fetchone()
+        record = _read_balance(db, budget)
         if record is None:
             if replay:
                 raise ValueError("The recorded reservation has incomplete budget state.")
             remaining[budget.kind] = budget.initial
             continue
         initial, left = record
-        if type(initial) is not int or type(left) is not int or not 0 <= left <= initial <= MAX_BUDGET_UNITS:
-            raise ValueError("Invalid budget amounts in ledger.")
         if initial != budget.initial:
             return None
         remaining[budget.kind] = left

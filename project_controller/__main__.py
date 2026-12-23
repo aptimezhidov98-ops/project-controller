@@ -29,10 +29,18 @@ from .json_input import unambiguous_loads
 from .next_action import next_action
 from .plan import plan_command
 from .quality import quality_command
-from .recommendation import EFFORT_ORDER, TASK_MINIMUM, ManualChoice, recommend
+from .recommendation import (
+    EFFORT_ORDER,
+    TASK_MINIMUM,
+    ManualChoice,
+    evaluate_policy,
+    recommend,
+)
+from .reservation_snapshot import SnapshotSelection, observe_snapshot
 from .resume import resume_command
 from .summary import summarize_runs
 from .symbol_source import symbol_source_command
+from .task_plan import is_task_id
 from .text_output import format_text
 from .wait import InterruptedWait, WaitReport, wait_for_branch, wait_for_runs
 
@@ -73,6 +81,11 @@ def _recommendation_text(result):
         spent = _reported_amount(result["spent"])
         remaining = _reported_amount(result["remaining_budget"])
         message += f" Total budget: {result['budget']}; reported spent: {spent}; remaining budget: {remaining}."
+    if "reservation_snapshot" in result:
+        snapshot = result["reservation_snapshot"]
+        amounts = ", ".join(f"{kind}: {_reported_amount(value)}" for kind, value in snapshot["remaining"].items())
+        message += (f" New simulated reservation at snapshot: {snapshot['status']} ({snapshot['reason']}); "
+                    f"ledger balances: {amounts}. Nothing reserved.")
     return message
 
 
@@ -86,6 +99,18 @@ def _manual_choice(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         return ManualChoice(*requested[0])
     except ValueError as error:
         parser.error(str(error))
+
+
+def _snapshot_selection(parser: argparse.ArgumentParser, args: argparse.Namespace) -> SnapshotSelection | None:
+    options = getattr(args, "reservation_snapshot", None)
+    if options is None:
+        return None
+    if len(options) != 1 or args.choice is None:
+        parser.error("--reservation-snapshot requires one scope and an explicit --check-pair")
+    directory, project, task, period = options[0]
+    if not directory or not all(map(is_task_id, (project, task, period))):
+        parser.error("Provide a state directory and valid project, task and period IDs.")
+    return SnapshotSelection(directory, project, task, period)
 
 
 def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
@@ -107,6 +132,9 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     if any(arg == "--check-pair" or arg.startswith("--check-pair=") for arg in argv):
         parser.add_argument("--check-pair", nargs=2, action="append", metavar=("MODEL", "EFFORT"),
                             help="check this exact pair against the local policy and all three balances")
+    if "--reservation-snapshot" in argv:
+        parser.add_argument("--reservation-snapshot", nargs=4, action="append",
+                            metavar=("STATE_DIR", "PROJECT", "TASK", "PERIOD"))
     parser.set_defaults(all_budgets=0, spent=None)
     args = parser.parse_args(argv)
     if args.spent is not None and len(args.spent) != 1:
@@ -116,6 +144,7 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     if args.all_budgets and args.spent is None:
         parser.error("--all-budgets requires --spent")
     args.choice = _manual_choice(parser, args)
+    args.snapshot = _snapshot_selection(parser, args)
     return args
 
 
@@ -126,8 +155,11 @@ def recommend_command(argv):
         if args.spent is None:
             result = recommend(args.task, policy, args.minimum_effort)
         else:
-            result = recommend(args.task, policy, args.minimum_effort, spent=args.spent[0],
-                               all_budgets=bool(args.all_budgets), check_pair=args.choice)
+            checked = evaluate_policy(args.task, policy, args.minimum_effort, spent=args.spent[0],
+                                      all_budgets=bool(args.all_budgets), check_pair=args.choice)
+            result = checked.report
+            if args.snapshot is not None:
+                result["reservation_snapshot"] = observe_snapshot(args.snapshot, checked)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130

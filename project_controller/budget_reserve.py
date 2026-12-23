@@ -8,10 +8,10 @@ import sys
 
 from .budget_ledger import (
     MAX_BUDGET_UNITS,
-    Budget,
     ClaimBinding,
     Reservation,
     reserve_locally,
+    scoped_budgets,
 )
 from .task_plan import is_input_revision, is_task_id
 
@@ -48,8 +48,7 @@ def _parse_request(argv: list[str]) -> tuple[str, Reservation, ClaimBinding | No
             _parse_units(values[key][0]) for key in ("units", "task_limit", "project_limit", "period_limit"))
     except ValueError as error:
         parser.error(str(error))
-    budgets = (Budget("task", project, task, task_limit), Budget("project", project, "", project_limit),
-               Budget("period", "", period, period_limit))
+    budgets = scoped_budgets(project, task, period, (task_limit, project_limit, period_limit))
     return values["state_dir"][0], Reservation(project, task, period, attempt, units, budgets), binding, returning
 
 
