@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .draft_context import (
@@ -12,7 +13,6 @@ from .draft_context import (
     preview_denial,
     preview_request,
 )
-from .manual_draft import DRAFT_MAX_BYTES as _DRAFT_MAX_BYTES
 from .manual_draft import compact_json as _compact_json
 from .manual_draft import prepare_manual_draft
 from .task_plan import (
@@ -70,6 +70,8 @@ def _plan_parser(argv: list[str]) -> _PlanParser:
     if any(arg.partition("=")[0] in _CI_FLAGS for arg in argv):
         for flag in _CI_FLAGS:
             parser.add_argument(flag, action="append")
+    if any(arg.partition("=")[0] == "--readiness-report" for arg in argv):
+        parser.add_argument("--readiness-report", action="count", default=0)
     add_preview_arguments(parser, argv)
     return parser
 
@@ -81,15 +83,21 @@ def plan_command(argv: list[str]) -> int:
         parser.error("ambiguous plan path")
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
+    if getattr(args, "readiness_report", 0):
+        return _readiness_command(args, parser)
     draft_request = _draft_request(args, parser)
-    strict_request = _strict_request(args, parser, draft_request)
+    strict_request = _strict_request(args, parser, enabled=draft_request is not None)
     before_dispatch = _preparation_requested(args, parser, has_strict_request=strict_request is not None)
     preview = preview_request(args, parser, before_dispatch=before_dispatch)
     ci_proof = _ci_request(args, parser, strict=strict_request is not None)
     if strict_request is not None and draft_request is not None:
         return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch, ci_proof=ci_proof, preview=preview)
+    return _ordinary_plan(args.file[0], draft_request, coordination=bool(args.coordination))
+
+
+def _ordinary_plan(path: str, draft_request: tuple[str, str] | None, *, coordination: bool) -> int:
     try:
-        document = read_snapshot(args.file[0])
+        document = read_snapshot(path)
         report = inspect_plan(document)
     except PlanError as error:
         print(f"project-controller: {error}", file=sys.stderr)
@@ -104,7 +112,7 @@ def plan_command(argv: list[str]) -> int:
         draft_report = prepare_manual_draft(document, report, *draft_request)
         print(_compact_json(draft_report))
         return 0 if draft_report["status"] == "prepared" else 4
-    if args.coordination:
+    if coordination:
         for row in report["tasks"]:
             row["coordination"] = coordination_advice(row)
     print(json.dumps(report, indent=2))
@@ -131,13 +139,13 @@ def _draft_request(args: argparse.Namespace, parser: _PlanParser) -> tuple[str, 
 
 
 def _strict_request(args: argparse.Namespace, parser: _PlanParser,
-                    draft: tuple[str, str] | None) -> tuple[str, str, str] | None:
+                    *, enabled: bool) -> tuple[str, str, str] | None:
     manifest: list[str] | None = getattr(args, "required_quality", None)
     manifest_pin: list[str] | None = getattr(args, "required_quality_sha256", None)
     plan_pin: list[str] | None = getattr(args, "reviewed_plan_sha256", None)
     if manifest is None and manifest_pin is None and plan_pin is None:
         return None
-    if (draft is None or manifest is None or manifest_pin is None or plan_pin is None
+    if (not enabled or manifest is None or manifest_pin is None or plan_pin is None
             or len(manifest) != 1 or len(manifest_pin) != 1 or len(plan_pin) != 1
             or not is_input_revision(manifest_pin[0]) or not is_input_revision(plan_pin[0])):
         parser.error("strict draft requires one quality manifest and both pins")
@@ -147,34 +155,21 @@ def _strict_request(args: argparse.Namespace, parser: _PlanParser,
 def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str,
                   manifest_pin: str, plan_pin: str, *, before_dispatch: bool = False,
                   ci_proof: "CIProof | None" = None, preview: PreviewRequest | None = None) -> int:
-    from .admission import evaluate_admission, evaluate_preparation, recheck
+    from .admission import evaluate_strict_inputs
+    from .strict_draft import strict_manual_draft, unconfirmed_strict_draft
 
-    deferred = None
     document = None
     try:
         document = read_snapshot(path, expected_sha256=plan_pin)
         report = inspect_plan(document)
-        draft: dict[str, Any] = dict(prepare_manual_draft(document, report, task_id, expected_revision))
-        if draft["reason"] == "input_revision_mismatch":
-            admission = recheck(task_id, "input_revision_mismatch")
-        elif before_dispatch:
-            admission, deferred = evaluate_preparation(document, report, task_id, manifest, manifest_pin, ci_proof=ci_proof)
-        else:
-            admission = evaluate_admission(document, report, task_id, manifest, manifest_pin, ci_proof=ci_proof)
+        assess = partial(evaluate_strict_inputs, document, report, task_id, manifest, manifest_pin,
+                         before_dispatch=before_dispatch, ci_proof=ci_proof)
+        draft = strict_manual_draft(document, report, task_id, expected_revision, assess, before_dispatch=before_dispatch)
     except (OSError, ValueError):
-        admission = recheck(task_id, "reviewed_plan_unconfirmed")
-        draft = {"schema_version": 1, "task": task_id, "authorization": "not_evaluated"}
+        draft = unconfirmed_strict_draft(task_id, before_dispatch=before_dispatch)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
-
-    if admission["status"] != "no_local_veto":
-        if draft.get("status") != "not_prepared":
-            draft["reason"] = "mandatory_quality_" + admission["status"]
-        draft.update(status="not_prepared", draft=None)
-    draft["admission"] = admission
-    if before_dispatch:
-        _mark_preparation(draft, deferred)
     return _print_draft(draft, document, task_id, preview)
 
 
@@ -197,25 +192,20 @@ def _print_draft(draft: dict[str, Any], document: dict | None, task_id: str, pre
     return code
 
 
-def _mark_preparation(draft, deferred):
-    payload = draft["draft"]
-    if payload is not None and deferred is not None:
-        payload["quality_after_result"] = deferred
-        if len(_compact_json(payload).encode("utf-8")) > _DRAFT_MAX_BYTES:
-            draft.update(status="not_prepared", reason="draft_too_large", draft=None)
-    draft["mode"] = "before_dispatch"
-    draft["next_action"] = _preparation_action(draft)
+def _readiness_command(args: argparse.Namespace, parser: _PlanParser) -> int:
+    from .plan_readiness import observe_plan_readiness
 
-
-def _preparation_action(draft) -> str:
-    if draft["status"] == "prepared":
-        return "review_and_copy"
-    admission = draft["admission"]
-    if admission["status"] == "stop":
-        return "resolve_quality_block"
-    if draft["reason"] == "dependency_unaccepted" and all(
-            item["reason"] == "current_result_unconfirmed" for item in admission["findings"]):
-        return "wait_for_predecessor"
-    if draft["reason"] == "accepted_in_plan" and admission["status"] == "no_local_veto":
-        return "none"
-    return "recheck"
+    exclusive = ("draft_task", "input_revision", "coordination", "before_dispatch", "preview_context_file", "context_repository")
+    if args.readiness_report != 1 or any(getattr(args, name, None) for name in exclusive):
+        parser.error("readiness report cannot be combined with draft or coordination modes")
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("readiness report requires reviewed inputs")
+    ci = _ci_request(args, parser, strict=True)
+    try:
+        result = observe_plan_readiness(args.file[0], *pins, ci_proof=ci)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(result))
+    return 0 if result["status"] == "observed" else 4

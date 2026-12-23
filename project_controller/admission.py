@@ -1,5 +1,6 @@
 """Decide local draft admission using a pinned plan and mandatory quality inputs."""
 
+from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
 from .ci_admission import CIProof, ReviewedCI, read_reviewed_ci, requires_ci
@@ -122,57 +123,86 @@ def _before_result(task: dict, files: CheckFiles | None) -> tuple[Status, str, P
     return "no_local_veto", "preparation_inputs_verified", rule
 
 
-def _check_relevant(task_id: str, tasks: dict, rows: dict, checks: dict[str, CheckFiles | None],
-                    *, before_dispatch: bool, ci: ReviewedCI | None) -> tuple[Admission, PreparationRule | None]:
-    findings: list[Finding] = []
-    summary: Status = "no_local_veto"
-    deferred = None
-    status: Status
-    for current in sorted(relevant_tasks(task_id, tasks)):
-        if current not in checks:
+Assessment = tuple[Admission, PreparationRule | None]
+MemberCheck = tuple[Status, str, PreparationRule | None]
+
+
+@dataclass
+class ReviewedChecks:
+    """One bounded, pinned input observation. Never reused by another invocation."""
+    tasks: dict[str, dict]
+    rows: dict[str, dict]
+    checks: dict[str, CheckFiles | None]
+    ci: ReviewedCI | None
+    _seen: dict[tuple[str, bool], MemberCheck] = field(default_factory=dict, init=False, repr=False)
+
+    def _inspect(self, current: str, *, prework: bool) -> MemberCheck:
+        task, row = self.tasks[current], self.rows[current]
+        files = self.checks.get(current)
+        status: Status
+        if current not in self.checks:
             status, reason = "recheck", "mandatory_quality_unknown"
-        elif before_dispatch and current == task_id:
-            status, reason, deferred = _before_result(tasks[current], checks[current])
+        elif prework:
+            return _before_result(task, files)
         else:
-            status, reason = _check_task(tasks[current], rows[current], checks[current])
-        if not (before_dispatch and current == task_id) and requires_ci(tasks[current]):
-            files = checks.get(current)
+            status, reason = _check_task(task, row, files)
+        if not prework and requires_ci(task):
             label = files["label"] if files is not None else None
-            ci_status, ci_reason = (ci.evaluate(tasks[current], rows[current], label) if ci else
+            ci_status, ci_reason = (self.ci.evaluate(task, row, label) if self.ci else
                                     ("recheck", "mandatory_ci_unconfirmed"))
             if ci_status == "stop" or status == "no_local_veto":
                 status, reason = ci_status, ci_reason
-        if status != "no_local_veto":
-            findings.append({"task": current, "status": status, "reason": reason})
-        if status == "stop" or (status == "recheck" and summary != "stop"):
-            summary = status
-    return {"status": summary, "findings": findings}, deferred
+        return status, reason, None
+
+    def evaluate(self, task_id: str, *, before_dispatch: bool) -> Assessment:
+        """Same rules for one draft and the report; shared ancestors keep one observation."""
+        findings: list[Finding] = []
+        summary: Status = "no_local_veto"
+        deferred = None
+        for current in sorted(relevant_tasks(task_id, self.tasks)):
+            prework = before_dispatch and current == task_id
+            key = (current, prework)
+            if key not in self._seen:
+                self._seen[key] = self._inspect(current, prework=prework)
+            status, reason, rule = self._seen[key]
+            if prework:
+                deferred = rule
+            if status != "no_local_veto":
+                findings.append({"task": current, "status": status, "reason": reason})
+            if status == "stop" or (status == "recheck" and summary != "stop"):
+                summary = status
+        return {"status": summary, "findings": findings}, deferred
 
 
-def _evaluate(document: dict, plan_report: dict, task_id: str, manifest: str, manifest_pin: str,
-              *, before_dispatch: bool, ci_proof: CIProof | None = None) -> tuple[Admission, PreparationRule | None]:
+def read_reviewed_checks(document: dict, plan_report: dict, manifest: str, manifest_pin: str,
+                         ci_proof: CIProof | None = None) -> ReviewedChecks:
     tasks = {task["id"]: task for task in document["tasks"]}
-    if task_id not in tasks:
+    checks = read_quality_manifest(manifest, manifest_pin, document["project"])
+    if checks.keys() - tasks.keys():
+        raise ValueError("Unbound quality manifest entries.")
+    rows = {row["id"]: row for row in plan_report["tasks"]}
+    return ReviewedChecks(tasks, rows, checks, read_reviewed_ci(ci_proof, document["project"]))
+
+
+def evaluate_strict_inputs(document: dict, plan_report: dict, task_id: str, manifest: str, manifest_pin: str,
+                           *, before_dispatch: bool, ci_proof: CIProof | None = None) -> Assessment:
+    if not any(t["id"] == task_id for t in document["tasks"]):
         return recheck(task_id, "task_not_found"), None
     try:
-        checks = read_quality_manifest(manifest, manifest_pin, document["project"])
+        evidence = read_reviewed_checks(document, plan_report, manifest, manifest_pin, ci_proof)
     except (OSError, ValueError):
         return recheck(task_id, "quality_manifest_unconfirmed"), None
-    if checks.keys() - tasks.keys():
-        return recheck(task_id, "quality_manifest_unconfirmed"), None
-    rows = {row["id"]: row for row in plan_report["tasks"]}
-    return _check_relevant(task_id, tasks, rows, checks, before_dispatch=before_dispatch,
-                           ci=read_reviewed_ci(ci_proof, document["project"]))
+    return evidence.evaluate(task_id, before_dispatch=before_dispatch)
 
 
 def evaluate_admission(document: dict, plan_report: dict, task_id: str,
                        manifest: str, manifest_pin: str, *, ci_proof: CIProof | None = None) -> Admission:
     """Use only the already verified plan snapshot and fresh local gate evaluations."""
-    verdict, _ = _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=False, ci_proof=ci_proof)
+    verdict, _ = evaluate_strict_inputs(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=False, ci_proof=ci_proof)
     return verdict
 
 
 def evaluate_preparation(document: dict, plan_report: dict, task_id: str, manifest: str,
                          manifest_pin: str, *, ci_proof: CIProof | None = None) -> tuple[Admission, PreparationRule | None]:
     """Check all ancestors, but only pinned pre-work inputs for the selected task."""
-    return _evaluate(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=True, ci_proof=ci_proof)
+    return evaluate_strict_inputs(document, plan_report, task_id, manifest, manifest_pin, before_dispatch=True, ci_proof=ci_proof)
