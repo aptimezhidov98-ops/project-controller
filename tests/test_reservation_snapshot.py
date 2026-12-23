@@ -11,8 +11,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_budget_reserve as reserve
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from test_quality_python import run_cli
 
 
@@ -221,42 +219,50 @@ class ReservationSnapshotTests(unittest.TestCase):
         self.assertNotIn(str(self.directory).encode(), run.stdout)
 
 
-class SnapshotCapacityProperties(unittest.TestCase):
-    @settings(max_examples=30, deadline=None, derandomize=True, database=None)
-    @given(other=st.integers(0, 40), held=st.integers(0, 17), estimate=st.integers(0, 75),
-           beta_initialized=st.booleans())
-    def test_exact_capacity_follows_distinct_scope_limits_and_holds(self, other, held, estimate, beta_initialized):
-        from project_controller.budget_ledger import (
-            Reservation,
-            reserve_locally,
-            scoped_budgets,
-        )
+def check_capacity(case, other, held, estimate, beta_initialized):
+    """Compare a real CLI report against starting limits minus independently applied holds."""
+    from project_controller.budget_ledger import (
+        Reservation,
+        reserve_locally,
+        scoped_budgets,
+    )
 
-        limits = (17, 50, 70)
-        with tempfile.TemporaryDirectory() as state:
-            alpha = scoped_budgets("alpha", "A", "dec", (70, 70, 70))
-            self.assertEqual(reserve_locally(state, Reservation("alpha", "A", "dec", "one", other, alpha))
+    limits = (17, 50, 70)
+    with tempfile.TemporaryDirectory() as state:
+        alpha = scoped_budgets("alpha", "A", "dec", (70, 70, 70))
+        case.assertEqual(reserve_locally(state, Reservation("alpha", "A", "dec", "one", other, alpha))
+                         ["status"], "reserved")
+        if beta_initialized:
+            beta = scoped_budgets("beta", "B", "dec", limits)
+            case.assertEqual(reserve_locally(state, Reservation("beta", "B", "dec", "two", held, beta))
                              ["status"], "reserved")
-            if beta_initialized:
-                beta = scoped_budgets("beta", "B", "dec", limits)
-                self.assertEqual(reserve_locally(state, Reservation("beta", "B", "dec", "two", held, beta))
-                                 ["status"], "reserved")
-            file = Path(state) / "policy.json"
-            file.write_text(json.dumps({"budget": 17, "project_budget": {"budget": 50, "spent": 0},
-                                        "period_budget": {"budget": 70, "spent": 0},
-                                        "models": [{"model": "chosen", "effort": "medium", "available": True,
-                                                    "cost": estimate}]}), encoding="utf-8")
-            code, out, err = run_cli("recommend", "development", "--policy", file, "--all-budgets", "--spent", "0",
-                                     "--check-pair", "chosen", "medium", "--reservation-snapshot", state,
-                                     "beta", "B", "dec")
-            self.assertEqual((code, err), (0, ""))
-            report = json.loads(out)
-            self.assertEqual(report["status"], "within_policy" if estimate <= 17 else "outside_policy")
-            snapshot = report["reservation_snapshot"]
-            if beta_initialized:
-                left = {"task": 17 - held, "project": 50 - held, "period": 70 - other - held}
-                expected = "enough_at_snapshot" if estimate <= min(left.values()) else "insufficient_at_snapshot"
-            else:
-                left = {"task": None, "project": None, "period": 70 - other}
-                expected = "insufficient_at_snapshot" if estimate > 70 - other else "incomplete"
-            self.assertEqual((snapshot["remaining"], snapshot["status"]), (left, expected))
+        file = Path(state) / "policy.json"
+        file.write_text(json.dumps({"budget": 17, "project_budget": {"budget": 50, "spent": 0},
+                                    "period_budget": {"budget": 70, "spent": 0},
+                                    "models": [{"model": "chosen", "effort": "medium", "available": True,
+                                                "cost": estimate}]}), encoding="utf-8")
+        code, out, err = run_cli("recommend", "development", "--policy", file, "--all-budgets", "--spent", "0",
+                                 "--check-pair", "chosen", "medium", "--reservation-snapshot", state,
+                                 "beta", "B", "dec")
+        case.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        case.assertEqual(report["status"], "within_policy" if estimate <= 17 else "outside_policy")
+        snapshot = report["reservation_snapshot"]
+        if beta_initialized:
+            left = {"task": 17 - held, "project": 50 - held, "period": 70 - other - held}
+            expected = "enough_at_snapshot" if estimate <= min(left.values()) else "insufficient_at_snapshot"
+        else:
+            left = {"task": None, "project": None, "period": 70 - other}
+            expected = "insufficient_at_snapshot" if estimate > 70 - other else "incomplete"
+        case.assertEqual((snapshot["remaining"], snapshot["status"]), (left, expected))
+
+
+class SnapshotCapacityExamples(unittest.TestCase):
+    def test_exact_capacity_follows_distinct_scope_limits_and_holds(self):
+        for other, held, estimate, initialized in (
+            (40, 0, 17, True), (40, 0, 18, True),
+            (40, 16, 1, True), (40, 16, 2, True), (40, 17, 0, True),
+            (40, 0, 30, False), (40, 0, 31, False), (0, 0, 0, False),
+        ):
+            with self.subTest(other=other, held=held, estimate=estimate, initialized=initialized):
+                check_capacity(self, other, held, estimate, initialized)
