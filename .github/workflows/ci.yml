@@ -17,6 +17,7 @@ jobs:
             python: '3.10'
           - os: ubuntu-latest
             python: '3.12'
+            properties: true
           - os: windows-latest
             python: '3.12'
     runs-on: ${{ matrix.os }}
@@ -27,4 +28,10 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Check CLI entry point
         run: python -m project_controller --help
-      - run: python -m unittest discover -s tests -v
+      - if: matrix.properties != true
+        run: python -m unittest discover -s tests -v
+      - name: Run full suite with required Hypothesis properties
+        if: matrix.properties == true
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps hypothesis==6.177.1 sortedcontainers==2.4.0
+          python -m scripts.check_ci_properties
