@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from project_controller.beginner_check import CheckView
 from project_controller.beginner_screen import (
     ScreenRequest,
+    _about_text,
     _build_window,
     _ScreenController,
     _show_window,
@@ -154,6 +155,46 @@ class BeginnerScreenTests(unittest.TestCase):
         controller.poll()
         view.title.set.assert_called_once_with("Подключение истекло")
         view.check_button.configure.assert_called_with(state="normal")
+
+    def test_about_describes_runtime_not_release_or_portable_installation(self):
+        for frozen, launch in ((False, "Запуск: через Python (упаковка не заявлена)."),
+                               (True, "Запуск: упакованное приложение."),
+                               ("unknown", "Способ запуска не определён.")):
+            with self.subTest(frozen=frozen):
+                self.assertEqual(_about_text((3, 12, 3, "final", 0), frozen),
+                                 f"Версия Project Controller: сборка не сообщает.\nPython: 3.12.3\n{launch}")
+        for level, suffix in (("alpha", "a"), ("beta", "b"), ("candidate", "rc")):
+            with self.subTest(level=level):
+                self.assertIn(f"Python: 3.15.0{suffix}2\n",
+                              _about_text((3, 15, 0, level, 2), False))
+
+    def test_about_is_opened_explicitly_in_the_current_workspace(self):
+        tk, ttk, messages = Mock(), Mock(), Mock()
+        marker = "/not-a-version-or-path-to-display"
+        with (patch.dict(sys.modules, {"tkinter": SimpleNamespace(messagebox=messages)}),
+              patch.object(sys, "frozen", marker, create=True)):
+            view = _build_window(tk, ttk, sign_in_enabled=False)
+            messages.showinfo.assert_not_called()
+            buttons = [c for c in ttk.Button.call_args_list if c.kwargs.get("text") == "О программе"]
+            self.assertEqual(len(buttons), 1)
+            self.assertIs(buttons[0].args[0], view.root)
+            buttons[0].kwargs["command"]()
+        messages.showinfo.assert_called_once()
+        title, text = messages.showinfo.call_args.args
+        self.assertEqual(title, "О программе")
+        self.assertIs(messages.showinfo.call_args.kwargs["parent"], view.root)
+        current = sys.version_info
+        self.assertIn(f"Python: {current.major}.{current.minor}.{current.micro}", text)
+        self.assertIn("Способ запуска не определён", text)
+        self.assertIn("Версия Project Controller: сборка не сообщает", text)
+        self.assertNotIn(marker, text)
+        self.assertIs(buttons[0].kwargs["takefocus"], True)
+        with patch.dict(sys.modules, {"tkinter": SimpleNamespace(messagebox=messages)}):
+            for flag in (True, False):
+                with self.subTest(frozen=flag), patch.object(sys, "frozen", flag, create=True):
+                    buttons[0].kwargs["command"]()
+                    messages.showinfo.assert_called_with("О программе", _about_text(sys.version_info, flag),
+                                                         parent=view.root)
 
     def test_connection_button_is_separate_and_only_opens_on_click(self):
         tk, ttk, opener = Mock(), Mock(), Mock()
