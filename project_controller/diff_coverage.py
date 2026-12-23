@@ -1,15 +1,15 @@
 """Report local Git change coverage without accepting or executing a result."""
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
 from dataclasses import dataclass
 from typing import TypedDict
 
-from .admission import CheckFiles, read_quality_manifest
+from .admission import read_quality_manifest
 from .change_context import render_change_context
+from .composed_file_checks import compose_command
 from .context_imports import ReadMode
 from .context_manifest import ContextPins, render_source_manifest
 from .context_parse_reuse import ParseMode
@@ -27,21 +27,19 @@ from .finding_locations import (
     observed_locations,
     selectable_file,
 )
-from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
 from .indirect_imports import ImportAssessment, assess_indirect_imports
 from .manifest_pages import PageRequest, manifest_page_report, parse_page
 from .python_function_inventory import read_function_diffs
-from .quality import MAX_SOURCE_BYTES, preparation_rule
-from .quality_report import QualityReport
+from .quality import preparation_rule
 from .repair_draft import (
     PREVIOUS_REPAIR_OPTIONS,
     PreviousRepair,
     RepairReport,
-    build_repair_draft,
     compare_pinned_repair,
     previous_repair_request,
 )
+from .scoped_file_check import ScopedCheck, ScopedProof, check_scoped_file
 from .task_plan import inspect_plan, is_input_revision, read_snapshot
 
 _MAX_REPORT_BYTES = 192 * 1024
@@ -73,13 +71,6 @@ class ChangeReport(_FindingField):
     reason: str
 
 
-@dataclass(frozen=True)
-class ScopedProof:
-    task: dict[str, object]
-    row: dict[str, object]
-    files: CheckFiles
-
-
 def _proofs(path: str, pin: str, manifest: str, manifest_pin: str) -> dict[str, list[ScopedProof]]:
     plan = read_snapshot(path, expected_sha256=pin)
     tasks = {item["id"]: item for item in plan["tasks"]}
@@ -94,50 +85,6 @@ def _proofs(path: str, pin: str, manifest: str, manifest_pin: str) -> dict[str, 
     return by_path
 
 
-def _blob_sha(repository: LocalGit, oid: str) -> str:
-    return hashlib.sha256(repository.blob(oid, MAX_SOURCE_BYTES)).hexdigest()
-
-
-@dataclass(frozen=True)
-class ScopedCheck:
-    proof: ScopedProof
-    evidence: FileGateEvidence
-    quality: QualityReport
-    review_status: str
-    verdict: str
-
-    def repair(self, plan_pin: str) -> RepairReport:
-        return build_repair_draft(self.proof.task, self.proof.row, {
-            "file": self.evidence.label, "tree": self.evidence.tree,
-            "reviewed_plan_sha256": plan_pin, "quality": self.quality,
-        })
-
-
-def _verify_candidate(repository: LocalGit, change: ChangedPath, tree: str, proof: ScopedProof,
-                      *, assessing: bool) -> tuple[str, ScopedCheck | None]:
-    task, row, files = proof.task, proof.row, proof.files
-    result, inputs = task.get("result"), task.get("inputs")
-    task_id, revision = task.get("id"), row.get("input_revision")
-    if (not isinstance(task_id, str) or not isinstance(revision, str)
-            or not isinstance(result, dict) or not isinstance(inputs, dict)
-            or result.get("tree") != tree or row.get("result_status") != "applicable"):
-        return "review_not_current", None
-    if not assessing and row.get("stage") != "accepted":
-        return "review_not_current", None
-    if assessing and task.get("scope") != [change.path]:
-        return "file_scope_not_exact", None
-    original_pin = _blob_sha(repository, change.base_blob)
-    candidate_pin = _blob_sha(repository, change.result_blob)
-    if (inputs.get("quality_original") != original_pin
-            or result.get("artifact_sha256") != candidate_pin):
-        return "git_blob_mismatch", None
-    evidence = FileGateEvidence(task_id, revision, change.path, files["policy"], files["original"],
-                                files["candidate"], candidate_pin, tree)
-    quality, review, verdict = evaluate_file_gate(task, row, evidence)
-    reason = verdict if verdict in ("verified_for_scope", "blocked") else "quality_not_verified"
-    return reason, ScopedCheck(proof, evidence, quality, review, verdict)
-
-
 def _check_path(repository: LocalGit, change: ChangedPath, tree: str, options: list[ScopedProof],
                 *, assessing: bool) -> tuple[str, ScopedCheck | None]:
     if not change.supports_file_review:
@@ -146,10 +93,7 @@ def _check_path(repository: LocalGit, change: ChangedPath, tree: str, options: l
         return "missing_file_evidence", None
     if len(options) != 1:
         return "ambiguous_file_evidence", None
-    try:
-        return _verify_candidate(repository, change, tree, options[0], assessing=assessing)
-    except (OSError, ValueError, subprocess.SubprocessError, TimeoutError):
-        return "file_evidence_unavailable", None
+    return check_scoped_file(repository, change, tree, options[0], assessing=assessing)
 
 
 def _change_row(change: ChangedPath, reason: str, *, assessing: bool) -> ChangeReport:
@@ -495,6 +439,12 @@ def _context_action(path: str, base: str, result: str, options: _ContextOptions)
 
 
 def diff_coverage_command(argv: list[str]) -> int:
+    if any(arg.partition("=")[0] in {"--compose-file-checks", "--part-quality"} for arg in argv):
+        return compose_command(argv)
+    return _inventory_command(argv)
+
+
+def _inventory_command(argv: list[str]) -> int:
     path, base, result, evidence, options, advisories, context = _arguments(_parser(argv), argv)
     try:
         special = _context_action(path, base, result, context)
