@@ -276,11 +276,16 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", "alpha", directory=project)
         return project, shared
 
+    def controller(self, *args):
+        process = subprocess.run([sys.executable, "-B", "-m", "project_controller", *args],
+                                 cwd=EXAMPLE.parents[1], capture_output=True, timeout=15, check=False)
+        self.assertEqual((process.returncode, process.stderr), (0, b""))
+        return json.loads(process.stdout)
+
     def blocking_reserve(self, ledger):
         claims = ledger.parent / "blocker"
         claims.mkdir()
         revision = "a" * 64
-        cli = [sys.executable, "-B", "-m", "project_controller"]
         claim = ["claim", "--state-dir", str(claims), "--task-id", "D",
                  "--input-revision", revision, "--attempt-id", "D-1"]
         budget = ["budget-reserve", "--state-dir", str(ledger), "--project", "blocker",
@@ -289,9 +294,7 @@ class RestartCoordinatorTests(unittest.TestCase):
                   "--input-revision", revision, "--claim-state-dir", str(claims)]
 
         def call(*args):
-            result = subprocess.run([*cli, *args], cwd=EXAMPLE.parents[1],
-                                    capture_output=True, check=True, timeout=15)
-            return json.loads(result.stdout)["status"]
+            return self.controller(*args)["status"]
 
         self.assertEqual(call(*claim), "reserved")
         self.assertEqual(call(*budget), "reserved")
@@ -323,6 +326,77 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual((recovered["revision"], recovered["attempt"], recovered["submissions"]),
                          (blocked["revision"], blocked["attempt"], 1))
         self.assert_budget_debited_once(shared)
+
+    def test_shared_period_release_resumes_one_project_without_replaying_the_other(self):
+        alpha, shared = self.budgeted_fixture()
+        beta = self.directory / "beta"
+        beta.mkdir()
+        self.invoke(0, "init", "--budget-dir", str(shared), "--budget-project", "beta", directory=beta)
+
+        self.invoke(75, "submit", "A", "--interrupt-after-ready", directory=alpha)
+        stopped = self.invoke(4, "inspect", "A", directory=alpha)
+        self.assertEqual((stopped["reason"], stopped["attempt"], stopped["submissions"]),
+                         ("receipt_missing", "A-1", 0))
+        self.assertEqual(stopped["observed_facts"]["budget_reserved"], "simulated_budget")
+        # No receipt alone would not prove it is safe to confirm "stopped without spend".
+        coordinator = alpha / "coordinator.sqlite3"
+        with closing(sqlite3.connect(f"{coordinator.as_uri()}?mode=ro", uri=True)) as db:
+            stage = db.execute("SELECT state FROM attempts WHERE task=? AND revision=? AND attempt=?",
+                               ("A", stopped["revision"], stopped["attempt"])).fetchall()
+        self.assertEqual(stage, [("budget_reserved",)])  # Still before dispatch_started.
+        ledger, = shared.glob("*.sqlite3")
+
+        def assert_period(remaining):
+            with closing(sqlite3.connect(f"{ledger.as_uri()}?mode=ro", uri=True)) as db:
+                rows = db.execute("SELECT label, initial, remaining FROM budgets WHERE kind='period'").fetchall()
+            self.assertEqual(rows, [("rehearsal", 70, remaining)])
+
+        assert_period(25)
+        waiting = self.invoke(3, "submit", "A", directory=beta)
+        self.assertEqual((waiting["reason"], waiting["attempt"], waiting["submissions"]),
+                         ("budget_insufficient", "A-1", 0))
+        other = self.invoke(0, "submit", "D", directory=beta)
+        self.assertEqual((other["status"], other["submissions"]), ("accepted", 1))
+        self.assertEqual(self.invoke(0, "submit", "D", directory=beta), other)
+        assert_period(5)
+
+        closed = self.controller("claim", "--state-dir", alpha / "claims", "--task-id", "A",
+                                 "--input-revision", stopped["revision"], "--attempt-id", stopped["attempt"],
+                                 "--close", "--confirm-stopped")
+        self.assertEqual(closed["status"], "closed")
+        assert_period(5)  # Closing a claim is not a return.
+        self.assertEqual(self.invoke(3, "submit", "A", directory=beta), waiting)
+        for expected in ("returned", "already_returned"):
+            receipt = self.controller("budget-reserve", "--state-dir", shared, "--project", "alpha",
+                                      "--task", "A", "--attempt", stopped["attempt"], "--period", "rehearsal",
+                                      "--units", "45", "--task-limit", "70", "--project-limit", "70",
+                                      "--period-limit", "70", "--claim-state-dir", alpha / "claims",
+                                      "--input-revision", stopped["revision"], "--return", "--confirm-stopped-no-spend")
+            self.assertEqual((receipt["status"], receipt["accounting"], receipt["authorization"]),
+                             (expected, "simulation_only", "not_evaluated"))
+            self.assertEqual(receipt["remaining"], {"task": 70, "project": 70, "period": 50})
+            assert_period(50)
+
+        resumed = self.invoke(0, "submit", "A", directory=beta)
+        self.assertEqual((resumed["status"], resumed["submissions"], resumed["attempt"], resumed["revision"]),
+                         ("accepted", 1, waiting["attempt"], waiting["revision"]))
+        assert_period(5)
+        self.assertEqual(self.invoke(0, "submit", "A", directory=beta), resumed)
+        self.invoke(0, "complete", "A", directory=beta)
+        before_review = self.invoke(3, "submit", "B", directory=beta)
+        self.assertEqual((before_review["reason"], before_review["submissions"]), ("plan_not_ready", 0))
+        self.assertEqual(self.invoke(0, "review", "A", directory=beta)["status"], "verified")
+        after_review = self.invoke(3, "submit", "B", directory=beta)
+        self.assertEqual((after_review["reason"], after_review["submissions"]), ("budget_insufficient", 0))
+        self.assertEqual(self.invoke(3, "inspect", "A", directory=alpha)["submissions"], 0)
+        self.assertEqual(self.invoke(3, "inspect", "B", directory=alpha)["submissions"], 0)
+        assert_period(5)
+        with closing(sqlite3.connect(f"{ledger.as_uri()}?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT project, task, attempt, period, units FROM reservations "
+                              "ORDER BY project, task, attempt").fetchall()
+        self.assertEqual(rows, [("alpha", "A", "A-1", "rehearsal", 45),
+                                ("beta", "A", "A-1", "rehearsal", 45),
+                                ("beta", "D", "D-1", "rehearsal", 20)])
 
     def assert_budget_debited_once(self, shared):
         ledger, = shared.glob("*.sqlite3")
