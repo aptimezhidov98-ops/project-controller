@@ -36,7 +36,7 @@ class _ImportedName:
     position: tuple[int, int]
 
 
-def _bound_names(node: ast.AST) -> tuple[str, ...]:
+def bound_names(node: ast.AST) -> tuple[str, ...]:
     """Inventory competing bindings even in other scopes: do not guess resolution."""
     match node:
         case ast.alias(name=name, asname=alias):
@@ -54,7 +54,7 @@ def _bound_names(node: ast.AST) -> tuple[str, ...]:
     return ()
 
 
-def _unknown_namespace(node: ast.AST) -> bool:
+def unknown_namespace(node: ast.AST) -> bool:
     match node:
         case ast.Name(id=name) | ast.Attribute(attr=name) | ast.alias(name=name):
             return name == "*" or name in _NAMESPACE or is_dynamic_import_name(name)
@@ -90,8 +90,8 @@ def _index(tree: ast.Module, path: str, targets: dict[str, set[str]]) -> _Import
     package = path.split("/")[:-1]
     direct = set(tree.body)
     for node in ast.walk(tree):
-        result.bindings.update(_bound_names(node))
-        if _unknown_namespace(node):
+        result.bindings.update(bound_names(node))
+        if unknown_namespace(node):
             result.dynamic = True
         if isinstance(node, ast.ImportFrom):
             result.add_import(node, top_level=node in direct, package=package, targets=targets)

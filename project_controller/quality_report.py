@@ -9,6 +9,7 @@ from typing import Literal, TypedDict
 from .task_plan import is_input_revision, is_task_id
 
 MAX_LABEL_CHARS = 160
+MAX_SOURCE_BYTES = 64 * 1024
 _COMPONENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ISSUE_CODES = frozenset({
     "unsupported_source", "unparseable_source", "source_too_complex", "relative_import_unresolved",

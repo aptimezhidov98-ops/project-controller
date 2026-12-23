@@ -4,6 +4,7 @@ import json
 from typing import TypedDict
 
 from .python_function_inventory import FunctionFile
+from .source_paths import is_test_path as is_test_path
 
 _MAX_REPORT_BYTES = 32 * 1024
 
@@ -12,11 +13,6 @@ class TestLocation(TypedDict):
     file: str
     function: str
     line: int
-
-
-def is_test_path(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1]
-    return path.startswith("tests/") and name.startswith("test_") and name.endswith(".py")
 
 
 def _removed_tests(files: list[FunctionFile]) -> list[TestLocation]:
