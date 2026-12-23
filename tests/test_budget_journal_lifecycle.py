@@ -25,7 +25,9 @@ class JournalLifecycleTests(unittest.TestCase):
         self.request = Reservation("demo", "A", "dec", "one", 45, budgets)
 
     def simulate(self, suffix, observations):
-        path = self.directory / ("budget-reservations-v1.sqlite3" + suffix)
+        # The ledger resolves the existing directory before inspecting the sidecar;
+        # the sidecar itself may already be gone and must not be resolved.
+        path = self.directory.resolve(strict=True) / ("budget-reservations-v1.sqlite3" + suffix)
         original = Path.lstat
         calls = []
 
@@ -52,6 +54,14 @@ class JournalLifecycleTests(unittest.TestCase):
         self.assertEqual((result["status"], result["remaining"]), ("reserved", dict.fromkeys(("project", "period", "task"), 25)))
         replay = self.reserve()
         self.assertEqual((replay["status"], replay["remaining"]), ("already_reserved", result["remaining"]))
+
+    def test_fixture_injects_at_the_same_ledger_through_a_directory_alias(self):
+        # Exercise two spellings portably, without requiring symlink privileges on Windows.
+        self.directory = self.directory / ".." / self.directory.name
+        metadata, calls = self.simulate("-journal", [regular(0), FileNotFoundError()])
+        with metadata:
+            self.assertEqual(self.reserve()["status"], "reserved")
+        self.assertEqual(len(calls), 2)
 
     def test_second_journal_observation_must_satisfy_original_checks(self):
         for info in (regular(0), regular(2), SimpleNamespace(st_mode=stat.S_IFDIR, st_nlink=1),
