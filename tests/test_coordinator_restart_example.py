@@ -1,5 +1,6 @@
 """Public PC-SIM-02 CLI: independent receipts survive interrupted coordinators."""
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -40,6 +41,104 @@ class RestartCoordinatorTests(unittest.TestCase):
     def fake_sql(self, statement, params=()):
         with closing(sqlite3.connect(self.directory / "fake.sqlite3")) as connection, connection:
             connection.execute(statement, params)
+
+    def assert_passive_inspect(self, code, directory=None):
+        root = self.directory if directory is None else directory
+
+        def snapshot():
+            return {p.relative_to(root): (p.read_bytes(), p.stat().st_mtime_ns)
+                    for p in root.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        report = self.invoke(code, "inspect", "A", directory=root)
+        self.assertEqual(snapshot(), before)
+        return report
+
+    def test_restart_inspects_verified_result_without_repeating_work(self):
+        project, shared = self.budgeted_fixture()
+        self.invoke(0, "submit", "A", directory=project)
+        result = self.invoke(0, "complete", "A", directory=project)
+        self.assertEqual(self.assert_passive_inspect(0, project), result)
+        reviewed = self.invoke(0, "review", "A", directory=project)
+        self.assertEqual((reviewed["status"], reviewed["next_action"], reviewed["submissions"]),
+                         ("verified", "evaluate_dependents", 1))
+        ledger, = shared.iterdir()
+        balance = ledger.read_bytes(), ledger.stat().st_mtime_ns
+        for _ in range(2):
+            self.assertEqual(self.assert_passive_inspect(0, project), reviewed)
+        self.assertEqual((ledger.read_bytes(), ledger.stat().st_mtime_ns), balance)
+        self.assertEqual(self.invoke(0, "submit", "B", directory=project)["submissions"], 1)
+
+    def test_inspect_rechecks_current_candidate_and_review_not_just_journal(self):
+        self.invoke(0, "submit", "A")
+        self.invoke(0, "complete", "A")
+        reviewed = self.invoke(0, "review", "A")
+        candidate = self.directory / "candidate-A.py"
+        original = candidate.read_bytes()
+        candidate.write_bytes(b"import fractions\n")
+        invalid = self.assert_passive_inspect(3)
+        self.assertEqual((invalid["status"], invalid["next_action"]), ("blocked", "recheck_result"))
+        self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
+        self.assertEqual(self.invoke(0, "submit", "D")["submissions"], 1)
+        candidate.write_bytes(original)
+        self.assertEqual(self.assert_passive_inspect(0), reviewed)
+
+        plan = self.directory / "plan.json"
+        initial = plan.read_bytes()
+        for change in ("missing", "stale"):
+            with self.subTest(change=change):
+                document = json.loads(initial)
+                task = document["tasks"][0]
+                if change == "missing":
+                    del task["review"]
+                else:
+                    task["review"]["artifact_sha256"] = "b" * 64
+                self._publish_fixture_plan(document)
+                report = self.assert_passive_inspect(3)
+                self.assertEqual((report["status"], report["next_action"], report["submissions"]),
+                                 ("blocked", "recheck_result", 1))
+                self.assertEqual(report["observed_facts"], reviewed["observed_facts"])
+
+    def test_inspect_new_attempt_does_not_inherit_retired_review(self):
+        for command in ("submit", "complete", "review", "reassign", "submit"):
+            self.invoke(0, command, "A")
+        pending = self.invoke(0, "complete", "A")
+        self.assertEqual((pending["attempt"], pending["status"], pending["next_action"]),
+                         ("A-2", "result_received", "review"))
+        self.assertEqual(self.assert_passive_inspect(0), pending)
+        self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
+
+        # A mixed pair (new result, old review) is not evidence of a reviewed new attempt.
+        document = json.loads((self.directory / "plan.json").read_bytes())
+        result = document["tasks"][0]["result"]
+        result.update(assignment_id=pending["attempt"], input_revision=pending["revision"])
+        self._publish_fixture_plan(document)
+        ambiguous = self.assert_passive_inspect(3)
+        self.assertEqual((ambiguous["status"], ambiguous["next_action"]), ("blocked", "recheck_result"))
+        reviewed = self.invoke(0, "review", "A")
+        self.assertEqual(self.assert_passive_inspect(0), reviewed)
+
+    def test_inspect_missing_terminal_receipt_does_not_restore_verification(self):
+        self.invoke(0, "submit", "A")
+        self.invoke(0, "complete", "A")
+        self.invoke(0, "review", "A")
+        self.fake_sql("DELETE FROM receipts WHERE phase=?", ("result_received",))
+        unknown = self.assert_passive_inspect(4)
+        self.assertEqual((unknown["status"], unknown["next_action"], unknown["submissions"]),
+                         ("unknown", "reconcile", 1))
+
+    def test_inspect_after_interruption_observes_without_recording_or_resending(self):
+        self.invoke(75, "submit", "A", "--interrupt-after-accept")
+        observed = self.assert_passive_inspect(0)
+        self.assertEqual((observed["status"], observed["submissions"]), ("accepted", 1))
+        self.assertNotIn("accepted", observed["observed_facts"])
+        self.assertEqual(self.invoke(0, "submit", "A")["submissions"], 1)
+
+    def _publish_fixture_plan(self, document):
+        current = json.dumps(document, sort_keys=True).encode("utf-8")
+        (self.directory / "plan.json").write_bytes(current)
+        with closing(sqlite3.connect(self.directory / "coordinator.sqlite3")) as db, db:
+            db.execute("UPDATE pin SET sha=?", (hashlib.sha256(current).hexdigest(),))
 
     def test_interrupted_plan_publication_requires_manual_reconciliation(self):
         self.invoke(0, "submit", "A")

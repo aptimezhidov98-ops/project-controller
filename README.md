@@ -526,8 +526,11 @@ python -B examples/rehearse_coordinator_restart.py --directory DIRECTORY submit 
 python -B examples/rehearse_coordinator_restart.py --directory DIRECTORY submit D
 python -B examples/rehearse_coordinator_restart.py --directory DIRECTORY complete A
 python -B examples/rehearse_coordinator_restart.py --directory DIRECTORY review A
+python -B examples/rehearse_coordinator_restart.py --directory DIRECTORY inspect A
 python -B examples/rehearse_coordinator_restart.py --directory DIRECTORY submit B
 ```
+
+`inspect A` ничего не отправляет и не записывает. После перезапуска он показывает `verified`, только если подтверждение относится к этой попытке, сохранённый результат и ревью совпадают, а локальный `gate` заново проверил текущие байты. Если кандидат изменился или прежнее ревью больше не подходит, нужна повторная проверка. После переназначения результат новой попытки ожидает своего первого ревью: согласованная пара результата и ревью от старой попытки к нему не относится. Потеря ранее подтверждённой квитанции требует сверки, а не новой отправки.
 
 Флаг потери ответа нужен только для репетиции. Первый `submit A` возвращает `unknown`; второй сверяет ту же попытку, поэтому счётчик фактических отправок A остаётся равным единице. Здесь `complete` и `review` добавляют синтетические данные для своей роли; это не подтверждение реальной личности автора или проверяющего. Редактирование плана и переназначение в этом примере выполняются отдельно от конкурирующих запусков отправки.
 
