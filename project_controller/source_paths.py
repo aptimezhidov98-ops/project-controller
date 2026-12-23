@@ -24,6 +24,11 @@ def permitted_source_path(path: str) -> bool:
                for part in parts)
 
 
+def is_test_path(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return path.startswith("tests/") and name.startswith("test_") and name.endswith(".py")
+
+
 def permitted_manifest_path(path: str) -> bool:
     """Screen non-Python paths too, including conventional key and credential files."""
     if not permitted_source_path(path):

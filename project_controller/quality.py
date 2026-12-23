@@ -11,6 +11,7 @@ from typing import Literal, TypedDict
 from .import_rule import Rule, evaluate_import_rule
 from .local_file import LocalFileError, read_local_bytes
 from .quality_report import MAX_LABEL_CHARS as MAX_LABEL_CHARS
+from .quality_report import MAX_SOURCE_BYTES as MAX_SOURCE_BYTES
 from .quality_report import (
     QualityFinding,
     QualityIssue,
@@ -29,7 +30,6 @@ from .task_plan import (
 )
 
 MAX_POLICY_BYTES = 16 * 1024
-MAX_SOURCE_BYTES = 64 * 1024
 _OPTIONS = ("plan", "task", "input-revision", "policy", "label", "original", "candidate",
             "candidate-sha256")
 
@@ -224,7 +224,32 @@ def evaluate_quality_file(plan: dict[str, object], *, task_id: str, input_revisi
     return _report(rule, evidence, policy_sha, original_sha, original, candidate)
 
 
+def _property_test_command(argv: list[str]) -> int:
+    from .property_tests import PropertySelection, observe_properties, render_report
+
+    parser = _FileEvidenceParser("quality", "Observe property-test declarations without running the selected file.")
+    parser.add_argument("--property-tests", required=True, action="count")
+    for option in ("repository", "commit", "path"):
+        parser.add_argument("--" + option, required=True, action="append")
+    args = parser.parse_args(argv)
+    if args.property_tests != 1 or any(len(values) != 1 for values in (args.repository, args.commit, args.path)):
+        parser.error("ambiguous argument")
+    try:
+        selected = PropertySelection(args.repository[0], args.commit[0], args.path[0])
+    except ValueError:
+        parser.error("invalid selection")
+    try:
+        output, code = render_report(observe_properties(selected))
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(output)
+    return code
+
+
 def quality_command(argv):
+    if "--property-tests" in argv:
+        return _property_test_command(argv)
     args = _parse_file_args(argv, "quality", "Check one pinned Python import rule without executing source.",
                             optional_options=("display",))
     display = getattr(args, "display", None)
