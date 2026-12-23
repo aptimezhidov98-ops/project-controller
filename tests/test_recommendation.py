@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from project_controller.__main__ import main
-from project_controller.recommendation import recommend
+from project_controller.recommendation import ManualChoice, recommend
 
 
 def pair(model, effort, cost, available=True):
@@ -285,3 +285,109 @@ class RecommendationTests(unittest.TestCase):
         code, out, err = self.invoke(json.dumps(self.policy), "--help")
         self.assertEqual((code, err), (0, ""))
         self.assertIn("--all-budgets", out)
+
+    def checked_pair(self, policy, model, effort, *, spent="0", task="development", options=()):
+        code, out, err = self.invoke(json.dumps(policy), "--all-budgets", "--spent", spent,
+                                     "--check-pair", model, effort, *options, task=task)
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual((result["mode"], result["model"], result["effort"], result["execution_authorization"]),
+                         ("manual_pair_check", model, effort, "not_evaluated"))
+        return result
+
+    def manual_policy(self):
+        return {"budget": 3, "project_budget": {"budget": 6, "spent": 3},
+                "period_budget": {"budget": 10, "spent": 7},
+                "models": [pair("Basic", "medium", 1), pair("Pro", "high", 3)]}
+
+    def test_manual_check_retains_requested_noncheapest_pair_and_is_order_independent(self):
+        policy = self.manual_policy()
+        code, out, err = self.invoke(json.dumps(policy), "--all-budgets", "--spent", "0", task="development")
+        self.assertEqual((code, err, json.loads(out)["model"]), (0, "", "Basic"))
+        checked = self.checked_pair(policy, "Pro", "high")
+        self.assertEqual((checked["status"], checked["cost"], checked["effective_remaining_budget"]),
+                         ("within_policy", 3, 3))
+        policy["models"].reverse()
+        self.assertEqual(self.checked_pair(policy, "Pro", "high"), checked)
+        for binding in ("task", "project_budget", "period_budget"):
+            limited = self.manual_policy()
+            if binding != "task":
+                limited[binding]["spent"] += 1
+            with self.subTest(binding=binding):
+                result = self.checked_pair(limited, "Pro", "high", spent="1" if binding == "task" else "0")
+                self.assertEqual((result["status"], result["cost"], result["effective_remaining_budget"]),
+                                 ("outside_policy", 3, 2))
+
+    def test_manual_choice_requires_exact_available_pair_above_risk_floor(self):
+        policy = self.manual_policy()
+        policy["models"].extend([pair("Pro", "low", 1), pair("Basic", "high", 2, False)])
+        for model, effort, task, override, reason in (
+            ("Pro", "medium", "development", "low", "not listed"),
+            ("pro", "high", "development", "low", "not listed"),
+            ("Basic", "high", "development", "low", "unavailable"),
+            ("Basic", "medium", "high-risk", "low", "minimum effort"),
+            ("Basic", "medium", "routine", "high", "minimum effort"),
+        ):
+            with self.subTest(model=model, effort=effort, task=task, override=override):
+                result = self.checked_pair(policy, model, effort, task=task, options=("--minimum-effort", override))
+                self.assertEqual(result["status"], "outside_policy")
+                self.assertIn(reason, result["reason"].lower())
+                if reason == "not listed":
+                    self.assertIsNone(result["cost"])
+
+    def test_manual_zero_estimate_is_not_permission_when_spending_unknown_or_overspent(self):
+        for scope in ("task", "project_budget", "period_budget"):
+            for condition, expected in (("equal", "within_policy"), ("over", "outside_policy"),
+                                        ("unknown", "insufficient_data")):
+                policy = self.manual_policy()
+                policy["models"].append(pair("Free", "high", 0))
+                task_spent = "0"
+                if scope == "task":
+                    task_spent = {"equal": "3", "over": "4", "unknown": "unknown"}[condition]
+                else:
+                    limit = policy[scope]["budget"]
+                    policy[scope]["spent"] = {"equal": limit, "over": limit + 1, "unknown": None}[condition]
+                with self.subTest(scope=scope, condition=condition):
+                    result = self.checked_pair(policy, "Free", "high", spent=task_spent)
+                    self.assertEqual(result["status"], expected)
+                    self.assertEqual(result["effective_remaining_budget"], None if condition == "unknown" else 0)
+
+    def test_manual_cli_reports_non_authority_in_text_and_validates_whole_policy(self):
+        policy = self.manual_policy()
+        options = ("--all-budgets", "--spent", "0", "--check-pair", "Pro", "high")
+        code, out, err = self.invoke(json.dumps(policy), *options, "--format", "text")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Pro / high", out)
+        self.assertIn("within_policy", out)
+        self.assertIn("estimated cost 3, minimum effort low", out)
+        self.assertIn("Execution authorization: not evaluated", out)
+        self.assertIn("Effective remaining budget: 3.", out)
+        self.assertNotIn("Basic", out)
+        for malformed in (pair("Other", "low", True), pair("Other", "low", None),
+                          pair("Basic", "medium", 2), pair("Other", "low", 1, 1)):
+            with self.subTest(malformed=malformed):
+                bad = dict(policy, models=policy["models"] + [malformed])
+                code, out, err = self.invoke(json.dumps(bad), *options)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("project-controller:", err)
+        del policy["period_budget"]
+        self.assertEqual(self.invoke(json.dumps(policy), *options)[:2], (1, ""))
+
+    def test_invalid_manual_requests_never_read_policy(self):
+        selected = ("--check-pair", "Pro", "high")
+        full = ("--all-budgets", "--spent", "0")
+        for options in (selected, ("--spent", "0", *selected), ("--all-budgets", *selected),
+                        (*full, *selected, *selected), (*full, "--check-pair", "Pro"),
+                        (*full, "--check-pair", "Pro", "ultra"), (*full, "--check-pair", "", "low"),
+                        (*full, "--check-pair", " Pro", "high"), (*full, "--check-pair", "P\nro", "high"),
+                        (*full, "--check-p", "Pro", "high")):
+            with self.subTest(options=options), patch.object(Path, "read_text", side_effect=AssertionError):
+                self.assertEqual(self.invoke("not a policy", *options)[:2], (2, ""))
+
+    def test_manual_api_invalid_types_and_task_only_budget_do_not_give_a_positive_result(self):
+        for model, effort in ((None, "high"), (False, "medium"), ("Pro", []), ("Pro", True)):
+            with self.subTest(model=model, effort=effort), self.assertRaises(ValueError):
+                ManualChoice(model, effort)
+        for choice, all_budgets in ((ManualChoice("Pro", "high"), False), (("Pro", "high"), True)):
+            with self.subTest(choice=choice), self.assertRaises(ValueError):
+                recommend("routine", self.manual_policy(), spent=0, all_budgets=all_budgets, check_pair=choice)

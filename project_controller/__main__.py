@@ -29,7 +29,7 @@ from .json_input import unambiguous_loads
 from .next_action import next_action
 from .plan import plan_command
 from .quality import quality_command
-from .recommendation import EFFORT_ORDER, TASK_MINIMUM, recommend
+from .recommendation import EFFORT_ORDER, TASK_MINIMUM, ManualChoice, recommend
 from .resume import resume_command
 from .summary import summarize_runs
 from .symbol_source import symbol_source_command
@@ -54,7 +54,12 @@ def _reported_amount(value):
 
 def _recommendation_text(result):
     tracked = "spent" in result
-    if result["status"] == "manual":
+    if result.get("mode") == "manual_pair_check":
+        estimate = _reported_amount(result["cost"])
+        message = (f"Manual check: {result['model']} / {result['effort']}: {result['status']} "
+                   f"(estimated cost {estimate}, minimum effort {result['minimum_effort']}). "
+                   f"{result['reason']} Execution authorization: not evaluated.")
+    elif result["status"] == "manual":
         message = f"Manual selection (minimum effort {result['minimum_effort']}). {result['reason']}"
     else:
         label = "estimated cost" if tracked else "cost"
@@ -71,7 +76,19 @@ def _recommendation_text(result):
     return message
 
 
-def recommend_command(argv):
+def _manual_choice(parser: argparse.ArgumentParser, args: argparse.Namespace) -> ManualChoice | None:
+    requested = getattr(args, "check_pair", None)
+    if requested is None:
+        return None
+    if len(requested) != 1 or not args.all_budgets:
+        parser.error("--check-pair must be specified once with --all-budgets and --spent")
+    try:
+        return ManualChoice(*requested[0])
+    except ValueError as error:
+        parser.error(str(error))
+
+
+def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="project_controller recommend", description="Suggest a model from a local policy."
     )
@@ -87,22 +104,30 @@ def recommend_command(argv):
     if any(arg in ("-h", "--help", "--all-budgets") or arg.startswith("--all-budgets=") for arg in argv):
         parser.add_argument("--all-budgets", action="count", default=0,
                             help="also check project and period budgets (requires --spent)")
+    if any(arg == "--check-pair" or arg.startswith("--check-pair=") for arg in argv):
+        parser.add_argument("--check-pair", nargs=2, action="append", metavar=("MODEL", "EFFORT"),
+                            help="check this exact pair against the local policy and all three balances")
+    parser.set_defaults(all_budgets=0, spent=None)
     args = parser.parse_args(argv)
-    spent = getattr(args, "spent", None)
-    all_budgets = getattr(args, "all_budgets", 0)
-    if spent is not None and len(spent) != 1:
+    if args.spent is not None and len(args.spent) != 1:
         parser.error("--spent may be given only once")
-    if all_budgets > 1:
+    if args.all_budgets > 1:
         parser.error("--all-budgets may be given only once")
-    if all_budgets and spent is None:
+    if args.all_budgets and args.spent is None:
         parser.error("--all-budgets requires --spent")
+    args.choice = _manual_choice(parser, args)
+    return args
+
+
+def recommend_command(argv):
+    args = _recommend_arguments(argv)
     try:
         policy = unambiguous_loads(args.policy.read_text(encoding="utf-8-sig"), reject_constants=True)
-        if spent is None:
+        if args.spent is None:
             result = recommend(args.task, policy, args.minimum_effort)
         else:
-            result = recommend(args.task, policy, args.minimum_effort, spent=spent[0],
-                               all_budgets=bool(all_budgets))
+            result = recommend(args.task, policy, args.minimum_effort, spent=args.spent[0],
+                               all_budgets=bool(args.all_budgets), check_pair=args.choice)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
