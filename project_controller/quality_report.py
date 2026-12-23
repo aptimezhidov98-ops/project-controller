@@ -88,7 +88,8 @@ def _known_finding(finding: QualityFinding) -> bool:
             and (finding["seen_in_original"] is None or type(finding["seen_in_original"]) is bool))
 
 
-def _known_report(report: QualityReport) -> bool:
+def is_supported_quality_report(report: QualityReport) -> bool:
+    """Whether a local observation matches the supported v1 presentation schema."""
     return (_known_header(report) and type(report["issues"]) is list and all(map(_known_issue, report["issues"]))
             and type(report["findings"]) is list and all(map(_known_finding, report["findings"])))
 
@@ -114,7 +115,7 @@ def _utf8(value: object, newline: str) -> bytes:
 
 def quality_display_bytes(report: QualityReport, mode: Literal["full", "grouped", "compare"], newline: str) -> bytes:
     """Format one internal observation; byte counts exclude the comparison's own metadata."""
-    if not _known_report(report):
+    if not is_supported_quality_report(report):
         raise UnsupportedQualityDisplay
     if mode == "full":
         return _utf8(report, newline)

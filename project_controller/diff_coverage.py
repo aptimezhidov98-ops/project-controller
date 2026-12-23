@@ -21,12 +21,19 @@ from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
 from .diff_module_calls import compare_module_calls
 from .diff_test_loss import compare_tests, is_test_path
+from .finding_locations import (
+    FindingLocations,
+    no_locations,
+    observed_locations,
+    selectable_file,
+)
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
 from .indirect_imports import ImportAssessment, assess_indirect_imports
 from .manifest_pages import PageRequest, manifest_page_report, parse_page
 from .python_function_inventory import read_function_diffs
 from .quality import MAX_SOURCE_BYTES, preparation_rule
+from .quality_report import QualityReport
 from .repair_draft import (
     PREVIOUS_REPAIR_OPTIONS,
     PreviousRepair,
@@ -94,7 +101,7 @@ def _blob_sha(repository: LocalGit, oid: str) -> str:
 class ScopedCheck:
     proof: ScopedProof
     evidence: FileGateEvidence
-    quality: dict[str, object]
+    quality: QualityReport
     review_status: str
     verdict: str
 
@@ -190,36 +197,69 @@ def _follow_checked_path(repository: LocalGit, change: ChangedPath, checked: Sco
         row["reason"] = "indirect_import_unverified"
 
 
+@dataclass(frozen=True)
+class _AssessmentOptions:
+    plan_pin: str | None
+    follow_imports: bool
+    previous: PreviousRepair | None
+    selected_file: str | None
+
+
+def _assess_checked_path(repository: LocalGit, change: ChangedPath, checked: ScopedCheck, row: ChangeReport,
+                         current_repair: RepairReport | None, plan_pin: str, follow: bool) -> RepairReport | None:
+    if checked.verdict == "blocked":
+        _attach_direct_finding(row, checked)
+        if current_repair is None:
+            proposed = checked.repair(plan_pin)
+            if proposed["status"] == "prepared":
+                return proposed
+    elif follow:
+        _follow_checked_path(repository, change, checked, row)
+    return current_repair
+
+
+def _selected_locations(row: ChangeReport, checked: ScopedCheck | None, plan_pin: str) -> FindingLocations:
+    if checked is None:
+        if row["reason"] == "change_outside_single_file_gate":
+            return no_locations(row["path"], "not_applicable", "unsupported_change")
+        return no_locations(row["path"], "unavailable", "no_current_file_evidence")
+    evidence = checked.evidence
+    return observed_locations(row["path"], checked.quality, reason=row["reason"], revision=evidence.input_revision,
+                              candidate=evidence.candidate_sha256, tree=evidence.tree, plan_pin=plan_pin)
+
+
 def _report_paths(
     repository: LocalGit, changes: list[ChangedPath], tree: str,
-    proofs: dict[str, list[ScopedProof]], *, assessment_pin: str | None, follow_imports: bool,
-    previous: PreviousRepair | None = None,
-) -> tuple[list[ChangeReport], dict[str, object] | None, int]:
+    proofs: dict[str, list[ScopedProof]], options: _AssessmentOptions,
+) -> tuple[list[ChangeReport], dict[str, object] | None, int, FindingLocations | None]:
     rows: list[ChangeReport] = []
     repair: RepairReport | None = None
-    assessing = assessment_pin is not None
+    locations = (no_locations(options.selected_file, "not_applicable", "not_in_change_inventory")
+                 if options.selected_file is not None else None)
+    assessing = options.plan_pin is not None
     for change in changes:
         reason, checked = _check_path(repository, change, tree, proofs.get(change.path, []), assessing=assessing)
         row = _change_row(change, reason, assessing=assessing)
         rows.append(row)
-        if assessment_pin is None or checked is None:
-            continue
-        if checked.verdict == "blocked":
-            _attach_direct_finding(row, checked)
-            if repair is None:
-                proposed = checked.repair(assessment_pin)
-                if proposed["status"] == "prepared":
-                    repair = proposed
-        elif follow_imports:
-            _follow_checked_path(repository, change, checked, row)
+        if options.plan_pin is not None:
+            if checked is not None:
+                repair = _assess_checked_path(repository, change, checked, row, repair,
+                                              options.plan_pin, options.follow_imports)
+            if change.path == options.selected_file:
+                locations = _selected_locations(row, checked, options.plan_pin)
     if not assessing:
-        return rows, None, 0
+        return rows, None, 0, None
     summary, code = _summarize_changes(rows, repair)
-    if previous is not None:
-        summary["repair_progress"] = compare_pinned_repair(repair, previous)
-    if follow_imports:
+    if options.previous is not None:
+        summary["repair_progress"] = compare_pinned_repair(repair, options.previous)
+    if options.follow_imports:
         summary["indirect_import_scope"] = "same_top_level_package_static"
-    return rows, summary, code
+    return rows, summary, code, locations
+
+
+class _FindingParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("Use one safe Python file label with --finding-locations and --assess-change.")
 
 
 class _ManifestParser(argparse.ArgumentParser):
@@ -230,6 +270,8 @@ class _ManifestParser(argparse.ArgumentParser):
 def _parser(argv: list[str]) -> argparse.ArgumentParser:
     supplied = {arg.partition("=")[0] for arg in argv}
     parser_type = _ManifestParser if {"--with-source-manifest", "--manifest-page"} & supplied else argparse.ArgumentParser
+    if "--finding-locations" in supplied:
+        parser_type = _FindingParser
     parser = parser_type(prog="project_controller diff-coverage", allow_abbrev=False,
                          description="List coverage of exact local Git changes without acceptance.")
     for name in ("repository", "base", "result"):
@@ -237,12 +279,7 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     value_options = _EVIDENCE_FLAGS + tuple(name for name in PREVIOUS_REPAIR_OPTIONS if "--" + name in supplied)
     for flag in value_options:
         parser.add_argument("--" + flag, action="append")
-    if "--assess-change" in supplied:
-        parser.add_argument("--assess-change", action="count", default=0,
-                            help="report whole-change coverage and an optional manual correction")
-    if "--follow-local-imports" in supplied:
-        parser.add_argument("--follow-local-imports", action="count", default=0,
-                            help="trace literal imports in the same pinned local Python package")
+    _add_assessment_options(parser, supplied)
     if "--format" in supplied:
         parser.add_argument("--format", action="append", choices=("context",),
                             help="show a short local Git change context, without other reports")
@@ -255,6 +292,18 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
         if flag in supplied:
             parser.add_argument(flag, action="count", default=0, help=help_text)
     return parser
+
+
+def _add_assessment_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    if "--assess-change" in supplied:
+        parser.add_argument("--assess-change", action="count", default=0,
+                            help="report whole-change coverage and an optional manual correction")
+    if "--follow-local-imports" in supplied:
+        parser.add_argument("--follow-local-imports", action="count", default=0,
+                            help="trace literal imports in the same pinned local Python package")
+    if "--finding-locations" in supplied:
+        parser.add_argument("--finding-locations", action="append", metavar="PYTHON_LABEL",
+                            help="show direct candidate lines for one assessed Python file")
 
 
 def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
@@ -331,7 +380,7 @@ def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, 
 
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], bool, bool, set[str], _ContextOptions, PreviousRepair | None]:
+) -> tuple[str, str, str, list[str], _AssessmentOptions, set[str], _ContextOptions]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -355,7 +404,18 @@ def _arguments(
         parser.error("Use --with-direct-imports once with --format context.")
     previous = _previous_flags(args, parser, assess)
     context = _context_options(args, parser, context=enabled, imports=bool(imports))
-    return args.repository[0], base, result, evidence, assess, follow, advisories, context, previous
+    selected = _location_option(args, parser, assess)
+    assessment = _AssessmentOptions(evidence[1] if assess else None, follow, previous, selected)
+    return args.repository[0], base, result, evidence, assessment, advisories, context
+
+
+def _location_option(args: argparse.Namespace, parser: argparse.ArgumentParser, assess: bool) -> str | None:
+    labels = getattr(args, "finding_locations", None)
+    if labels is None:
+        return None
+    if not assess or len(labels) != 1 or not selectable_file(labels[0]):
+        parser.error("Use --finding-locations once with a safe Python label and --assess-change.")
+    return labels[0]
 
 
 def _direct_read_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -434,8 +494,7 @@ def _context_action(path: str, base: str, result: str, options: _ContextOptions)
 
 
 def diff_coverage_command(argv: list[str]) -> int:
-    path, base, result, evidence, assess, follow, advisories, context, previous = _arguments(
-        _parser(argv), argv)
+    path, base, result, evidence, options, advisories, context = _arguments(_parser(argv), argv)
     try:
         special = _context_action(path, base, result, context)
         if special is not None:
@@ -447,19 +506,13 @@ def diff_coverage_command(argv: list[str]) -> int:
             print(_context_report(repository, ContextPins(base, base_tree, result, result_tree), changes, context))
             return 0
         proofs = _proofs(*evidence) if evidence else {}
-        rows, assessment, code = _report_paths(repository, changes, result_tree, proofs,
-                                                assessment_pin=evidence[1] if assess else None, follow_imports=follow, previous=previous)
+        rows, assessment, code, locations = _report_paths(repository, changes, result_tree, proofs, options)
         report = {"schema_version": 1, "base_commit": base, "result_commit": result,
                   "base_tree": base_tree, "result_tree": result_tree, "changes": rows,
                   "acceptance": "not_evaluated", "authorization": "not_evaluated"}
         if assessment is not None:
             report["assessment"] = assessment
-        encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
-        if len(encoded) + 1 > _MAX_REPORT_BYTES:
-            raise InventoryError("Local coverage report exceeds its output limit.")
-        if advisories:
-            _attach_advisory(report, repository, changes, advisories)
-            encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
+        encoded = _render_inventory(report, repository, changes, advisories, locations)
     except InventoryError as error:
         diagnostic = "Source manifest inventory unavailable." if context.manifest else str(error)
         print(f"project-controller: {diagnostic}", file=sys.stderr)
@@ -472,6 +525,22 @@ def diff_coverage_command(argv: list[str]) -> int:
         return 130
     print(encoded)
     return code
+
+
+def _render_inventory(report: dict[str, object], repository: LocalGit, changes: list[ChangedPath],
+                      advisories: set[str], locations: FindingLocations | None) -> str:
+    # Preserve the original inventory limit and verdict. The opt-in location
+    # block is bounded separately by its fixed fields and maximum of 64 lines.
+    encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
+    if len(encoded) + 1 > _MAX_REPORT_BYTES:
+        raise InventoryError("Local coverage report exceeds its output limit.")
+    if not advisories and locations is None:
+        return encoded
+    if locations is not None:
+        report["finding_locations"] = locations
+    if advisories:
+        _attach_advisory(report, repository, changes, advisories)
+    return json.dumps(report, ensure_ascii=True, separators=(",", ":"))
 
 
 def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: list[ChangedPath],
