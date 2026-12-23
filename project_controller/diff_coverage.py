@@ -19,7 +19,7 @@ from .context_read_comparison import (
 )
 from .diff_complexity import compare_complexity
 from .diff_duplicates import compare_duplicates
-from .diff_module_calls import compare_module_calls
+from .diff_module_calls import compare_default_calls, compare_module_calls
 from .diff_test_loss import compare_tests, is_test_path
 from .finding_locations import (
     FindingLocations,
@@ -49,6 +49,7 @@ _EVIDENCE_FLAGS = ("reviewed-plan", "reviewed-plan-sha256", "required-quality", 
 _ADVISORY_FLAGS = {
     "compare-complexity": "report advisory Python function branch counts across both commits",
     "compare-duplicates": "report new exact function-body repeats in the changed Python files",
+    "compare-default-calls": "report newly present direct calls in defaults of module-level Python functions",
     "compare-module-calls": "report newly present standalone Python module-body calls",
     "compare-tests": "report removed conventional Python test definitions at their old locations",
 }
@@ -560,3 +561,5 @@ def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: l
         report["test_comparison"] = compare_tests([file for file in files if file.path in paths])
     if "compare-module-calls" in advisories:
         report["module_calls"] = compare_module_calls(repository, changes)
+    if "compare-default-calls" in advisories:
+        report["default_calls"] = compare_default_calls(repository, changes)
