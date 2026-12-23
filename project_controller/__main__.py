@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from .activity import activity_command
+from .added_python import observe_added_python_command
 from .claim import claim_command
 from .coverage import branch_coverage
 from .diagnostics import diagnose_failures
@@ -236,6 +237,7 @@ _LOCAL_COMMANDS = {
     "draft": draft_command,
     "gate": gate_command,
     "journal": journal_command,
+    "observe-added-python": observe_added_python_command,
     "plan": plan_command,
     "quality": quality_command,
     "recommend": recommend_command,

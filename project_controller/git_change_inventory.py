@@ -217,17 +217,25 @@ class LocalGit:
         output = self._read(("ls-tree", "-z", "--full-tree", tree, "--", *paths), 1024)
         return _one_python_blob(output, paths)
 
-    def regular_blob_at(self, tree: str, path: str) -> str:
-        """Resolve one literal, regular tracked file within the exact tree."""
+    def _literal_entry(self, tree: str, path: str) -> bytes:
         if (not exact_oid(tree) or not path.isprintable()
                 or len(path.encode("utf-8")) > _MAX_PATH_BYTES
                 or any(part in {"", ".", ".."} for part in path.split("/"))):
             raise InventoryError("Invalid local tree path.")
-        output = self._read(("ls-tree", "-z", "--full-tree", tree, "--", ":(literal)" + path), 2048)
-        row, separator, extra = output.partition(b"\0")
+        return self._read(("ls-tree", "-z", "--full-tree", tree, "--", ":(literal)" + path), 2048)
+
+    def path_absent(self, tree: str, path: str) -> bool:
+        """Only a successful empty literal query proves absence; errors propagate."""
+        return self._literal_entry(tree, path) == b""
+
+    def regular_blob_at(self, tree: str, path: str, *, expected_mode: str | None = None) -> str:
+        """Resolve one literal regular file, optionally cross-checking its raw diff mode."""
+        row, separator, extra = self._literal_entry(tree, path).partition(b"\0")
         if not separator or extra:
             raise InventoryError("Expected one exact tracked file.")
         file = _tree_python_file(row)
+        if expected_mode is not None and row.partition(b" ")[0].decode("ascii") != expected_mode:
+            raise InventoryError("Local tree mode differs from the changed entry.")
         if file.path != path or file.blob is None:
             raise InventoryError("Expected a regular tracked file.")
         return file.blob
