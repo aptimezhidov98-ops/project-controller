@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import TypedDict
 
 from .admission import read_quality_manifest
+from .advisory_comparison import compare_advisory_parse_reuse
+from .advisory_syntax import AdvisorySyntax
 from .change_context import render_change_context
 from .composed_file_checks import compose_command
 from .context_focus import (
@@ -25,10 +27,12 @@ from .context_read_comparison import (
     compare_context_parse_reuse,
     compare_direct_import_reads,
 )
-from .diff_complexity import compare_complexity
-from .diff_duplicates import compare_duplicates
-from .diff_module_calls import compare_default_calls, compare_module_calls
-from .diff_test_loss import compare_tests, is_test_path
+from .diff_advisories import (
+    AdvisoryOptions,
+    add_advisory_options,
+    advisory_blocks,
+    advisory_options,
+)
 from .finding_locations import (
     FindingLocations,
     no_locations,
@@ -38,7 +42,6 @@ from .finding_locations import (
 from .git_change_inventory import ChangedPath, InventoryError, LocalGit, exact_oid
 from .indirect_imports import ImportAssessment, assess_indirect_imports
 from .manifest_pages import PageRequest, manifest_page_report, parse_page
-from .python_function_inventory import read_function_diffs
 from .quality import preparation_rule
 from .repair_draft import (
     PREVIOUS_REPAIR_OPTIONS,
@@ -52,13 +55,6 @@ from .task_plan import inspect_plan, is_input_revision, read_snapshot
 
 _MAX_REPORT_BYTES = 192 * 1024
 _EVIDENCE_FLAGS = ("reviewed-plan", "reviewed-plan-sha256", "required-quality", "required-quality-sha256")
-_ADVISORY_FLAGS = {
-    "compare-complexity": "report advisory Python function branch counts across both commits",
-    "compare-duplicates": "report new exact function-body repeats in the changed Python files",
-    "compare-default-calls": "report newly present direct calls in defaults of module-level Python functions",
-    "compare-module-calls": "report newly present standalone Python module-body calls",
-    "compare-tests": "report removed conventional Python test definitions at their old locations",
-}
 
 
 class FindingSummary(TypedDict):
@@ -247,10 +243,7 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
         parser.add_argument("--with-direct-imports", action="count", default=0,
                             help="include bounded literal Python import hints in context")
     _add_direct_read_options(parser, supplied)
-    for name, help_text in _ADVISORY_FLAGS.items():
-        flag = "--" + name
-        if flag in supplied:
-            parser.add_argument(flag, action="count", default=0, help=help_text)
+    add_advisory_options(parser, supplied)
     return parser
 
 
@@ -341,7 +334,7 @@ def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, 
 
 def _arguments(
     parser: argparse.ArgumentParser, argv: list[str],
-) -> tuple[str, str, str, list[str], _AssessmentOptions, set[str], _ContextOptions]:
+) -> tuple[str, str, str, list[str], _AssessmentOptions, AdvisoryOptions, _ContextOptions]:
     args = parser.parse_args(argv)
     required: list[list[str]] = [args.repository, args.base, args.result]
     optional = [getattr(args, key.replace("-", "_")) for key in _EVIDENCE_FLAGS]
@@ -358,8 +351,8 @@ def _arguments(
         if not is_input_revision(evidence[1]) or not is_input_revision(evidence[3]):
             parser.error("Provide exact evidence SHA-256 pins.")
     assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
-    advisories = _advisory_flags(args, parser)
-    enabled = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories))
+    advisories = advisory_options(args, parser)
+    enabled = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories.flags))
     imports = getattr(args, "with_direct_imports", 0)
     if imports and (not enabled or imports != 1):
         parser.error("Use --with-direct-imports once with --format context.")
@@ -410,17 +403,6 @@ def _context_format(args: argparse.Namespace, parser: argparse.ArgumentParser, *
     return True
 
 
-def _advisory_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> set[str]:
-    selected: set[str] = set()
-    for name in _ADVISORY_FLAGS:
-        count = getattr(args, name.replace("-", "_"), 0)
-        if count > 1:
-            parser.error(f"Provide --{name} at most once.")
-        if count:
-            selected.add(name)
-    return selected
-
-
 def _assessment_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                       has_evidence: bool) -> tuple[bool, bool]:
     assess: int = getattr(args, "assess_change", 0)
@@ -465,6 +447,8 @@ def diff_coverage_command(argv: list[str]) -> int:
 def _inventory_command(argv: list[str]) -> int:
     path, base, result, evidence, options, advisories, context = _arguments(_parser(argv), argv)
     try:
+        if advisories.compare:
+            return compare_advisory_parse_reuse(path, base, result, advisories.flags)
         special = _context_action(path, base, result, context)
         if special is not None:
             return special
@@ -498,37 +482,17 @@ def _inventory_command(argv: list[str]) -> int:
 
 
 def _render_inventory(report: dict[str, object], repository: LocalGit, changes: list[ChangedPath],
-                      advisories: set[str], locations: FindingLocations | None) -> str:
+                      advisories: AdvisoryOptions, locations: FindingLocations | None) -> str:
     # Preserve the original inventory limit and verdict. The opt-in location
     # block is bounded separately by its fixed fields and maximum of 64 lines.
     encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
     if len(encoded) + 1 > _MAX_REPORT_BYTES:
         raise InventoryError("Local coverage report exceeds its output limit.")
-    if not advisories and locations is None:
+    if not advisories.flags and locations is None:
         return encoded
     if locations is not None:
         report["finding_locations"] = locations
-    if advisories:
-        _attach_advisory(report, repository, changes, advisories)
+    if advisories.flags:
+        syntax = AdvisorySyntax(repository, "on") if advisories.mode == "on" else None
+        report.update(advisory_blocks(repository, changes, advisories.flags, syntax))
     return json.dumps(report, ensure_ascii=True, separators=(",", ":"))
-
-
-def _attach_advisory(report: dict[str, object], repository: LocalGit, changes: list[ChangedPath],
-                     advisories: set[str]) -> None:
-    complexity = "compare-complexity" in advisories
-    duplicates = "compare-duplicates" in advisories
-    test_changes = [change for change in changes if change.status != "added" and is_test_path(change.path)]
-    selected = changes if complexity or duplicates else test_changes
-    functions_requested = complexity or duplicates or "compare-tests" in advisories
-    files = read_function_diffs(repository, selected, with_body=duplicates) if functions_requested else []
-    if complexity:
-        report["complexity"] = compare_complexity(files)
-    if duplicates:
-        report["duplication"] = compare_duplicates(files)
-    if "compare-tests" in advisories:
-        paths = {change.path for change in test_changes}
-        report["test_comparison"] = compare_tests([file for file in files if file.path in paths])
-    if "compare-module-calls" in advisories:
-        report["module_calls"] = compare_module_calls(repository, changes)
-    if "compare-default-calls" in advisories:
-        report["default_calls"] = compare_default_calls(repository, changes)

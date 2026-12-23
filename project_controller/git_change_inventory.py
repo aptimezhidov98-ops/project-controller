@@ -19,7 +19,7 @@ from .local_file import validate_local_path
 MAX_CHANGES = 256
 _OUTPUT_BYTES = 192 * 1024
 _TIMEOUT_SECONDS = 8
-_TOTAL_SECONDS = 25
+COMPARISON_SECONDS = 25
 _MAX_PATH_BYTES = 512
 _MODES = {"000000", "100644", "100755", "120000", "160000"}
 _ZERO = "0" * 40
@@ -145,7 +145,7 @@ class LocalGit:
             self.executable = _find_git(self.root)
         except RuntimeError as error:
             raise InventoryError("Cannot resolve the selected local repository.") from error
-        self.deadline = monotonic() + _TOTAL_SECONDS
+        self.deadline = monotonic() + COMPARISON_SECONDS
         self.metadata_root: Path | None = None
         self._check_root(identify_root=identify_root)
 

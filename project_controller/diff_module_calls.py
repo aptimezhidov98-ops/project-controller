@@ -8,9 +8,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
+from .advisory_syntax import AdvisorySyntax, read_syntax
 from .git_change_inventory import ChangedPath, LocalGit
-from .python_imports import parse_python_source
-from .quality import MAX_SOURCE_BYTES
+from .python_imports import MAX_TOKENS
 
 _MAX_REPORT_BYTES = 32 * 1024
 _REGULAR = {"100644", "100755"}
@@ -70,9 +70,9 @@ def _default_calls(tree: ast.Module) -> tuple[list[_Occurrence], str | None]:
     return found, None
 
 
-def _read_calls(repository: LocalGit, oid: str, site: _Site) -> tuple[list[_Occurrence], str | None]:
+def _read_calls(repository: LocalGit, oid: str, site: _Site, advisory: AdvisorySyntax | None) -> tuple[list[_Occurrence], str | None]:
     try:
-        tree, issues = parse_python_source(repository.blob(oid, MAX_SOURCE_BYTES))
+        _, tree, issues = read_syntax(repository, oid, max_tokens=MAX_TOKENS, advisory=advisory)
         if tree is None:
             return [], min(issues, default="source_unavailable")
         if site == "default":
@@ -99,12 +99,12 @@ def _extra_calls(before: list[_Occurrence], after: list[_Occurrence], path: str)
 
 
 def _compare_file(repository: LocalGit, change: ChangedPath,
-                  site: _Site) -> tuple[list[CallLocation], list[UnverifiedFile]]:
+                  site: _Site, advisory: AdvisorySyntax | None) -> tuple[list[CallLocation], list[UnverifiedFile]]:
     added = change.status == "added"
     if change.result_mode not in _REGULAR or (not added and change.base_mode not in _REGULAR):
         return [], [{"file": change.path, "side": "both", "reason": "unsupported_file_change"}]
-    before, before_issue = ([], None) if added else _read_calls(repository, change.base_blob, site)
-    after, after_issue = _read_calls(repository, change.result_blob, site)
+    before, before_issue = ([], None) if added else _read_calls(repository, change.base_blob, site, advisory)
+    after, after_issue = _read_calls(repository, change.result_blob, site, advisory)
     issues: list[UnverifiedFile] = [
         {"file": change.path, "side": side, "reason": issue}
         for side, issue in (("before", before_issue), ("after", after_issue)) if issue is not None
@@ -112,12 +112,12 @@ def _compare_file(repository: LocalGit, change: ChangedPath,
     return ([] if issues else _extra_calls(before, after, change.path)), issues
 
 
-def _compare(repository: LocalGit, changes: list[ChangedPath], site: _Site) -> dict[str, object]:
+def _compare(repository: LocalGit, changes: list[ChangedPath], site: _Site, advisory: AdvisorySyntax | None) -> dict[str, object]:
     candidates = [change for change in changes if change.status != "deleted" and change.path.endswith(".py")]
     added: list[CallLocation] = []
     issues: list[UnverifiedFile] = []
     for change in sorted(candidates, key=lambda value: value.path):
-        findings, unverified = _compare_file(repository, change, site)
+        findings, unverified = _compare_file(repository, change, site, advisory)
         added.extend(findings)
         issues.extend(unverified)
     result: dict[str, object] = {
@@ -134,11 +134,13 @@ def _compare(repository: LocalGit, changes: list[ChangedPath], site: _Site) -> d
     return result
 
 
-def compare_module_calls(repository: LocalGit, changes: list[ChangedPath]) -> dict[str, object]:
+def compare_module_calls(repository: LocalGit, changes: list[ChangedPath], *,
+                         advisory: AdvisorySyntax | None = None) -> dict[str, object]:
     """Compare standalone module-body calls, without inferring runtime behavior or moves."""
-    return _compare(repository, changes, "module_body")
+    return _compare(repository, changes, "module_body", advisory)
 
 
-def compare_default_calls(repository: LocalGit, changes: list[ChangedPath]) -> dict[str, object]:
+def compare_default_calls(repository: LocalGit, changes: list[ChangedPath], *,
+                         advisory: AdvisorySyntax | None = None) -> dict[str, object]:
     """Compare direct default calls by path, definition name, parameter name, role and syntax."""
-    return _compare(repository, changes, "default")
+    return _compare(repository, changes, "default", advisory)
