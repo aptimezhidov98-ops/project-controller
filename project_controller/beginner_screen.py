@@ -35,6 +35,26 @@ _UNCONFIRMED = CheckView(
 )
 
 
+def _about_text(version: tuple[int, int, int, str, int], frozen: object) -> str:
+    """Describe only this process, without inferring the release, installer or archive."""
+    major, minor, micro, level, serial = version
+    suffix = "" if level == "final" else {"alpha": "a", "beta": "b", "candidate": "rc"}[level] + str(serial)
+    if frozen is True:
+        launch = "Запуск: упакованное приложение."
+    elif frozen is False:
+        launch = "Запуск: через Python (упаковка не заявлена)."
+    else:
+        launch = "Способ запуска не определён."
+    return (f"Версия {_PRODUCT}: сборка не сообщает.\n"
+            f"Python: {major}.{minor}.{micro}{suffix}\n{launch}")
+
+
+def _show_about(root: tkinter.Tk) -> None:
+    from tkinter import messagebox
+
+    messagebox.showinfo("О программе", _about_text(sys.version_info, getattr(sys, "frozen", False)), parent=root)
+
+
 def link_from_clipboard(read_text):
     """Read once on explicit paste, then use the same local link validation."""
     text = read_text()
@@ -224,6 +244,9 @@ def _build_window(
     if codex_opener is not None:
         probe = ttk.Button(frame, text="Проверить связь с Codex", command=partial(codex_opener, root))
         probe.grid(row=10, column=0, sticky="w", pady=(8, 0))
+    ttk.Button(root, text="О программе", takefocus=True, command=partial(_show_about, root)).grid(
+        row=1, column=0, sticky="e", padx=12, pady=(0, 6),
+    )
     return _Window(root, notebook, workspace, projects, link, entry, paste_button, button, title, message, details_button, details, sign_in)
 
 
