@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
-from .git_change_inventory import LocalGit, exact_oid
+from .git_change_inventory import LocalGit, exact_oid, git_blob_digest
 from .handoff import looks_sensitive
 from .local_file import validate_local_path
 from .python_function_inventory import definition_locations
@@ -147,8 +147,7 @@ def _observe(request: SymbolRequest) -> SymbolReport:
         # selecting a physical slice. The tree and commit still come from Git.
         if len(data) > MAX_SOURCE_BYTES:
             return _unavailable("file_limit")
-        framed = f"blob {len(data)}\0".encode("ascii") + data
-        if hashlib.sha1(framed, usedforsecurity=False).hexdigest() != blob:
+        if git_blob_digest(data).hex() != blob:
             return _unavailable("blob_identity_mismatch")
         selected = _extract(data, request)
         source = selected.data.decode("utf-8")  # Keep a first-line BOM in the exact bytes.
