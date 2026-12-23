@@ -36,13 +36,15 @@ class DiffAssessmentTests(unittest.TestCase):
                 sha(payload), "--required-quality", self.repo.root / "evidence/manifest.json",
                 "--required-quality-sha256", sha(manifest))
 
-    def evidence(self, result, label, candidate, *, approved=True):
+    def evidence(self, result, label, candidate, *, approved=True, commit_pair=None):
         fixture = gate.GateLocalTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         fixture.fixture(candidate, scope=[label])
         task = copy.deepcopy(fixture.task)
         task["id"] = {FILE: TASK, SECOND: "second-review", THIRD: "third-review"}[label]
+        if commit_pair is not None:
+            task["inputs"].update(review_base_commit=commit_pair[0], review_result_commit=commit_pair[1])
         task.pop("result")
         task.pop("review")
         row, = inspect_plan({"schema_version": 1, "project": "demo", "tasks": [task]})["tasks"]

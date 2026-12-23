@@ -10,7 +10,7 @@ import test_diff_assessment as assessment
 import test_gate_local as gate
 from test_quality_python import FILE, run_cli, sha
 
-from project_controller import diff_coverage
+from project_controller import diff_coverage, scoped_file_check
 from project_controller.git_change_inventory import LocalGit
 
 SECOND, THIRD = assessment.SECOND, assessment.THIRD
@@ -119,7 +119,7 @@ class FindingLocationTests(unittest.TestCase):
         flags = self.s.pin(self.s.evidence(result, SECOND, gate.FORBIDDEN))
         args = ("diff-coverage", "--repository", self.s.repo.root, "--base", self.s.base, "--result", result,
                 "--assess-change", *flags)
-        original_blob, original_gate = LocalGit.blob, diff_coverage.evaluate_file_gate
+        original_blob, original_gate = LocalGit.blob, scoped_file_check.evaluate_file_gate
         def observed_gate(*args):
             quality, review, verdict = original_gate(*args)
             # Controlled observation at the internal producer boundary. Preserve
@@ -132,7 +132,7 @@ class FindingLocationTests(unittest.TestCase):
         gate_calls = []
         for extra in ((), ("--finding-locations", SECOND)):
             with patch.object(LocalGit, "blob", autospec=True, side_effect=original_blob) as blob, patch.object(
-                diff_coverage, "evaluate_file_gate", side_effect=observed_gate
+                scoped_file_check, "evaluate_file_gate", side_effect=observed_gate
             ) as check:
                 code, out, err = run_cli(*args, *extra)
                 self.assertEqual((code, err), (3, ""))

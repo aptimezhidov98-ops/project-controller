@@ -36,6 +36,11 @@ _CHECK_FIELDS = {"label", "policy", "original", "candidate"}
 def read_quality_manifest(path: str, expected: str, project: str) -> dict[str, CheckFiles | None]:
     """Read the exact reviewed manifest shared by local quality checks."""
     raw = read_local_bytes(path, MAX_BYTES, expected_sha256=expected)
+    return decode_quality_manifest(raw, project)
+
+
+def decode_quality_manifest(raw: bytes, project: str) -> dict[str, CheckFiles | None]:
+    """Validate a previously bounded and pinned observation without re-reading it."""
     document = decode_local_json(raw, max_depth=MAX_DEPTH)
     if (not isinstance(document, dict) or set(document) != {"schema_version", "project", "tasks"}
             or type(document["schema_version"]) is not int or document["schema_version"] != 1
