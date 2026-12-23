@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 
 from .context_imports import (
@@ -11,6 +11,7 @@ from .context_imports import (
     ReadMode,
     locate_context_imports,
 )
+from .context_parse_reuse import ContextParseReuse, ParseMode, ParseStats
 from .diff_complexity import ComplexityFile, FunctionChange, compare_function_file
 from .diff_test_loss import is_test_path
 from .git_change_inventory import ChangedPath, LocalGit
@@ -151,6 +152,7 @@ class ContextObservation:
     scan: ContextImports | None
     brief: str
     changed_unverified: int
+    parse_stats: ParseStats | None = field(default=None, compare=False)
 
     @property
     def incomplete(self) -> bool:
@@ -159,9 +161,11 @@ class ContextObservation:
 
 def observe_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
                            import_tree: str | None = None, mode: ReadMode = "auto",
-                           static_calls: bool = False) -> ContextObservation:
+                           static_calls: bool = False, parse_mode: ParseMode | None = None) -> ContextObservation:
     """List file changes and bounded Python definitions without printing or running source."""
-    inventory = read_function_diffs(repository, changes, with_body=False, max_tokens=_MAX_SOURCE_TOKENS)
+    reuse = (ContextParseReuse(import_tree, parse_mode, repository.deadline)
+             if parse_mode is not None and import_tree is not None else None)
+    inventory = read_function_diffs(repository, changes, with_body=False, max_tokens=_MAX_SOURCE_TOKENS, reuse=reuse)
     files = {file.path: compare_function_file(file) for file in inventory}
     unverified = sum(file["reason"] is not None for file in files.values())
     header = [
@@ -176,14 +180,16 @@ def observe_change_context(repository: LocalGit, base: str, result: str, changes
     if import_tree is None:
         return ContextObservation(inventory, None, _bounded(header, _details(changes, files))[0], unverified)
     scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS,
-                                  mode=mode, static_calls=static_calls)
+                                  mode=mode, static_calls=static_calls, reuse=reuse)
     header.append(_hint_header(scan))
     if static_calls:
         header.append(_use_header(scan))
-    return ContextObservation(inventory, scan, _bounded_with_hints(header, changes, files, scan), unverified)
+    return ContextObservation(inventory, scan, _bounded_with_hints(header, changes, files, scan), unverified,
+                              reuse.stats() if reuse is not None else None)
 
 
 def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
-                          import_tree: str | None = None, mode: ReadMode = "auto", static_calls: bool = False) -> str:
+                          import_tree: str | None = None, mode: ReadMode = "auto", static_calls: bool = False,
+                          parse_mode: ParseMode | None = None) -> str:
     return observe_change_context(repository, base, result, changes, import_tree=import_tree, mode=mode,
-                                  static_calls=static_calls).brief
+                                  static_calls=static_calls, parse_mode=parse_mode).brief

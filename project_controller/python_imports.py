@@ -8,6 +8,7 @@ import tokenize
 import warnings
 from dataclasses import dataclass
 
+PYTHON_GRAMMAR = (3, 10)
 MAX_TOKENS = 1024
 CONTEXT_MAX_TOKENS = 4096
 MAX_NESTING = 64
@@ -105,7 +106,7 @@ def parse_python_source(data: bytes, *, max_tokens: int = MAX_TOKENS) -> tuple[a
             warnings.simplefilter("ignore", SyntaxWarning)
             if not _within_limits(source, max_tokens):
                 return None, {"source_too_complex"}
-            tree = ast.parse(source, feature_version=(3, 10))
+            tree = ast.parse(source, feature_version=PYTHON_GRAMMAR)
     except (SyntaxError, ValueError, tokenize.TokenError):
         return None, {"unparseable_source"}
     except (RecursionError, MemoryError):
