@@ -33,6 +33,7 @@ from .diff_advisories import (
     advisory_blocks,
     advisory_options,
 )
+from .file_evidence_inventory import CommitPair, FileEvidenceInventory, ReviewedFilePlan
 from .finding_locations import (
     FindingLocations,
     no_locations,
@@ -51,7 +52,7 @@ from .repair_draft import (
     previous_repair_request,
 )
 from .scoped_file_check import ScopedCheck, ScopedProof, check_scoped_file
-from .task_plan import inspect_plan, is_input_revision, read_snapshot
+from .task_plan import is_input_revision
 
 _MAX_REPORT_BYTES = 192 * 1024
 _EVIDENCE_FLAGS = ("reviewed-plan", "reviewed-plan-sha256", "required-quality", "required-quality-sha256")
@@ -76,41 +77,44 @@ class ChangeReport(_FindingField):
 
 
 def _proofs(path: str, pin: str, manifest: str, manifest_pin: str) -> dict[str, list[ScopedProof]]:
-    plan = read_snapshot(path, expected_sha256=pin)
-    tasks = {item["id"]: item for item in plan["tasks"]}
-    checks = read_quality_manifest(manifest, manifest_pin, plan["project"])
-    if checks.keys() - tasks.keys():
-        raise ValueError("Quality manifest contains an unknown task.")
-    rows = {item["id"]: item for item in inspect_plan(plan)["tasks"]}
+    plan = ReviewedFilePlan(path, pin)
+    checks = plan.proofs(read_quality_manifest(manifest, manifest_pin, plan.project))
     by_path: dict[str, list[ScopedProof]] = {}
-    for task_id, files in checks.items():
-        if files is not None:
-            by_path.setdefault(files["label"], []).append(ScopedProof(tasks[task_id], rows[task_id], files))
+    for proof in checks.values():
+        if proof is not None:
+            by_path.setdefault(proof.files["label"], []).append(proof)
     return by_path
 
 
-def _check_path(repository: LocalGit, change: ChangedPath, tree: str, options: list[ScopedProof],
-                *, assessing: bool) -> tuple[str, ScopedCheck | None]:
+def _inventory_reason(repository: LocalGit, change: ChangedPath, tree: str, options: list[ScopedProof]) -> str:
     if not change.supports_file_review:
-        return "change_outside_single_file_gate", None
+        return "change_outside_single_file_gate"
     if not options:
-        return "missing_file_evidence", None
+        return "missing_file_evidence"
     if len(options) != 1:
-        return "ambiguous_file_evidence", None
-    return check_scoped_file(repository, change, tree, options[0], assessing=assessing)
+        return "ambiguous_file_evidence"
+    return check_scoped_file(repository, change, tree, options[0], assessing=False)[0]
 
 
-def _change_row(change: ChangedPath, reason: str, *, assessing: bool) -> ChangeReport:
-    coverage = reason if reason == "verified_for_scope" or (assessing and reason == "blocked") else "unverified"
-    return {"path": change.path, "status": change.status, "coverage": coverage, "reason": reason}
+def _ordinary_inventory(repository: LocalGit, changes: list[ChangedPath], tree: str,
+                        evidence: list[str]) -> list[ChangeReport]:
+    proofs = _proofs(*evidence) if evidence else {}
+    rows: list[ChangeReport] = []
+    for change in changes:
+        reason = _inventory_reason(repository, change, tree, proofs.get(change.path, []))
+        coverage = "verified_for_scope" if reason == "verified_for_scope" else "unverified"
+        rows.append({"path": change.path, "status": change.status, "coverage": coverage, "reason": reason})
+    return rows
 
 
-def _summarize_changes(rows: list[ChangeReport], repair: RepairReport | None) -> tuple[dict[str, object], int]:
+def _summarize_changes(
+    rows: list[ChangeReport], repair: RepairReport | None, *, incomplete: bool,
+) -> tuple[dict[str, object], int]:
     counts = {key: sum(row["coverage"] == key for row in rows)
               for key in ("blocked", "unverified", "verified_for_scope")}
     if counts["blocked"]:
         status, next_action, code = "blocked", "review_fix" if repair else "inspect_block", 3
-    elif not rows or counts["unverified"]:
+    elif incomplete or not rows or counts["unverified"]:
         status, next_action, code = "recheck", "verify_remaining_changes", 4
     else:
         status, next_action, code = "verified_for_scope", "continue_independent_review", 0
@@ -148,7 +152,7 @@ def _follow_checked_path(repository: LocalGit, change: ChangedPath, checked: Sco
 
 @dataclass(frozen=True)
 class _AssessmentOptions:
-    plan_pin: str | None
+    enabled: bool
     follow_imports: bool
     previous: PreviousRepair | None
     selected_file: str | None
@@ -177,28 +181,30 @@ def _selected_locations(row: ChangeReport, checked: ScopedCheck | None, plan_pin
                               candidate=evidence.candidate_sha256, tree=evidence.tree, plan_pin=plan_pin)
 
 
-def _report_paths(
-    repository: LocalGit, changes: list[ChangedPath], tree: str,
-    proofs: dict[str, list[ScopedProof]], options: _AssessmentOptions,
-) -> tuple[list[ChangeReport], dict[str, object] | None, int, FindingLocations | None]:
+def _assess_paths(
+    repository: LocalGit, changes: list[ChangedPath], tree: str, pair: CommitPair,
+    evidence: list[str], options: _AssessmentOptions,
+) -> tuple[list[ChangeReport], dict[str, object], int, FindingLocations | None]:
+    plan_path, plan_pin, manifest, manifest_pin = evidence
+    plan = ReviewedFilePlan(plan_path, plan_pin)
+    inventory = FileEvidenceInventory(plan, {change.path for change in changes})
+    inventory.add_manifest(read_quality_manifest(manifest, manifest_pin, plan.project), manifest_pin)
+    inventory.include_missing(pair)
     rows: list[ChangeReport] = []
     repair: RepairReport | None = None
     locations = (no_locations(options.selected_file, "not_applicable", "not_in_change_inventory")
                  if options.selected_file is not None else None)
-    assessing = options.plan_pin is not None
     for change in changes:
-        reason, checked = _check_path(repository, change, tree, proofs.get(change.path, []), assessing=assessing)
-        row = _change_row(change, reason, assessing=assessing)
+        observation = inventory.observe(repository, change, tree, pair, allow_tree_review=True)
+        reason = "ambiguous_file_evidence" if observation.reason == "conflicting_file_declarations" else observation.reason
+        row: ChangeReport = {"path": change.path, "status": change.status, "coverage": observation.coverage, "reason": reason}
         rows.append(row)
-        if options.plan_pin is not None:
-            if checked is not None:
-                repair = _assess_checked_path(repository, change, checked, row, repair,
-                                              options.plan_pin, options.follow_imports)
-            if change.path == options.selected_file:
-                locations = _selected_locations(row, checked, options.plan_pin)
-    if not assessing:
-        return rows, None, 0, None
-    summary, code = _summarize_changes(rows, repair)
+        checked = observation.detail
+        if checked is not None:
+            repair = _assess_checked_path(repository, change, checked, row, repair, plan_pin, options.follow_imports)
+        if change.path == options.selected_file:
+            locations = _selected_locations(row, checked, plan_pin)
+    summary, code = _summarize_changes(rows, repair, incomplete=bool(inventory.issues))
     if options.previous is not None:
         summary["repair_progress"] = compare_pinned_repair(repair, options.previous)
     if options.follow_imports:
@@ -359,7 +365,7 @@ def _arguments(
     previous = _previous_flags(args, parser, assess)
     context = _context_options(args, parser, context=enabled, imports=bool(imports))
     selected = _location_option(args, parser, assess)
-    assessment = _AssessmentOptions(evidence[1] if assess else None, follow, previous, selected)
+    assessment = _AssessmentOptions(assess, follow, previous, selected)
     return args.repository[0], base, result, evidence, assessment, advisories, context
 
 
@@ -459,8 +465,13 @@ def _inventory_command(argv: list[str]) -> int:
             text, code = _context_report(repository, ContextPins(base, base_tree, result, result_tree), changes, context)
             print(text)
             return code
-        proofs = _proofs(*evidence) if evidence else {}
-        rows, assessment, code, locations = _report_paths(repository, changes, result_tree, proofs, options)
+        locations = assessment = None
+        code = 0
+        if options.enabled:
+            rows, assessment, code, locations = _assess_paths(repository, changes, result_tree, CommitPair(base, result),
+                                                             evidence, options)
+        else:
+            rows = _ordinary_inventory(repository, changes, result_tree, evidence)
         report = {"schema_version": 1, "base_commit": base, "result_commit": result,
                   "base_tree": base_tree, "result_tree": result_tree, "changes": rows,
                   "acceptance": "not_evaluated", "authorization": "not_evaluated"}
