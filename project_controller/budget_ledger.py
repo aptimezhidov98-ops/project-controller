@@ -92,12 +92,17 @@ def _plain(info: os.stat_result) -> bool:
     return not bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _guard_file(path: Path, *, forbidden: bool = False) -> None:
+def _guard_file(ledger: Path, suffix: str) -> None:
+    path = ledger.with_name(ledger.name + suffix)
     try:
         info = path.lstat()
+        if suffix == "-journal" and info.st_nlink == 0 and stat.S_ISREG(info.st_mode) and _plain(info):
+            # SQLite may have just unlinked its regular DELETE-mode journal. Confirm
+            # disappearance once; any entry still present must satisfy the same checks.
+            info = path.lstat()
     except FileNotFoundError:
         return
-    if forbidden or not _plain(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if suffix in ("-wal", "-shm") or not _plain(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("Unsafe ledger or sidecar.")
 
 
@@ -111,7 +116,7 @@ def _ledger_path(directory: str) -> Path:
     path = source.resolve(strict=True) / _FILENAME
     validate_local_path(str(path))
     for suffix in ("", "-journal", "-wal", "-shm"):
-        _guard_file(path.with_name(path.name + suffix), forbidden=suffix in ("-wal", "-shm"))
+        _guard_file(path, suffix)
     return path
 
 
