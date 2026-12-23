@@ -26,25 +26,26 @@ class DiffAssessmentTests(unittest.TestCase):
             fixture.put(path, gate.ORIGINAL)
         self.base = fixture.commit()
 
-    def pin(self, *files):
+    def pin(self, *files, omit=()):
         payload = raw({"schema_version": 1, "project": "demo", "tasks": [item[0] for item in files]})
         manifest = raw({"schema_version": 1, "project": "demo",
-                        "tasks": {item[0]["id"]: item[1] for item in files}})
+                        "tasks": {item[0]["id"]: item[1] for item in files if item[0]["id"] not in omit}})
         self.repo.put("evidence/plan.json", payload)
         self.repo.put("evidence/manifest.json", manifest)
         return ("--reviewed-plan", self.repo.root / "evidence/plan.json", "--reviewed-plan-sha256",
                 sha(payload), "--required-quality", self.repo.root / "evidence/manifest.json",
                 "--required-quality-sha256", sha(manifest))
 
-    def evidence(self, result, label, candidate, *, approved=True, commit_pair=None):
+    def evidence(self, result, label, candidate, *, approved=True, commit_pair=None, task_id=None, extra_inputs=None):
         fixture = gate.GateLocalTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         fixture.fixture(candidate, scope=[label])
         task = copy.deepcopy(fixture.task)
-        task["id"] = {FILE: TASK, SECOND: "second-review", THIRD: "third-review"}[label]
+        task["id"] = task_id or {FILE: TASK, SECOND: "second-review", THIRD: "third-review"}[label]
         if commit_pair is not None:
             task["inputs"].update(review_base_commit=commit_pair[0], review_result_commit=commit_pair[1])
+        task["inputs"].update(extra_inputs or {})
         task.pop("result")
         task.pop("review")
         row, = inspect_plan({"schema_version": 1, "project": "demo", "tasks": [task]})["tasks"]
@@ -245,3 +246,115 @@ class DiffAssessmentTests(unittest.TestCase):
         self.assertEqual((run.returncode, run.stdout), (2, b""))
         document = self.assess(self.base, 4, *self.pin())
         self.assertEqual((document["assessment"]["status"], document["changes"]), ("recheck", []))
+
+    @staticmethod
+    def compose_flags(flags):
+        return (*flags[:4], "--compose-file-checks", "--part-quality", flags[5], flags[7])
+
+    def paired_reports(self, result, flags, expected_code, *, base=None):
+        base = base or self.base
+        composed = self.repo.call(base, result, *self.compose_flags(flags))
+        assessed = self.repo.call(base, result, *flags, "--assess-change", "--finding-locations", FILE)
+        for run in (composed, assessed):
+            self.assertEqual((run.returncode, run.stderr), (expected_code, b""), run.stdout)
+            self.assertNotIn(b"PRIVATE", run.stdout)
+        assessment, composition = json.loads(assessed.stdout), json.loads(composed.stdout)
+        for doc in (assessment, composition):
+            self.assertEqual((doc["acceptance"], doc["authorization"]), ("not_evaluated", "not_evaluated"))
+        self.assertEqual([(r["path"], r["coverage"]) for r in assessment["changes"]],
+                         [(r["path"], r["coverage"]) for r in composition["changes"]])
+        return assessment
+
+    def test_overlap_preserves_direct_block_without_selecting_a_repair_authority(self):
+        result = self.change_two(first=gate.FORBIDDEN)
+        pair = (self.base, result)
+        first = self.evidence(result, FILE, gate.FORBIDDEN, approved=False, commit_pair=pair)
+        other = self.evidence(result, FILE, gate.FORBIDDEN, task_id="other", commit_pair=pair)
+        second = self.evidence(result, SECOND, gate.CLEAR, commit_pair=pair)
+        for entries in [(first, other, second), (second, other, first)]:
+            doc = self.paired_reports(result, self.pin(*entries), 3)
+            self.assertEqual(doc["assessment"]["counts"], {"blocked": 1, "verified_for_scope": 1, "unverified": 0})
+            self.assertEqual(doc["changes"][0]["reason"], "forbidden_import")
+            self.assertNotIn("finding", doc["changes"][0])
+            self.assertIsNone(doc["assessment"]["repair_draft"])
+            self.assertEqual(doc["finding_locations"]["state"], "unavailable")
+
+    def test_omitted_and_null_mandatory_declarations_share_scope_not_a_clean_vote(self):
+        result = self.change_two()
+        pair = (self.base, result)
+        entries = [self.evidence(result, path, gate.CLEAR, commit_pair=pair) for path in (FILE, SECOND)]
+        pending = copy.deepcopy(entries[0][0])
+        del pending["result"], pending["review"]
+        pending["id"] = "pending"
+        for scope, verified, rc in (([FILE], 1, 4), ([FILE, SECOND], 0, 4), ([], 2, 4),
+                                    (["pkg/*"], 2, 4), (["pkg/elsewhere.py"], 2, 0)):
+            pending["scope"] = scope
+            for omit in ((), ("pending",)):
+                with self.subTest(scope=scope, omit=omit):
+                    doc = self.paired_reports(result, self.pin(*entries, (pending, None), omit=omit), rc)
+                    self.assertEqual(doc["assessment"]["counts"]["verified_for_scope"], verified)
+
+    def test_commit_bound_reviews_do_not_migrate_between_identical_trees(self):
+        result = self.change_two()
+        other_base = self.repo.git("commit-tree", self.base + "^{tree}", "-m", "other base")
+        other_result = self.repo.git("commit-tree", result + "^{tree}", "-m", "other result")
+        pair = (self.base, result)
+        first, second = [self.evidence(result, path, gate.CLEAR, commit_pair=pair) for path in (FILE, SECOND)]
+        first[0]["review"]["decision"] = "changes_requested"
+        flags = self.pin(first, second)
+        self.paired_reports(result, flags, 3)
+        for base, head in [(other_base, result), (self.base, other_result)]:
+            doc = self.paired_reports(head, flags, 4, base=base)
+            self.assertEqual(doc["assessment"]["counts"], {"blocked": 0, "verified_for_scope": 0, "unverified": 2})
+            self.assertIsNone(doc["assessment"]["repair_draft"])
+        for key, oid in (("review_base_commit", self.base), ("review_result_commit", result)):
+            partial = self.evidence(result, FILE, gate.CLEAR, extra_inputs={key: oid})
+            doc = self.paired_reports(result, self.pin(partial, second), 4)
+            self.assertEqual(doc["assessment"]["counts"]["verified_for_scope"], 1)
+
+    def test_direct_violation_is_reobserved_even_when_pair_bound_review_is_stale(self):
+        result = self.change_two(first=gate.FORBIDDEN)
+        other = self.repo.git("commit-tree", result + "^{tree}", "-m", "different reviewed commit")
+        first = self.evidence(result, FILE, gate.FORBIDDEN, commit_pair=(self.base, result))
+        second = self.evidence(other, SECOND, gate.CLEAR, commit_pair=(self.base, other))
+        doc = self.paired_reports(other, self.pin(first, second), 3)
+        self.assertEqual(doc["assessment"]["counts"], {"blocked": 1, "verified_for_scope": 1, "unverified": 0})
+        self.assertEqual(doc["changes"][0]["reason"], "forbidden_import")
+        self.assertIsNone(doc["assessment"]["repair_draft"])
+        self.assertIsNone(doc["finding_locations"]["binding"])
+
+    def test_optional_null_is_not_an_obligation_and_cannot_hide_a_duplicate_task(self):
+        self.repo.put(THIRD, gate.ORIGINAL)
+        self.base = self.repo.commit()
+        self.repo.put(THIRD, gate.CLEAR)
+        result = self.change_two()
+        paths = (FILE, SECOND, THIRD)
+        pair = (self.base, result)
+        entries = [self.evidence(result, path, gate.CLEAR, commit_pair=pair) for path in paths]
+        ordinary = {**entries[0][0], "id": "documentation", "inputs": {"contract": "v1"}}
+        del ordinary["result"], ordinary["review"]
+        for scope in (["docs/usage.md"], [FILE]):
+            ordinary["scope"] = scope
+            for omit in (("documentation",), ()):
+                flags = self.pin(*entries, (ordinary, None), omit=omit)
+                for name, mode in (("compose", self.compose_flags(flags)), ("assess", (*flags, "--assess-change"))):
+                    with self.subTest(scope=scope, omit=omit, mode=name):
+                        run = self.repo.call(self.base, result, *mode)
+                        doc = json.loads(run.stdout)
+                        self.assertEqual((run.returncode, run.stderr), (0, b""), doc)
+                        self.assertEqual({row["path"]: row["coverage"] for row in doc["changes"]},
+                                         {path: "verified_for_scope" for path in paths})
+                        self.assertEqual(doc["authorization"], "not_evaluated")
+        extra = raw({"schema_version": 1, "project": "demo", "tasks": {"documentation": None}})
+        self.repo.put("evidence/extra.json", extra)
+        flags = self.pin(*entries, (ordinary, None))
+        duplicate = self.repo.call(self.base, result, *self.compose_flags(flags),
+                                   "--part-quality", self.repo.root / "evidence/extra.json",
+                                   sha(extra))
+        repeated = json.loads(duplicate.stdout)
+        self.assertEqual((duplicate.returncode, repeated["issues"]), (4, ["duplicate_task"]))
+        self.assertEqual(repeated["counts"]["verified_for_scope"], 3)
+        legacy = [self.evidence(result, path, gate.CLEAR) for path in paths]
+        for omit in ((), ("documentation",)):
+            doc = self.assess(result, 0, *self.pin(*legacy, (ordinary, None), omit=omit))
+            self.assertEqual(doc["assessment"]["counts"]["verified_for_scope"], 3)
