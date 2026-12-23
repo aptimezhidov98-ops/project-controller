@@ -5,12 +5,11 @@ import hashlib
 import json
 import os
 import sys
-from collections import defaultdict
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
+from .import_rule import Rule, evaluate_import_rule
 from .local_file import LocalFileError, read_local_bytes
-from .python_imports import collect_imports
 from .quality_report import MAX_LABEL_CHARS as MAX_LABEL_CHARS
 from .quality_report import (
     QualityFinding,
@@ -39,12 +38,6 @@ class QualityError(ValueError):
     """The requested evidence or a trusted pin could not be established."""
 
 
-@dataclass(frozen=True)
-class Rule:
-    id: str
-    module: str
-
-
 _EVIDENCE_READ_ERRORS = {
     "unsafe_path": "Expected a local regular evidence file.",
     "not_regular": "Expected a local regular evidence file within the byte limit.",
@@ -62,7 +55,8 @@ def _read_pinned(path, expected, limit):
         raise QualityError(_EVIDENCE_READ_ERRORS[error.reason]) from error
 
 
-def _read_rule(path, expected):
+def read_quality_rule(path: str, expected: str) -> Rule:
+    """Decode exactly the caller-pinned and bounded local policy, not a verdict."""
     return _decode_rule(_read_pinned(path, expected, MAX_POLICY_BYTES))
 
 
@@ -104,28 +98,6 @@ def _trusted_inputs(plan_path, task_id, expected_revision, label):
     return _quality_pins(task)
 
 
-def _within_module(target, prefix):
-    return target == prefix or target.startswith(prefix + ".")
-
-
-def _evaluate(rule, source, label):
-    imports, issues = collect_imports(source, label)
-    hits = defaultdict(set)
-    for item in imports:
-        if _within_module(item.module, rule.module):
-            hits[item.line].add(item.module)
-            continue
-        for member in item.members:
-            if member == "*":
-                if _within_module(rule.module, item.module):
-                    issues.add("wildcard_import_unresolved")
-            else:
-                target = f"{item.module}.{member}"
-                if _within_module(target, rule.module):
-                    hits[item.line].add(target)
-    return hits, issues
-
-
 @dataclass(frozen=True)
 class _ObservedFile:
     task: str
@@ -135,8 +107,8 @@ class _ObservedFile:
 
 
 def _report(rule, args, policy_sha, original_sha, original, candidate) -> QualityReport:
-    old_hits, old_issues = _evaluate(rule, original, args.label)
-    new_hits, new_issues = _evaluate(rule, candidate, args.label)
+    old_hits, old_issues = evaluate_import_rule(rule, original, args.label)
+    new_hits, new_issues = evaluate_import_rule(rule, candidate, args.label)
     old_targets = {name for targets in old_hits.values() for name in targets}
     findings: list[QualityFinding] = [{"rule": rule.id, "file": args.label, "line": line,
                  "seen_in_original": True if new_hits[line] <= old_targets
@@ -203,7 +175,7 @@ class PreparationRule(TypedDict):
 
 def _read_baseline(policy_path: str, original_path: str, policy_sha: str,
                    original_sha: str) -> tuple[Rule, bytes]:
-    return (_read_rule(policy_path, policy_sha),
+    return (read_quality_rule(policy_path, policy_sha),
             _read_pinned(original_path, original_sha, MAX_SOURCE_BYTES))
 
 
