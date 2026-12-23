@@ -8,7 +8,7 @@ from typing import Protocol
 
 from . import python_imports
 from .bounded_syntax import BoundedSyntax, ParseMode, ParseResult
-from .git_change_inventory import LocalGit
+from .git_change_inventory import LocalGit, git_blob_digest
 from .quality import MAX_SOURCE_BYTES
 
 
@@ -51,7 +51,7 @@ class AdvisorySyntax:
         self._sequence.update(bytes.fromhex(oid))
         data = self.repository.blob(oid, MAX_SOURCE_BYTES)
         # Match the Git object framing used by the supported 40-character object IDs.
-        actual = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False).digest()
+        actual = git_blob_digest(data)
         self._sequence.update(actual)
         verified = actual.hex() == oid
         self.counts.identity_mismatches += not verified

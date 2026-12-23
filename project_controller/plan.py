@@ -5,6 +5,13 @@ import json
 import sys
 from typing import TYPE_CHECKING, Any, NoReturn
 
+from .draft_context import (
+    PreviewRequest,
+    add_preview_arguments,
+    context_preview,
+    preview_denial,
+    preview_request,
+)
 from .manual_draft import DRAFT_MAX_BYTES as _DRAFT_MAX_BYTES
 from .manual_draft import compact_json as _compact_json
 from .manual_draft import prepare_manual_draft
@@ -63,6 +70,7 @@ def _plan_parser(argv: list[str]) -> _PlanParser:
     if any(arg.partition("=")[0] in _CI_FLAGS for arg in argv):
         for flag in _CI_FLAGS:
             parser.add_argument(flag, action="append")
+    add_preview_arguments(parser, argv)
     return parser
 
 
@@ -76,9 +84,10 @@ def plan_command(argv: list[str]) -> int:
     draft_request = _draft_request(args, parser)
     strict_request = _strict_request(args, parser, draft_request)
     before_dispatch = _preparation_requested(args, parser, has_strict_request=strict_request is not None)
+    preview = preview_request(args, parser, before_dispatch=before_dispatch)
     ci_proof = _ci_request(args, parser, strict=strict_request is not None)
     if strict_request is not None and draft_request is not None:
-        return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch, ci_proof=ci_proof)
+        return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch, ci_proof=ci_proof, preview=preview)
     try:
         document = read_snapshot(args.file[0])
         report = inspect_plan(document)
@@ -137,10 +146,11 @@ def _strict_request(args: argparse.Namespace, parser: _PlanParser,
 
 def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str,
                   manifest_pin: str, plan_pin: str, *, before_dispatch: bool = False,
-                  ci_proof: "CIProof | None" = None) -> int:
+                  ci_proof: "CIProof | None" = None, preview: PreviewRequest | None = None) -> int:
     from .admission import evaluate_admission, evaluate_preparation, recheck
 
     deferred = None
+    document = None
     try:
         document = read_snapshot(path, expected_sha256=plan_pin)
         report = inspect_plan(document)
@@ -165,8 +175,26 @@ def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str
     draft["admission"] = admission
     if before_dispatch:
         _mark_preparation(draft, deferred)
-    print(_compact_json(draft))
-    return 0 if draft["status"] == "prepared" else 4
+    return _print_draft(draft, document, task_id, preview)
+
+
+def _print_draft(draft: dict[str, Any], document: dict | None, task_id: str, preview: PreviewRequest | None) -> int:
+    # Never construct a context reader when canonical preparation rejected the draft.
+    if preview is None or draft["status"] != "prepared":
+        print(_compact_json(draft if preview is None else preview_denial(draft)))
+        return 0 if draft["status"] == "prepared" else 4
+    if document is None or draft["admission"]["status"] != "no_local_veto":
+        print(_compact_json({"status": "not_prepared", "reason": "strict_preparation_unconfirmed",
+                             "draft": None, "context": None, "authorization": "not_evaluated"}))
+        return 4
+    task = next(item for item in document["tasks"] if item["id"] == task_id)
+    try:
+        report, code = context_preview(preview, task, draft["draft"])
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(report))
+    return code
 
 
 def _mark_preparation(draft, deferred):

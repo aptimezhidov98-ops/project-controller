@@ -1,5 +1,6 @@
 """Read a bounded change inventory from two exact commits in a local Git repository."""
 
+import hashlib
 import os
 import subprocess
 from collections.abc import Iterator
@@ -27,6 +28,11 @@ _Status = Literal["added", "modified", "deleted", "type_changed"]
 _STATUS: dict[str, _Status] = {
     "A": "added", "M": "modified", "D": "deleted", "T": "type_changed",
 }
+
+
+def git_blob_digest(data: bytes) -> bytes:
+    """Object identity for the supported 40-character Git format, not a signature."""
+    return hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False).digest()
 
 
 class InventoryError(ValueError):

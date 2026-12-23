@@ -134,17 +134,28 @@ class _Definitions(ast.NodeVisitor):
         self.visit_FunctionDef(node)
 
 
-def definition_locations(data: bytes, *, max_tokens: int) -> tuple[dict[str, DefinitionLocation], str | None]:
-    """Locate unambiguous Python functions using the existing bounded visitor."""
+def _source_definitions(data: bytes, *, max_tokens: int, with_locations: bool) -> tuple[_Definitions, str | None]:
+    result = _Definitions(with_body=False, with_locations=with_locations)
     try:
         tree, issues = parse_python_source(data, max_tokens=max_tokens)
         if tree is None:
-            return {}, min(issues, default="source_unavailable")
-        result = _Definitions(with_body=False, with_locations=True)
+            return result, min(issues, default="source_unavailable")
         result.visit(tree)
     except (RecursionError, MemoryError):
-        return {}, "source_too_complex"
-    return result.locations, result.issue
+        return result, "source_too_complex"
+    return result, result.issue
+
+
+def definition_locations(data: bytes, *, max_tokens: int) -> tuple[dict[str, DefinitionLocation], str | None]:
+    """Locate unambiguous Python functions using the existing bounded visitor."""
+    result, issue = _source_definitions(data, max_tokens=max_tokens, with_locations=True)
+    return result.locations if issue != "source_too_complex" else {}, issue
+
+
+def definition_inventory(data: bytes, *, max_tokens: int) -> tuple[dict[str, Function], str | None]:
+    """Describe definitions in one already bounded source observation, without reading any paths."""
+    result, issue = _source_definitions(data, max_tokens=max_tokens, with_locations=False)
+    return result.functions if issue is None else {}, issue
 
 
 def _definitions(repository: LocalGit, oid: str | None, *, with_body: bool, max_tokens: int,
