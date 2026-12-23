@@ -3,8 +3,7 @@
 import argparse
 import hashlib
 import json
-import keyword
-import re
+import os
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
@@ -12,6 +11,16 @@ from typing import Literal, TypedDict
 
 from .local_file import LocalFileError, read_local_bytes
 from .python_imports import collect_imports
+from .quality_report import MAX_LABEL_CHARS as MAX_LABEL_CHARS
+from .quality_report import (
+    QualityFinding,
+    QualityIssue,
+    QualityReport,
+    UnsupportedQualityDisplay,
+    is_module_component,
+    is_source_label,
+    quality_display_bytes,
+)
 from .task_plan import (
     decode_snapshot,
     inspect_plan,
@@ -22,8 +31,6 @@ from .task_plan import (
 
 MAX_POLICY_BYTES = 16 * 1024
 MAX_SOURCE_BYTES = 64 * 1024
-MAX_LABEL_CHARS = 160
-_COMPONENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _OPTIONS = ("plan", "task", "input-revision", "policy", "label", "original", "candidate",
             "candidate-sha256")
 
@@ -36,20 +43,6 @@ class QualityError(ValueError):
 class Rule:
     id: str
     module: str
-
-
-def _component(value):
-    return _COMPONENT.fullmatch(value) is not None and not keyword.iskeyword(value)
-
-
-def is_source_label(value: object) -> bool:
-    """A concrete supported Python file label; not permission to open a path."""
-    return isinstance(value, str) and _label(value)
-
-
-def _label(value):
-    return (len(value) <= MAX_LABEL_CHARS and value.endswith(".py")
-            and all(_component(part) for part in value[:-3].split("/")))
 
 
 _EVIDENCE_READ_ERRORS = {
@@ -82,7 +75,7 @@ def _decode_rule(data: bytes) -> Rule:
     if (not isinstance(rule, dict) or set(rule) != {"id", "kind", "module"}
             or rule["kind"] != "python_forbidden_import" or not isinstance(rule["id"], str)
             or not is_task_id(rule["id"]) or not isinstance(rule["module"], str)
-            or not all(_component(part) for part in rule["module"].split("."))):
+            or not all(is_module_component(part) for part in rule["module"].split("."))):
         raise QualityError("Invalid v1 quality rule.")
     return Rule(rule["id"], rule["module"])
 
@@ -131,33 +124,6 @@ def _evaluate(rule, source, label):
                 if _within_module(target, rule.module):
                     hits[item.line].add(target)
     return hits, issues
-
-
-class QualityFinding(TypedDict):
-    rule: str
-    file: str
-    line: int
-    seen_in_original: bool | None
-
-
-class QualityIssue(TypedDict):
-    side: str
-    code: str
-
-
-class QualityReport(TypedDict):
-    schema_version: int
-    task: str
-    input_revision: str
-    policy_sha256: str
-    original_sha256: str
-    candidate_sha256: str
-    file: str
-    rule: str
-    verdict: Literal["rejected", "unverified", "clear"]
-    findings: list[QualityFinding]
-    issues: list[QualityIssue]
-    acceptance: Literal["not_evaluated"]
 
 
 @dataclass(frozen=True)
@@ -222,7 +188,7 @@ def _parse_file_args(argv, command, description, extra_options=(), *, flags=(), 
 
 def _validate_file_args(args):
     if (not is_task_id(args.task) or not is_input_revision(args.input_revision)
-            or not is_input_revision(args.candidate_sha256) or not _label(args.label)):
+            or not is_input_revision(args.candidate_sha256) or not is_source_label(args.label)):
         raise QualityError("Invalid task identity, file label or SHA-256 pin.")
 
 
@@ -244,7 +210,7 @@ def _read_baseline(policy_path: str, original_path: str, policy_sha: str,
 def preparation_rule(task: dict[str, object], label: str, policy_path: str,
                      original_path: str) -> PreparationRule:
     """Verify the pinned pre-work inputs; do not read or evaluate a future result."""
-    if not _label(label) or task.get("scope") != [label]:
+    if not is_source_label(label) or task.get("scope") != [label]:
         raise QualityError("Preparation requires an exact single-file scope.")
     policy_sha, original_sha = _quality_pins(task)
     rule, _ = _read_baseline(policy_path, original_path, policy_sha, original_sha)
@@ -287,11 +253,16 @@ def evaluate_quality_file(plan: dict[str, object], *, task_id: str, input_revisi
 
 
 def quality_command(argv):
-    args = _parse_file_args(argv, "quality", "Check one pinned Python import rule without executing source.")
+    args = _parse_file_args(argv, "quality", "Check one pinned Python import rule without executing source.",
+                            optional_options=("display",))
+    display = getattr(args, "display", None)
+    if display is not None and display not in ("full", "grouped", "compare"):
+        print("project-controller: Invalid quality display; choose full, grouped or compare.", file=sys.stderr)
+        return 2
     try:
         _validate_file_args(args)
         pins = _trusted_inputs(args.plan, args.task, args.input_revision, args.label)
-        result = _check_files(args, *pins)
+        result: QualityReport = _check_files(args, *pins)
     except QualityError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
@@ -301,5 +272,18 @@ def quality_command(argv):
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
-    print(json.dumps(result, indent=2))
+    if display is None:
+        print(json.dumps(result, indent=2))
+    else:
+        try:
+            output = quality_display_bytes(result, display, os.linesep)
+        except UnsupportedQualityDisplay:
+            print("project-controller: Unsupported quality report; no display available.", file=sys.stderr)
+            return 4
+        # The explicit displays count the exact UTF-8 bytes they emit, including
+        # native line endings, independently of stdout's encoding/translation.
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(output)
+        else:
+            sys.stdout.write(output.decode("utf-8"))
     return {"clear": 0, "rejected": 3, "unverified": 4}[result["verdict"]]
