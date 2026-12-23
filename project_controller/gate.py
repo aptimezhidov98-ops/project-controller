@@ -14,6 +14,7 @@ from .quality import (
     _trusted_task,
     _validate_file_args,
 )
+from .quality_report import QualityReport
 from .repair_draft import (
     PREVIOUS_REPAIR_OPTIONS,
     PreviousRepair,
@@ -70,7 +71,7 @@ def _dependent_tasks(plan, task_id):
 
 
 def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
-                       evidence: FileGateEvidence) -> tuple[dict[str, object], str, str]:
+                       evidence: FileGateEvidence) -> tuple[QualityReport, str, str]:
     """Evaluate one scoped file against a task from the same inspected snapshot."""
     _validate_file_args(evidence)
     if (task["id"] != evidence.task or evidence.input_revision != row["input_revision"]
