@@ -71,14 +71,15 @@ class ReviewedFilePlan:
 
     def __init__(self, path: str, pin: str):
         plan = read_snapshot(path, expected_sha256=pin)
-        self._rows = {row["id"]: row for row in inspect_plan(plan)["tasks"]}
+        self.pin = pin
+        self.rows = {row["id"]: row for row in inspect_plan(plan)["tasks"]}
         self.tasks = {task["id"]: task for task in plan["tasks"]}
         self.project: str = plan["project"]
 
     def proofs(self, checks: dict[str, CheckFiles | None]) -> dict[str, ScopedProof | None]:
         if checks.keys() - self.tasks.keys():
             raise ValueError("Invalid quality manifest task set.")
-        return {key: ScopedProof(self.tasks[key], self._rows[key], files) if files is not None else None
+        return {key: ScopedProof(self.tasks[key], self.rows[key], files) if files is not None else None
                 for key, files in checks.items()}
 
 
