@@ -186,23 +186,67 @@ class PlanReadinessTests(unittest.TestCase):
         args[args.index("--required-quality-sha256")+1] = sha(data)
         self.assertEqual(self.observe(args, code=4)["reason"], "empty_plan")
 
+    def _check_ci_scopes(self, options, expected_b, *, global_issue=False):
+        # The same bytes and pin go to the entire plan and to each selected task.
+        codes = {"no_local_veto": 0, "stop": 4, "recheck": 4}
+        preparations = {"no_local_veto": "ready_for_manual_draft", "stop": "stopped", "recheck": "requires_recheck"}
+        reasons = {"recheck": "mandatory_ci_unconfirmed", "stop": "mandatory_ci_failed"}
+        incomplete = global_issue or expected_b == "recheck"
+        report = self.observe((*self.flags(), *options), code=4 if incomplete else 0)
+        self.assertEqual(report["status"], "incomplete" if incomplete else "observed")
+        rows = {r["id"]: r for r in report["tasks"]}
+        if global_issue:
+            self.assertEqual(report["reason"], "reviewed_ci_unconfirmed")
+            self.assertFalse(any(r["preparation"] == "ready_for_manual_draft" for r in rows.values()))
+        for name, expected in (("B", expected_b), ("D", "no_local_veto")):
+            row = rows[name]
+            if global_issue:
+                self.assertEqual((row["admission"], row["preparation"], row["reason"]),
+                                 ("not_evaluated", "not_evaluated", "reviewed_ci_unconfirmed"))
+            else:
+                self.assertEqual((row["admission"], row["preparation"]), (expected, preparations[expected]))
+                if expected in reasons:
+                    self.assertEqual(row["reason"], reasons[expected])
+            rc, out, err = run_cli(*self.suite.draft_arguments(name), "--before-dispatch", *options)
+            self.assertEqual((rc, err), (codes[expected], ""))
+            single = json.loads(out)
+            self.assertEqual((single["admission"]["status"], single["authorization"]), (expected, "not_evaluated"))
+            if expected == "no_local_veto":
+                self.assertEqual((single["status"], single["draft"]["id"]), ("prepared", name))
+            else:
+                self.assertEqual((single["status"], single["draft"]), ("not_prepared", None))
+                self.assertIn({"task": TASK, "status": expected, "reason": reasons[expected]}, single["admission"]["findings"])
+
     @unittest.skipUnless(ci_fixture.git_fixture.GIT, "Git is required for exact CI result binding")
-    def test_actual_reviewed_ci_and_local_failure_do_not_spread_to_independent_task(self):
+    def test_report_and_selected_draft_distinguish_omitted_invalid_and_irrelevant_ci_proof(self):
         suite = ci_fixture.RequiredCITests()
         suite.setUp()
         self.addCleanup(suite.doCleanups)
         self.prep, self.fixture, self.suite = suite.suite, suite.suite.fixture, suite.suite.suite
-        self.assertEqual(self.rows(code=4)["B"]["reason"], "mandatory_ci_unconfirmed")
-        for status, expected, code in (("success", "ready_for_manual_draft", 0), ("failure", "stopped", 0),
-                                       ("unknown", "requires_recheck", 4)):
-            data = raw({"schema_version": 1, "project": "demo", "tasks": {TASK: {**suite.evidence, "checks": {"tests": status}}}})
-            path = self.fixture.directory / "ci-local"
-            path.write_bytes(data)
-            args = (*self.flags(), "--reviewed-ci", path, "--reviewed-ci-sha256", sha(data), "--ci-repository", suite.repo.root)
-            rows = self.rows(args, code=code)
-            self.assertEqual((rows["B"]["preparation"], rows["D"]["preparation"]), (expected, "ready_for_manual_draft"))
-        args = list(args)
-        args[args.index("--reviewed-ci-sha256")+1] = "0"*64
-        report = self.observe(args, code=4)
-        self.assertEqual(report["reason"], "reviewed_ci_unconfirmed")
-        self.assertFalse(any(row["preparation"] == "ready_for_manual_draft" for row in report["tasks"]))
+        with self.subTest(case="no CI flags"):
+            self._check_ci_scopes((), "recheck")
+
+        passed = suite.evidence
+        failed = {**passed, "checks": {"tests": "failure"}}
+        unknown = {**passed, "checks": {"tests": "unknown"}}
+        # A foreign successful record is deliberately first. It cannot replace a
+        # required A record, nor cancel a confirmed failure of A in a selected draft.
+        cases = (
+            ("missing-file", {TASK: passed}, "recheck", True),
+            ("wrong-pin", {TASK: passed}, "recheck", True),
+            ("surplus", {"outside": passed, TASK: passed}, "no_local_veto", True),
+            ("surplus-and-failure", {"outside": passed, TASK: failed}, "stop", True),
+            ("only-foreign", {"outside": passed}, "recheck", True),
+            ("success", {TASK: passed}, "no_local_veto", False),
+            ("failure", {TASK: failed}, "stop", False),
+            ("unknown", {TASK: unknown}, "recheck", False),
+        )
+        for name, records, expected_b, global_issue in cases:
+            with self.subTest(case=name):
+                data = raw({"schema_version": 1, "project": "demo", "tasks": records})
+                path = self.fixture.directory / name
+                if name != "missing-file":
+                    path.write_bytes(data)
+                options = ("--reviewed-ci", path, "--reviewed-ci-sha256", "0"*64 if name == "wrong-pin" else sha(data),
+                           "--ci-repository", suite.repo.root)
+                self._check_ci_scopes(options, expected_b, global_issue=global_issue)
