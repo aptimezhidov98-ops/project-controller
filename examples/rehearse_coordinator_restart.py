@@ -202,6 +202,13 @@ class Fixture:
         with _db(self.ledger) as db:
             _record_fact(db, ticket, event, source, digest)
 
+    def receipt_history(self, ticket: Ticket) -> dict[str, tuple[str, str | None]]:
+        """Look up durable observations for this exact attempt, without recording new ones."""
+        with _db(self.ledger) as db:
+            rows = db.execute(f"SELECT event, source, digest FROM facts WHERE {_TICKET} "
+                              "AND event IN ('sent','accepted','result_received','verified')", ticket)
+            return {event: (source, digest) for event, source, digest in rows}
+
     def attempt(self, ticket):
         with _db(self.ledger) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
@@ -310,13 +317,53 @@ def _reconcile(fixture, ticket):
     return evidence, reason
 
 
+def _gate_confirms(fixture: Fixture, ticket: Ticket, digest: str, plan_pin: str) -> bool:
+    report = fixture.gate(ticket, digest, plan_pin)
+    return report is not None and report["verdict"] == "verified_for_scope"
+
+
+def _review_needs_gate(ticket: Ticket, task: dict) -> bool:
+    """Ignore only a matching result/review pair wholly belonging to a different attempt."""
+    review = task.get("review")
+    if review is None:
+        return False
+    if review["assignment_id"] == ticket.attempt or review["input_revision"] == ticket.revision:
+        return True
+    result = task.get("result")
+    pins = ("assignment_id", "input_revision", "artifact_sha256", "tree")
+    return result is None or any(result[key] != review[key] for key in pins)
+
+
+def _inspect(fixture: Fixture, ticket: Ticket, task: dict, pin: str) -> tuple[int, str, str, str]:
+    """Describe this attempt from current evidence. Only action commands reconcile the journal."""
+    attempt = fixture.attempt(ticket)
+    if attempt and attempt[0] == "budget_blocked":
+        return _BLOCKED, "blocked", "budget_insufficient", "check_budget"
+    evidence, reason = fixture.fake_evidence(ticket)
+    if not evidence:
+        return _UNKNOWN, "unknown", reason, "reconcile"
+    history = fixture.receipt_history(ticket)
+    for event, (source, recorded_digest) in history.items():
+        phase = "result_received" if event == "verified" else event
+        expected_source = "scoped_gate_and_review" if event == "verified" else "fake_receipt"
+        if phase not in evidence or evidence[phase] != recorded_digest or source != expected_source:
+            return _UNKNOWN, "unknown", "contradictory_receipts", "reconcile"
+    digest = evidence.get("result_received")
+    if digest is None:
+        return 0, "accepted", reason, "receive_result"
+    if "verified" in history or _review_needs_gate(ticket, task):
+        if _gate_confirms(fixture, ticket, digest, pin):
+            return 0, "verified", "scoped_gate_and_review", "evaluate_dependents"
+        return _BLOCKED, "blocked", "gate_not_verified", "recheck_result"
+    return 0, "result_received", reason, "review"
+
+
 def _verified(fixture, ticket, plan_pin):
     if ticket.revision is None or fixture.claim(ticket, "--inspect") != "active":
         return False
     evidence, _ = _reconcile(fixture, ticket)
     digest = evidence.get("result_received")
-    report = fixture.gate(ticket, digest, plan_pin) if digest is not None else None
-    if report is None or report["verdict"] != "verified_for_scope":
+    if digest is None or not _gate_confirms(fixture, ticket, digest, plan_pin):
         return False
     fixture.fact(ticket, "verified", "scoped_gate_and_review", digest)
     return True
@@ -451,9 +498,7 @@ def _run(fixture, args):
             return done(_BLOCKED, "blocked", "claim_not_active", "inspect_claim")
 
     if args.command == "inspect":
-        attempt = fixture.attempt(ticket)
-        if attempt and attempt[0] == "budget_blocked":
-            return done(_BLOCKED, "blocked", "budget_insufficient", "check_budget")
+        return done(*_inspect(fixture, ticket, tasks[ticket.task], pin))
     evidence, reason = _reconcile(fixture, ticket)
     if not evidence:
         return done(_UNKNOWN, "unknown", reason, "reconcile")
