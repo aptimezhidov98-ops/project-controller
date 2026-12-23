@@ -35,6 +35,7 @@ from .diff_advisories import (
     advisory_options,
 )
 from .file_evidence_inventory import CommitPair, FileEvidenceInventory, ReviewedFilePlan
+from .finding_diff_lines import map_finding_lines
 from .finding_locations import (
     FindingLocations,
     no_locations,
@@ -165,6 +166,7 @@ class _AssessmentOptions:
     follow_imports: bool
     previous: PreviousRepair | None
     selected_file: str | None
+    diff_lines: bool
     added_files: dict[str, AddedRuleSelection]
 
 
@@ -273,7 +275,7 @@ def _parser_type(supplied: set[str]) -> type[argparse.ArgumentParser]:
     if supplied & FOCUS_FLAGS:
         return FocusParser
     parser_type = _ManifestParser if {"--with-source-manifest", "--manifest-page"} & supplied else argparse.ArgumentParser
-    if "--finding-locations" in supplied:
+    if supplied & {"--finding-locations", "--diff-lines"}:
         parser_type = _FindingParser
     return parser_type
 
@@ -317,6 +319,9 @@ def _add_assessment_options(parser: argparse.ArgumentParser, supplied: set[str])
     if "--finding-locations" in supplied:
         parser.add_argument("--finding-locations", action="append", metavar="PYTHON_LABEL",
                             help="show direct candidate lines for one assessed Python file")
+    if "--diff-lines" in supplied:
+        parser.add_argument("--diff-lines", action="count",
+                            help="compare selected direct locations with the two pinned blobs")
 
 
 def _add_direct_read_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
@@ -418,18 +423,21 @@ def _arguments(
         parser.error("Use --with-direct-imports once with --format context.")
     previous = _previous_flags(args, parser, assess)
     context = _context_options(args, parser, context=enabled, imports=bool(imports))
-    selected = _location_option(args, parser, assess)
-    assessment = _AssessmentOptions(assess, follow, previous, selected, _added_selections(args, parser))
+    selected, diff_lines = _location_options(args, parser, assess)
+    assessment = _AssessmentOptions(assess, follow, previous, selected, diff_lines, _added_selections(args, parser))
     return args.repository[0], base, result, evidence, assessment, advisories, context
 
 
-def _location_option(args: argparse.Namespace, parser: argparse.ArgumentParser, assess: bool) -> str | None:
+def _location_options(args: argparse.Namespace, parser: argparse.ArgumentParser, assess: bool) -> tuple[str | None, bool]:
     labels = getattr(args, "finding_locations", None)
+    diff_lines = getattr(args, "diff_lines", 0)
+    if diff_lines and (diff_lines != 1 or labels is None):
+        parser.error("Use --diff-lines once with --finding-locations and --assess-change.")
     if labels is None:
-        return None
+        return None, False
     if not assess or len(labels) != 1 or not selectable_file(labels[0]):
         parser.error("Use --finding-locations once with a safe Python label and --assess-change.")
-    return labels[0]
+    return labels[0], bool(diff_lines)
 
 
 def _direct_read_flags(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -530,7 +538,7 @@ def _inventory_command(argv: list[str]) -> int:
                   "acceptance": "not_evaluated", "authorization": "not_evaluated"}
         if assessment is not None:
             report["assessment"] = assessment
-        encoded = _render_inventory(report, repository, changes, advisories, locations)
+        encoded = _render_inventory(report, diff, rows, advisories, locations, diff_lines=options.diff_lines)
     except InventoryError as error:
         diagnostic = "Source manifest inventory unavailable." if context.manifest else str(error)
         print(f"project-controller: {diagnostic}", file=sys.stderr)
@@ -545,8 +553,8 @@ def _inventory_command(argv: list[str]) -> int:
     return code
 
 
-def _render_inventory(report: dict[str, object], repository: LocalGit, changes: list[ChangedPath],
-                      advisories: AdvisoryOptions, locations: FindingLocations | None) -> str:
+def _render_inventory(report: dict[str, object], diff: LocalChangeSet, rows: list[ChangeReport],
+                      advisories: AdvisoryOptions, locations: FindingLocations | None, *, diff_lines: bool) -> str:
     # Preserve the original inventory limit and verdict. The opt-in location
     # block is bounded separately by its fixed fields and maximum of 64 lines.
     encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
@@ -557,6 +565,9 @@ def _render_inventory(report: dict[str, object], repository: LocalGit, changes: 
     if locations is not None:
         report["finding_locations"] = locations
     if advisories.flags:
-        syntax = AdvisorySyntax(repository, "on") if advisories.mode == "on" else None
-        report.update(advisory_blocks(repository, changes, advisories.flags, syntax))
+        syntax = AdvisorySyntax(diff.repository, "on") if advisories.mode == "on" else None
+        report.update(advisory_blocks(diff.repository, diff.changes, advisories.flags, syntax))
+    if diff_lines and locations is not None:
+        current = any(row["path"] == locations["file"] and row["coverage"] != "unverified" for row in rows)
+        report["diff_lines"] = map_finding_lines(diff, locations, current=current)
     return json.dumps(report, ensure_ascii=True, separators=(",", ":"))
