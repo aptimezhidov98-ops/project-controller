@@ -1,7 +1,7 @@
 """Choose an available model and reasoning level from a local policy."""
 
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import Literal, TypedDict, TypeGuard
 
 EFFORT_ORDER = {"low": 0, "medium": 1, "high": 2}
 TASK_MINIMUM = {"routine": "low", "development": "medium", "high-risk": "high"}
@@ -15,12 +15,39 @@ class BudgetBalance(TypedDict):
     remaining_budget: int | None
 
 
+def _valid_model_name(name: object) -> TypeGuard[str]:
+    return isinstance(name, str) and bool(name) and name == name.strip() and name.isprintable()
+
+
+def _valid_effort(effort: object) -> TypeGuard[str]:
+    return isinstance(effort, str) and effort in EFFORT_ORDER
+
+
+@dataclass(frozen=True)
+class ManualChoice:
+    model: str
+    effort: str
+
+    def __post_init__(self) -> None:
+        if not _valid_model_name(self.model):
+            raise ValueError("the requested model must have a printable, non-empty name")
+        if not _valid_effort(self.effort):
+            raise ValueError("invalid requested effort")
+
+
 @dataclass(frozen=True)
 class ModelPair:
     model: str
     effort: str
     cost: int
     available: bool
+
+    def eligibility_issue(self, minimum: str) -> str | None:
+        if not self.available:
+            return "The requested pair is unavailable in this policy."
+        if EFFORT_ORDER[self.effort] < EFFORT_ORDER[minimum]:
+            return "The requested pair is below the minimum effort."
+        return None
 
     def order_key(self) -> tuple[int, int, str]:
         return self.cost, EFFORT_ORDER[self.effort], self.model
@@ -31,6 +58,9 @@ class BudgetAssessment:
     remaining: int | None
     details: dict[str, object]
     reason: str = ""
+
+    def covers(self, cost: int) -> bool:
+        return not self.reason and self.remaining is not None and cost <= self.remaining
 
 
 def _balance(budget: int, spent: int | None) -> BudgetBalance:
@@ -101,9 +131,9 @@ def _read_model(pair: object, index: int) -> ModelPair:
     model, effort, cost, available = (
         pair.get("model"), pair.get("effort"), pair.get("cost"), pair.get("available")
     )
-    if not isinstance(model, str) or not model or model != model.strip() or not model.isprintable():
+    if not _valid_model_name(model):
         raise ValueError(f"model pair {index} must have a printable, non-empty model name")
-    if not isinstance(effort, str) or effort not in EFFORT_ORDER:
+    if not _valid_effort(effort):
         raise ValueError(f"model pair {index} has an invalid effort")
     if type(cost) is not int or cost < 0:
         raise ValueError(f"model pair {index} must have a non-negative integer cost")
@@ -135,8 +165,7 @@ def _validate_policy(policy: object) -> tuple[dict[str, object], int, list[Model
 
 
 def _select_model(pairs: list[ModelPair], minimum_effort: str) -> ModelPair | None:
-    minimum_rank = EFFORT_ORDER[minimum_effort]
-    eligible = (pair for pair in pairs if pair.available and EFFORT_ORDER[pair.effort] >= minimum_rank)
+    eligible = (pair for pair in pairs if pair.eligibility_issue(minimum_effort) is None)
     return min(eligible, key=ModelPair.order_key, default=None)
 
 
@@ -153,7 +182,7 @@ def _format_recommendation(task: str, minimum: str, budget: int, assessment: Bud
         return {**result, "reason": _UNKNOWN_BALANCE}
     if pair is None:
         return {**result, "reason": "No available pair meets the minimum effort."}
-    if pair.cost > assessment.remaining:
+    if not assessment.covers(pair.cost):
         return {**result, "reason": "No available pair meets the minimum effort within budget."}
     return {
         **result, "status": "suggested", "model": pair.model, "effort": pair.effort, "cost": pair.cost,
@@ -161,12 +190,45 @@ def _format_recommendation(task: str, minimum: str, budget: int, assessment: Bud
     }
 
 
+def _manual_outcome(
+    pair: ModelPair | None, minimum: str, budget: BudgetAssessment,
+) -> tuple[Literal["within_policy", "outside_policy", "insufficient_data"], str]:
+    if budget.remaining is None:
+        return "insufficient_data", budget.reason or _UNKNOWN_BALANCE
+    if budget.reason:
+        return "outside_policy", budget.reason
+    if pair is None:
+        return "outside_policy", "The requested model and effort are not listed together in this policy."
+    issue = pair.eligibility_issue(minimum)
+    if issue is not None:
+        return "outside_policy", issue
+    if not budget.covers(pair.cost):
+        return "outside_policy", "The requested pair's estimated cost exceeds the remaining budget."
+    return "within_policy", "The requested pair meets the declared effort, availability and budget constraints."
+
+
+def _check_choice(task: str, minimum: str, pairs: list[ModelPair], assessment: BudgetAssessment,
+                  choice: ManualChoice) -> dict[str, object]:
+    pair = next((p for p in pairs if p.model == choice.model and p.effort == choice.effort), None)
+    status, reason = _manual_outcome(pair, minimum, assessment)
+    return {
+        "mode": "manual_pair_check", "task": task, "minimum_effort": minimum,
+        "model": choice.model, "effort": choice.effort, "cost": pair.cost if pair else None,
+        "status": status, "reason": reason, **assessment.details, "execution_authorization": "not_evaluated",
+    }
+
+
 def recommend(task: str, policy: object, minimum_effort: str | None = None, *,
-              spent: object = _SPENT_UNSET, all_budgets: bool = False) -> dict[str, object]:
+              spent: object = _SPENT_UNSET, all_budgets: bool = False,
+              check_pair: ManualChoice | None = None) -> dict[str, object]:
     """Evaluate validated policy and reported spending without calling a provider."""
     task_minimum = TASK_MINIMUM[task]
     required_effort = max(task_minimum, minimum_effort or task_minimum, key=EFFORT_ORDER.__getitem__)
     policy_data, budget, pairs = _validate_policy(policy)
     assessment = _assess_budget(policy_data, budget, spent, all_budgets)
+    if check_pair is not None:
+        if not isinstance(check_pair, ManualChoice) or all_budgets is not True:
+            raise ValueError("expected a manual model choice and all three budgets")
+        return _check_choice(task, required_effort, pairs, assessment, check_pair)
     selected = None if assessment.reason else _select_model(pairs, required_effort)
     return _format_recommendation(task, required_effort, budget, assessment, selected)
