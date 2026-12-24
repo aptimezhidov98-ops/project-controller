@@ -9,6 +9,16 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from .ci_admission import CIProof
 from .plan_authoring import PlanDraft, copy_plan
+from .project_assignment_view import (
+    AssignedPlanOutcome,
+    AssignmentHandoff,
+    AssignmentPreview,
+    assignment_preview_text,
+    assignment_status,
+    confirm_selected_assignment,
+    preview_selected_assignment,
+    reconfirm_selected_handoff,
+)
 from .project_manifest_authoring import (
     ManifestPreview,
     ManifestSelection,
@@ -84,6 +94,25 @@ class _Job(Protocol):
                  failure: Callable[[str], None] | None = None) -> None: ...
 
 
+_HANDOFF_UNCONFIRMED = " Пакет назначения больше не подтверждён; копирование недоступно."
+
+
+def _observe_with_handoff(work: Callable[[], _T], handoff: AssignmentHandoff | None) -> tuple[_T, AssignmentHandoff | None]:
+    """A read-only observation may retain an existing packet only after its own current check."""
+    value = work()
+    if handoff is None:
+        return value, None
+    if isinstance(value, ResultPanelObservation) and (value.limit_reached or value.readiness["reason"] in
+                                                      ("quality_manifest_unconfirmed", "reviewed_ci_unconfirmed")):
+        return value, None
+    try:
+        # The assigned plan naturally lacks a received result. Reconfirm the
+        # original prework transition, not the assigned task's ordinary draft.
+        return value, reconfirm_selected_handoff(handoff)
+    except (OSError, ValueError):
+        return value, None
+
+
 def _time(value: str) -> str:
     return value.replace("T", " ")[:19] + " UTC"
 
@@ -140,6 +169,9 @@ class ProjectTaskPanel:
         self._comparison_error = ""
         self._manifest_preview: ManifestPreview | None = None
         self._manifest_generation = -1
+        self._assignment_preview: AssignmentPreview | None = None
+        self._assignment_handoff: AssignmentHandoff | None = None
+        self._assignment_generation = -1
         self._receipt_preview: ReceiptPreview | None = None
         self._receipt_generation = -1
         self.acceptance_preview: AcceptancePreview | None = None
@@ -153,7 +185,7 @@ class ProjectTaskPanel:
         self.quality: QualityObservation | None = None
         self.draft: DraftObservation | None = None
         self.strict_draft: StrictDraftObservation | None = None
-        self._draft_strict_mode = False
+        self._draft_mode = "ordinary"
         self.task_id: str | None = None
         self.label = ""
         self._generation = 0
@@ -261,6 +293,8 @@ class ProjectTaskPanel:
         self.review_check = ttk.Button(controls, text="Проверить план и результат", command=self.check_review)
         self.review_reset = ttk.Button(controls, text="Отсоединить комплект", command=self.clear_review_bundle)
         self.review_details = ttk.Button(controls, text="Показать точные отпечатки", command=self.toggle_review_details)
+        self.assignment_prepare = ttk.Button(controls, text="Подготовить назначение…", command=self.prepare_assignment)
+        self.assignment_confirm = ttk.Button(controls, text="Записать и открыть назначение", command=self.confirm_assignment)
         self.receipt_prepare = ttk.Button(controls, text="Подготовить запись результата…", command=self.prepare_receipt)
         self.receipt_confirm = ttk.Button(controls, text="Записать и открыть копию результата", command=self.confirm_receipt)
         self.acceptance_prepare = ttk.Button(controls, text="Подготовить приёмку…", command=self.prepare_acceptance)
@@ -284,7 +318,8 @@ class ProjectTaskPanel:
 
     def _layout_review_controls(self, *, wide: bool) -> None:
         pairs = ((self.review_choose, self.review_check), (self.review_reset, self.review_details),
-                 (self.manifest_prepare, self.manifest_save), (self.receipt_prepare, self.receipt_confirm),
+                 (self.manifest_prepare, self.manifest_save), (self.assignment_prepare, self.assignment_confirm),
+                 (self.receipt_prepare, self.receipt_confirm),
                  (self.acceptance_prepare, self.acceptance_confirm),
                  (self.compare_button, self.clear_comparison_button))
         for index, pair in enumerate(pairs):
@@ -296,6 +331,7 @@ class ProjectTaskPanel:
         width = max(self.review_choose.winfo_reqwidth() + self.review_check.winfo_reqwidth(),
                     self.review_reset.winfo_reqwidth() + self.review_details.winfo_reqwidth(),
                     self.manifest_prepare.winfo_reqwidth() + self.manifest_save.winfo_reqwidth(),
+                    self.assignment_prepare.winfo_reqwidth() + self.assignment_confirm.winfo_reqwidth(),
                     self.receipt_prepare.winfo_reqwidth() + self.receipt_confirm.winfo_reqwidth(),
                     self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth(),
                     self.compare_button.winfo_reqwidth() + self.clear_comparison_button.winfo_reqwidth())
@@ -376,6 +412,8 @@ class ProjectTaskPanel:
         if (not self._ready or self.editor is not None or bundle is None or task is None
                 or bundle.project != self.project or bundle.plan != self.observation):
             return
+        handoff = self.assignment_handoff
+        self._assignment_handoff = None
         self._generation += 1
         token = self._generation
         self.acceptance_preview = None
@@ -383,16 +421,22 @@ class ProjectTaskPanel:
         self.strict_draft = None
         self.status.set("Проверяю закреплённый комплект; исходники не выполняются…")
         self._render()
-        self.start(partial(observe_review, bundle, task.id), partial(self._reviewed, token),
-                   failure=partial(self._failure, token))
+        self.start(partial(_observe_with_handoff, partial(observe_review, bundle, task.id), handoff),
+                   partial(self._reviewed, token, handoff), failure=partial(self._review_failed, token, handoff))
 
-    def _reviewed(self, token: int, value: ResultPanelObservation) -> None:
+    def _reviewed(self, token: int, expected: AssignmentHandoff | None,
+                  observation: tuple[ResultPanelObservation, AssignmentHandoff | None]) -> None:
+        value, handoff = observation
         if (token == self._generation and value.bundle == self.review_bundle and self.project == value.bundle.project
                 and self.observation == value.bundle.plan and self.task_id == value.task_id):
             self.result_observation = value
             self.status.set("Локальное наблюдение завершено. Ничего не принято и не отправлено.")
+            self._restore_observed_handoff(token, expected, handoff)
             self._render()
         self.changed()
+
+    def _review_failed(self, token: int, handoff: AssignmentHandoff | None, message: str) -> None:
+        self._failure(token, message + (_HANDOFF_UNCONFIRMED if handoff is not None else ""))
 
     def _pick_acceptance_output(self, bundle: ReviewBundle) -> str:
         from tkinter import filedialog
@@ -514,6 +558,196 @@ class ProjectTaskPanel:
             self.acceptance_preview = self.result_observation = None
             self.status.set("RECHECK: Операция не подтверждена. Проверьте выбранное имя и обновите подтверждения.")
             self._render()
+        self.changed()
+
+    def choose_assignment_id(self) -> str | None:
+        from tkinter import simpledialog
+
+        return simpledialog.askstring("Заявленное назначение",
+                                      "Укажите новый ID назначения, например attempt-1. "
+                                      "Это запись в плане, не claim и не запуск.", parent=self.root)
+
+    def choose_assignment_output(self, bundle: ReviewBundle) -> str:
+        from tkinter import filedialog
+
+        source = Path(bundle.project.path) / bundle.plan.relative_path
+        value = filedialog.asksaveasfilename(parent=self.root, initialdir=str(source.parent),
+                                            initialfile=source.stem + "-assigned.json", defaultextension=".json",
+                                            filetypes=(("JSON", "*.json"),),
+                                            title="Выберите новое имя плана с заявленным назначением")
+        return value if isinstance(value, str) else ""
+
+    def confirm_assignment_choice(self, preview: AssignmentPreview) -> bool:
+        from tkinter import messagebox
+
+        return messagebox.askyesno("Записать заявленное назначение",
+                                   assignment_preview_text(preview, detailed=True) +
+                                   "\nЗаписать и открыть новую копию без перезаписи? Ничего не запускается.",
+                                   parent=self.root)
+
+    @property
+    def assignment_preview(self) -> AssignmentPreview | None:
+        preview = self._assignment_preview
+        if preview is None or not self._same_review(self._assignment_generation, preview.bundle, preview.task_id):
+            return None
+        return preview
+
+    @property
+    def assignment_handoff(self) -> AssignmentHandoff | None:
+        value = self._assignment_handoff
+        if value is None or not self._same_review(self._assignment_generation, value.bundle, value.preview.task_id):
+            return None
+        return value
+
+    def _restore_observed_handoff(self, token: int, expected: AssignmentHandoff | None,
+                                  observed: AssignmentHandoff | None) -> None:
+        if expected is None:
+            return
+        if observed is not None and observed == expected and self._same_review(token, observed.bundle, observed.preview.task_id):
+            self._assignment_handoff = observed
+            self._assignment_generation = token
+            note = " Пакет назначения сохранён; перед копированием он будет проверен ещё раз."
+        else:
+            note = _HANDOFF_UNCONFIRMED
+        self.status.set(self.status.get() + note)
+
+    def _can_prepare_assignment(self) -> bool:
+        bundle, task = self.review_bundle, self._selected()
+        return (self._ready and not self._acceptance_dialog_open and bundle is not None and task is not None
+                and self._same_review(self._generation, bundle, task.id) and task.assignment_candidate)
+
+    def prepare_assignment(self) -> None:
+        bundle, task = self.review_bundle, self._selected()
+        if bundle is None or task is None or not self._can_prepare_assignment():
+            return
+        self._generation += 1
+        token = self._generation
+        self._assignment_preview = self._assignment_handoff = None
+        self.acceptance_preview = self.result_observation = self.draft = None
+        self.strict_draft = None
+        self.status.set("Предпросмотр назначения сброшен; файл не записан.")
+        self._acceptance_dialog_open = True
+        self._render()
+        assignment, output = None, ""
+        try:
+            assignment = self.choose_assignment_id()
+            if assignment and self._ready and self._same_review(token, bundle, task.id):
+                output = self.choose_assignment_output(bundle)
+        except Exception:  # noqa: BLE001 - picker failure never supplies a confirmation.
+            if self._same_review(token, bundle, task.id):
+                self.status.set("Не удалось выбрать данные назначения; файл не записан.")
+        finally:
+            self._acceptance_dialog_open = False
+            self._render()
+        if not assignment or not output or not self._ready or not self._same_review(token, bundle, task.id):
+            return
+        self.status.set("Сверяю строгую подготовку и новую ревизию; пока без записи…")
+        self.start(partial(preview_selected_assignment, bundle, task.id, assignment, output),
+                   partial(self._assignment_prepared, token), failure=partial(self._assignment_failed, token))
+
+    def _assignment_prepared(self, token: int, preview: AssignmentPreview) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            self._assignment_preview = preview
+            self._assignment_generation = token
+            self.status.set("Предпросмотр назначения готов; файл ещё не записан." if preview.confirmation else
+                            "RECHECK: Назначение не подтверждено.")
+            self._render()
+            self.review_text.see("end")
+        self.changed()
+
+    def _can_confirm_assignment(self) -> bool:
+        preview = self.assignment_preview
+        return self._can_prepare_assignment() and preview is not None and preview.confirmation is not None
+
+    def confirm_assignment(self) -> None:
+        preview = self.assignment_preview
+        if preview is None or not self._can_confirm_assignment():
+            return
+        token = self._generation
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            confirmed = self.confirm_assignment_choice(preview)
+        except Exception:  # noqa: BLE001 - dialog failure never supplies a confirmation.
+            confirmed = False
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if not self._same_review(token, preview.bundle, preview.task_id) or self.assignment_preview is not preview:
+            return
+        self._generation += 1
+        token = self._generation
+        self._assignment_preview = self._assignment_handoff = None
+        if confirmed is not True or not self._ready:
+            self.status.set("Запись назначения отменена. Новый файл не записан.")
+            self._render()
+            return
+        self.status.set("Повторно сверяю данные для новой копии назначения…")
+        self._render()
+        self.start(partial(confirm_selected_assignment, preview), partial(self._assignment_confirmed, token, preview),
+                   failure=partial(self._assignment_failed, token))
+
+    def _assignment_confirmed(self, token: int, preview: AssignmentPreview, outcome: AssignedPlanOutcome) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            bundle = outcome.new_bundle
+            if outcome.code == 0 and bundle is not None:
+                self._clear_observation()
+                self.plan_path = preview.output
+                self._populate_plan(bundle.plan, preview.task_id)
+                self.review_bundle = bundle
+                self.result_observation = outcome.new_review
+                self._assignment_handoff = outcome.handoff
+                self._assignment_generation = token
+                note = (" Пакет во вкладке «Черновик» не отправлен." if outcome.handoff is not None
+                        else " Ручной пакет недоступен.")
+                self.status.set("Заявленное назначение записано и открыто. Исполнение не подтверждено." + note)
+            elif assignment_status(outcome.report) == "publication_unconfirmed":
+                self.status.set("RECHECK: Копия могла быть создана. Проверьте выбранное имя, не повторяйте запись наугад.")
+            else:
+                self.status.set("RECHECK: Назначение не подтверждено. Исходный снимок остался выбранным.")
+            self._render()
+        self.changed()
+
+    def _assignment_failed(self, token: int, _message: str) -> None:
+        if token == self._generation:
+            self._assignment_preview = self._assignment_handoff = None
+            self.status.set("RECHECK: Назначение или ручной пакет не подтверждены. Проверьте выбранное имя и исходные данные.")
+            self._render()
+        self.changed()
+
+    def _can_copy_assignment(self) -> bool:
+        return self._ready and not self._acceptance_dialog_open and self.assignment_handoff is not None
+
+    def _copy_assignment(self) -> None:
+        value = self.assignment_handoff
+        if value is None or not self._can_copy_assignment():
+            return
+        self._generation += 1
+        token = self._generation
+        self._assignment_handoff = None
+        self.status.set("Сверяю исходный переход, новую копию и подтверждения перед копированием…")
+        self._render()
+        self.start(partial(reconfirm_selected_handoff, value), partial(self._assignment_copied, token, value),
+                   failure=partial(self._assignment_failed, token))
+
+    def _assignment_copied(self, token: int, expected: AssignmentHandoff, observed: AssignmentHandoff) -> None:
+        if token != self._generation:
+            self.changed()
+            return
+        if observed != expected or not self._same_review(token, observed.bundle, observed.preview.task_id):
+            self._assignment_failed(token, "")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(observed.text)
+        except Exception:  # noqa: BLE001 - a failed explicit copy is not a success.
+            self._assignment_handoff = None
+            self.status.set("Не удалось скопировать пакет назначения.")
+        else:
+            self._assignment_handoff = observed
+            self._assignment_generation = token
+            self.status.set("Пакет назначения скопирован только для ручной проверки. Ничего не отправлено.")
+        self._render()
         self.changed()
 
     def choose_receipt_author(self) -> str | None:
@@ -816,28 +1050,36 @@ class ProjectTaskPanel:
         path = self._choose("comparison", generation, project)
         if not path or not self._ready or not self._same_comparison(generation, project, plan):
             return
+        handoff = self.assignment_handoff
+        self._assignment_handoff = None
         self._generation += 1
         token = self._generation
         self.plan_comparison = None
         self._comparison_error = ""
         self.status.set("Сравниваю два сохранённых снимка плана…")
         self._render()
-        self.start(partial(compare_saved_plans, project, plan, path), partial(self._compared, token, project, plan),
-                   failure=partial(self._comparison_failed, token, project, plan))
+        self.start(partial(_observe_with_handoff, partial(compare_saved_plans, project, plan, path), handoff),
+                   partial(self._compared, token, project, plan, handoff),
+                   failure=partial(self._comparison_failed, token, project, plan, handoff))
 
-    def _compared(self, token: int, project: Project, plan: PlanObservation, value: PlanComparison) -> None:
+    def _compared(self, token: int, project: Project, plan: PlanObservation, expected: AssignmentHandoff | None,
+                  observation: tuple[PlanComparison, AssignmentHandoff | None]) -> None:
+        value, handoff = observation
         if self._same_comparison(token, project, plan) and value.current == plan:
             self.plan_comparison = value
-            self.status.set("Сравнение снимков завершено. Свежесть подтверждений не оценивалась.")
+            self.status.set("Сравнение снимков завершено. Свежесть подтверждений не оценивалась." if expected is None else
+                            "Сравнение снимков завершено. Свежесть подтверждений в сравнении не оценивалась.")
+            self._restore_observed_handoff(token, expected, handoff)
             self._render()
             self.review_text.see("end")
         self.changed()
 
-    def _comparison_failed(self, token: int, project: Project, plan: PlanObservation, message: str) -> None:
+    def _comparison_failed(self, token: int, project: Project, plan: PlanObservation,
+                           handoff: AssignmentHandoff | None, message: str) -> None:
         if self._same_comparison(token, project, plan):
             self.plan_comparison = None
             self._comparison_error = "Сравнение не подтверждено. " + message
-            self.status.set("RECHECK: " + self._comparison_error)
+            self.status.set("RECHECK: " + self._comparison_error + (_HANDOFF_UNCONFIRMED if handoff is not None else ""))
             self._render()
             self.review_text.see("end")
         self.changed()
@@ -853,6 +1095,17 @@ class ProjectTaskPanel:
     def toggle_review_details(self) -> None:
         self._review_detailed = not self._review_detailed
         self._render_review()
+
+    def _assignment_text(self) -> str:
+        task = self._selected()
+        if task is None or not task.assignment_candidate:
+            return ""
+        if self.review_bundle is None:
+            return "\n\nДля декларации назначения готовой задачи выберите закреплённый комплект до получения результата."
+        preview = self.assignment_preview
+        if preview is not None:
+            return "\n\n" + assignment_preview_text(preview, detailed=self._review_detailed)
+        return "\n\nГотовой задаче можно явно объявить назначение в новой копии. Запуск не выполняется."
 
     def _receipt_text(self) -> str:
         task = self._selected()
@@ -884,7 +1137,7 @@ class ProjectTaskPanel:
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
                     "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик». "
                     "Сравнить два сохранённых плана можно отдельно, без комплекта подтверждений.")
-        text += self._receipt_text()
+        text += self._assignment_text() + self._receipt_text()
         if self.manifest_preview is not None:
             text += "\n\n" + manifest_preview_text(self.manifest_preview)
         if self.acceptance_preview is not None:
@@ -945,6 +1198,7 @@ class ProjectTaskPanel:
         self._render()
 
     def _clear_observation(self) -> None:
+        self._assignment_preview = self._assignment_handoff = None
         self._receipt_preview = None
         self._manifest_preview = None
         self.observation = self.quality = self.draft = None
@@ -970,6 +1224,7 @@ class ProjectTaskPanel:
         return path
 
     def _open_editor(self, project: Project, draft: PlanDraft, source: PlanObservation | None) -> None:
+        self._assignment_preview = self._assignment_handoff = None
         self._receipt_preview = None
         self._manifest_preview = None
         self.acceptance_preview = None
@@ -1249,6 +1504,8 @@ class ProjectTaskPanel:
                 and value.input_revision == task.input_revision and value.authorization == "not_evaluated")
 
     def prepare_draft(self) -> None:
+        if self.assignment_handoff is not None:
+            return
         project, observation, task = self.project, self.observation, self._selected()
         if not self._ready or self.editor is not None or project is None or observation is None or task is None:
             return
@@ -1275,6 +1532,9 @@ class ProjectTaskPanel:
         self.changed()
 
     def copy_draft(self) -> None:
+        if self.assignment_handoff is not None:
+            self._copy_assignment()
+            return
         if self.review_bundle is not None:
             self._copy_strict()
             return
@@ -1321,18 +1581,23 @@ class ProjectTaskPanel:
         self.scope_combo.configure(state="readonly" if enabled and task and task.labels else "disabled")
         ordinary = enabled and self.review_bundle is None
         self.check_button.configure(state="normal" if ordinary and task and self.label and not task.unavailable else "disabled")
-        strict = self.review_bundle is not None
-        if strict != self._draft_strict_mode:
-            self.prepare_draft_button.configure(text="Подготовить строгий черновик" if strict else "Подготовить черновик")
-            self.copy_draft_button.configure(text="Копировать строгий черновик" if strict else "Копировать черновик")
-            self._draft_strict_mode = strict
-        self.prepare_draft_button.configure(state="normal" if enabled and task is not None and
+        handoff = self.assignment_handoff
+        mode = "assignment" if handoff is not None else "strict" if self.review_bundle is not None else "ordinary"
+        if mode != self._draft_mode:
+            self.prepare_draft_button.configure(text="Подготовить строгий черновик" if mode != "ordinary" else "Подготовить черновик")
+            copy_label = {"assignment": "Копировать пакет назначения", "strict": "Копировать строгий черновик",
+                          "ordinary": "Копировать черновик"}[mode]
+            self.copy_draft_button.configure(text=copy_label)
+            self._draft_mode = mode
+        self.prepare_draft_button.configure(state="normal" if enabled and task is not None and handoff is None and
                                             not self._acceptance_dialog_open else "disabled")
         self.review_choose.configure(state="normal" if enabled and self.observation is not None else "disabled")
         self.review_check.configure(state="normal" if enabled and self.review_bundle is not None and task is not None else "disabled")
         self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
         self.manifest_prepare.configure(state="normal" if self._can_prepare_manifest() else "disabled")
         self.manifest_save.configure(state="normal" if self._can_prepare_manifest() and self.manifest_preview is not None else "disabled")
+        self.assignment_prepare.configure(state="normal" if self._can_prepare_assignment() else "disabled")
+        self.assignment_confirm.configure(state="normal" if self._can_confirm_assignment() else "disabled")
         self.receipt_prepare.configure(state="normal" if self._can_prepare_receipt() else "disabled")
         self.receipt_confirm.configure(state="normal" if self._can_confirm_receipt() else "disabled")
         self.acceptance_prepare.configure(state="normal" if self._can_preview() else "disabled")
@@ -1343,7 +1608,31 @@ class ProjectTaskPanel:
                                               (self.plan_comparison is not None or self._comparison_error) else "disabled")
         can_copy = (ordinary and self.draft is not None and self.draft.text is not None
                     and self._draft_matches(self._generation, self.draft))
-        self.copy_draft_button.configure(state="normal" if can_copy or self._can_copy_strict() else "disabled")
+        self.copy_draft_button.configure(state="normal" if can_copy or self._can_copy_strict() or self._can_copy_assignment() else "disabled")
+
+    def _render_draft(self) -> None:
+        draft = self.draft
+        draft_text = (draft.text or draft.explanation) if draft is not None else (
+            "Выберите задачу и нажмите «Подготовить черновик». Текст не отправляется и не копируется автоматически. "
+            "Разрешение на исполнение не оценено.")
+        handoff = self.assignment_handoff
+        if handoff is not None:
+            self.draft_heading.configure(text="Пакет заявленного назначения · не отправлен, только ручная проверка"
+                                         + "\nСтарая ревизия: " + handoff.preview.request.revision)
+            draft_text = handoff.text
+        elif self.review_bundle is not None:
+            checked = self.strict_draft
+            self.draft_heading.configure(text="Строгий черновик · только ручная проверка"
+                                         + ("\n" + checked.explanation if checked is not None and checked.copyable else ""))
+            draft_text = (checked.text or checked.explanation) if checked is not None else (
+                "Нажмите «Подготовить строгий черновик». Текущие подтверждения будут проверены заново. "
+                "Разрешение на исполнение не оценено.")
+        else:
+            self.draft_heading.configure(text="Черновик для ручной проверки")
+        self.draft_text.configure(state="normal")
+        self.draft_text.delete("1.0", "end")
+        self.draft_text.insert("1.0", draft_text)
+        self.draft_text.configure(state="disabled")
 
     def _render(self) -> None:
         if self.project is None:
@@ -1372,22 +1661,6 @@ class ProjectTaskPanel:
         self.details.delete("1.0", "end")
         self.details.insert("1.0", text)
         self.details.configure(state="disabled")
-        draft = self.draft
-        draft_text = (draft.text or draft.explanation) if draft is not None else (
-            "Выберите задачу и нажмите «Подготовить черновик». Текст не отправляется и не копируется автоматически. "
-            "Разрешение на исполнение не оценено.")
-        if self.review_bundle is not None:
-            checked = self.strict_draft
-            self.draft_heading.configure(text="Строгий черновик · только ручная проверка"
-                                         + ("\n" + checked.explanation if checked is not None and checked.copyable else ""))
-            draft_text = (checked.text or checked.explanation) if checked is not None else (
-                "Нажмите «Подготовить строгий черновик». Текущие подтверждения будут проверены заново. "
-                "Разрешение на исполнение не оценено.")
-        else:
-            self.draft_heading.configure(text="Черновик для ручной проверки")
-        self.draft_text.configure(state="normal")
-        self.draft_text.delete("1.0", "end")
-        self.draft_text.insert("1.0", draft_text)
-        self.draft_text.configure(state="disabled")
+        self._render_draft()
         self._render_review()
         self.refresh(self._ready)

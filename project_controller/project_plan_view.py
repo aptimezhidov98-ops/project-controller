@@ -83,6 +83,7 @@ class TaskObservation:
     claimed_artifact: str | None
     change_set: bool = False
     receipt_assignment: str | None = None
+    assignment_candidate: bool = False
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -409,6 +410,8 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
             task.get("assignment_id") if row["stage"] == "assigned" and row["result_status"] == "none"
             and "result" not in task and "review" not in task
             and task["inputs"].get("quality_mode") == CHANGE_SET_MODE else None,
+            row["stage"] == "ready" and not {"assignment_id", "result", "review"} & task.keys()
+            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
         ))
     return tuple(observations)
 

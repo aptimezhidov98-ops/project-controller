@@ -647,6 +647,497 @@ class WorkspaceViewTests(unittest.TestCase):
         buttons[name]()
         self.drain()
 
+    def assignment_fixture(self, *, attach=True, ci=False):
+        fixture = changes.ChangeSetResultTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.a.pop("assignment_id")
+        fixture.evidence_dir = fixture.repo.root / "evidence"
+        fixture.evidence_dir.mkdir()
+        fixture.policy = fixture.evidence_dir / "policy.json"
+        fixture.policy.write_bytes(raw(changes.POLICY))
+        fixture.entry["policy"] = str(fixture.policy)
+        if ci:
+            fixture.ci = {"schema_version": 1, "project": "demo", "tasks": {}}
+        fixture.args("readiness")
+        self.add(fixture.repo.root)
+        panel = self.view.tasks
+        self.review_files = {kind: str(fixture.evidence_dir / name) for kind, name in
+                             (("plan", "plan.json"), ("manifest", "manifest.json"))}
+        if ci:
+            self.review_files["ci"] = str(fixture.evidence_dir / "ci.json")
+        self.review_pins = {key: sha(Path(path).read_bytes()) for key, path in self.review_files.items()}
+        self.task_file.side_effect = lambda kind, _: self.review_files[kind]
+        panel.choose_pin = lambda kind: self.review_pins[kind]
+        panel.choose_ci = lambda: ci
+        panel.choose_plan()
+        self.drain()
+        if attach:
+            self.review_action("Комплект подтверждений…")
+        output = fixture.evidence_dir / "assigned.json"
+        panel.choose_assignment_id = Mock(return_value="declared-A")
+        panel.choose_assignment_output = Mock(return_value=str(output))
+        panel.confirm_assignment_choice = Mock(return_value=False)
+        return fixture, panel, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_explicit_new_revision_packet_and_actual_receipt(self):
+        from project_controller.task_plan import inspect_plan
+        fixture, panel, output = self.assignment_fixture()
+        original = panel.observation
+        source = Path(self.review_files["plan"])
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in fixture.evidence_dir.iterdir()}
+        self.review_action("Подготовить назначение…")
+        preview = panel.assignment_preview
+        self.assertIsNotNone(preview.confirmation)
+        self.assertIsNone(preview.report["handoff"])
+        self.assertIsNone(panel.assignment_handoff)
+        self.assertFalse(output.exists())
+        req = preview.request
+        flags = ["plan", "--file", req.path, "--declare-assignment", req.task, "--assignment-id", req.assignment_id,
+                 "--input-revision", req.revision, "--required-quality", req.manifest,
+                 "--required-quality-sha256", req.manifest_pin, "--reviewed-plan-sha256", req.plan_pin,
+                 "--change-repository", req.repository, "--output-plan", req.output]
+        rc, out, err = run_cli(*flags, "--assignment-preview")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(json.loads(out), preview.report)
+        self.review_action("Записать и открыть назначение")
+        self.assertFalse(output.exists())
+        self.assertIsNone(panel.assignment_preview)
+        panel.confirm_assignment_choice.return_value = True
+        self.review_action("Подготовить назначение…")
+        self.review_action("Записать и открыть назначение")
+        expected = deepcopy(fixture.plan)
+        expected["tasks"][0]["assignment_id"] = "declared-A"
+        self.assertEqual(json.loads(output.read_bytes()), expected)
+        self.assertEqual(panel.plan_path, str(output))
+        self.assertEqual(panel.review_bundle.plan_pin_origin, "locally_generated")
+        self.assertEqual(panel.observation.digest, sha(output.read_bytes()))
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        self.assertNotEqual(panel.observation.digest, original.digest)
+        row = next(row for row in inspect_plan(expected)["tasks"] if row["id"] == "A")
+        handoff = panel.assignment_handoff
+        self.assertIsNotNone(handoff)
+        self.assertEqual(handoff.packet["draft"]["input_revision"], row["input_revision"])
+        self.assertEqual(handoff.packet["draft"]["assignment_id"], "declared-A")
+        self.assertNotEqual(handoff.packet["draft"]["input_revision"], req.revision)
+        self.assertIn("не отправлен", panel.status.get())
+        self.assertEqual(json.loads(panel.draft_text.content), handoff.packet["draft"])
+        self.window.clipboard_append.assert_not_called()
+
+        # Separately verify exact public CLI packet on another explicit synthetic copy.
+        cli = output.with_name("cli-assigned.json")
+        flags[flags.index("--output-plan")+1] = cli
+        rc, out, err = run_cli(*flags, "--assignment-preview")
+        self.assertEqual((rc, err), (0, ""))
+        token = json.loads(out)["manual_assignment"]["confirmation_sha256"]
+        rc, out, err = run_cli(*flags, "--confirm-assignment", token)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(json.loads(out)["handoff"], handoff.packet)
+        self.review_action("Копировать черновик")
+        self.window.clipboard_append.assert_called_once()
+        self.assertEqual(json.loads(self.window.clipboard_append.call_args.args[0]), handoff.packet["draft"])
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        self.assertIsNone(panel.assignment_handoff)
+        self.review_action("Подготовить черновик")
+        self.assertFalse(panel.strict_draft.copyable)
+        self.assertEqual(panel.strict_draft.report["reason"], "dispatch_unconfirmed")
+
+        # Result is created only AFTER declaration. Commit only the actual selected source files.
+        fixture.plan = deepcopy(expected)
+        fixture.a = fixture.plan["tasks"][0]
+        for label, content in zip(changes.FILES, (gate.CLEAR, gate.FORBIDDEN, gate.CLEAR)):
+            fixture.repo.put(label, content)
+        fixture.repo.git("add", "--", *changes.FILES)
+        fixture.repo.git("commit", "-m", "received benign result")
+        fixture.result = fixture.repo.git("rev-parse", "HEAD")
+        fixture.entry["result_commit"] = fixture.result
+        fixture.entry["selected_files"] = changes.FILES[:2]
+        fixture.bind()
+        result = fixture.a.pop("result")
+        fixture.a.pop("review")
+        self.assertEqual(result["input_revision"], row["input_revision"])
+        other_manifest = fixture.evidence_dir / "result-manifest.json"
+        other_manifest.write_bytes(raw(fixture.manifest))
+        self.review_files["manifest"] = str(other_manifest)
+        self.review_pins["manifest"] = sha(other_manifest.read_bytes())
+        self.review_pins["plan"] = sha(output.read_bytes())
+        self.review_action("Комплект подтверждений…")
+        self.assertIsNone(panel.assignment_handoff)
+        received = output.with_name("received.json")
+        panel.choose_receipt_author = Mock(return_value="builder")
+        panel.choose_receipt_output = Mock(return_value=str(received))
+        panel.confirm_receipt_choice = Mock(return_value=True)
+        self.review_action("Подготовить запись результата…")
+        self.assertIsNotNone(panel.receipt_preview.confirmation)
+        self.review_action("Записать и открыть копию результата")
+        expected["tasks"][0]["result"] = result
+        self.assertEqual(json.loads(received.read_bytes()), expected)
+        self.assertEqual(panel.result_observation.result["verdict"], "blocked")
+        for name, copyable in (("B", False), ("C", False), ("D", True)):
+            panel.tree.selection_set(name)
+            panel.task_selected()
+            self.review_action("Подготовить черновик")
+            self.assertEqual(panel.strict_draft.copyable, copyable)
+        self.window.clipboard_append.assert_called_once()
+        self.assertEqual(before[source], (source.read_bytes(), source.stat().st_mtime_ns))
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_requires_current_ready_task_and_prework_manifest(self):
+        fixture, panel, output = self.assignment_fixture(attach=False)
+        self.review_action("Подготовить назначение…")
+        panel.choose_assignment_id.assert_not_called()
+        self.review_action("Комплект подтверждений…")
+        fixture.entry["result_commit"] = fixture.base
+        manifest = Path(self.review_files["manifest"])
+        manifest.write_bytes(raw(fixture.manifest))
+        self.review_pins["manifest"] = sha(manifest.read_bytes())
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить назначение…")
+        self.assertTrue(panel.assignment_preview is None or panel.assignment_preview.confirmation is None)
+        fixture.entry["result_commit"] = None
+        manifest.write_bytes(raw(fixture.manifest))
+        self.review_pins["manifest"] = sha(manifest.read_bytes())
+        fixture.plan["tasks"][-1]["assignment_id"] = "declared-A"
+        source = Path(self.review_files["plan"])
+        source.write_bytes(raw(fixture.plan))
+        self.review_pins["plan"] = sha(source.read_bytes())
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить назначение…")
+        self.assertTrue(panel.assignment_preview is None or panel.assignment_preview.confirmation is None)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_cancel_and_dialog_failure_never_reuses_preview(self):
+        _, panel, output = self.assignment_fixture()
+        for picker, cancelled in (("choose_assignment_id", None), ("choose_assignment_id", ""),
+                                  ("choose_assignment_output", "")):
+            with self.subTest(picker=picker):
+                self.review_action("Подготовить назначение…")
+                self.assertIsNotNone(panel.assignment_preview.confirmation)
+                with patch.object(panel, picker, return_value=cancelled):
+                    self.review_action("Подготовить назначение…")
+                self.assertIsNone(panel.assignment_preview)
+                self.assertIsNone(panel.assignment_handoff)
+                self.assertIn("не записан", panel.status.get())
+                panel.assignment_confirm.configure.assert_called_with(state="disabled")
+                self.review_action("Записать и открыть назначение")
+                self.assertFalse(output.exists())
+        panel.confirm_assignment_choice.assert_not_called()
+        self.review_action("Подготовить назначение…")
+        panel.choose_assignment_output.side_effect = OSError("picker failed")
+        self.review_action("Подготовить назначение…")
+        self.assertIsNone(panel.assignment_preview)
+        self.assertIn("Не удалось", panel.status.get())
+        panel.choose_assignment_output.side_effect = None
+        self.review_action("Подготовить назначение…")
+        panel.confirm_assignment_choice.side_effect = OSError("dialog failed")
+        self.review_action("Записать и открыть назначение")
+        self.assertIsNone(panel.assignment_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_source_manifest_policy_ci_and_collision_reconfirmed(self):
+        from project_controller import project_plan_save
+        fixture, panel, output = self.assignment_fixture(ci=True)
+        panel.confirm_assignment_choice.return_value = True
+        for path in (Path(self.review_files["plan"]), Path(self.review_files["manifest"]), fixture.policy,
+                     Path(self.review_files["ci"])):
+            with self.subTest(path=path.name):
+                self.review_action("Подготовить назначение…")
+                self.assertIsNotNone(panel.assignment_preview.confirmation)
+                replacement = path.with_name("replacement.json")
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+                self.review_action("Записать и открыть назначение")
+                self.assertFalse(output.exists())
+                self.assertIsNone(panel.assignment_preview)
+                self.assertIsNone(panel.assignment_handoff)
+                self.assertEqual(panel.plan_path, self.review_files["plan"])
+                panel.refresh_plan()
+                self.drain()
+                self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить назначение…")
+        output.write_bytes(b"untouched")
+        self.review_action("Записать и открыть назначение")
+        self.assertEqual(output.read_bytes(), b"untouched")
+        output.unlink()
+        self.review_action("Подготовить назначение…")
+        write = project_plan_save._write_bytes
+
+        def stage(fd, data):
+            write(fd, data)
+            fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+
+        with patch.object(project_plan_save, "_write_bytes", side_effect=stage):
+            self.review_action("Записать и открыть назначение")
+        self.assertFalse(output.exists())
+        self.assertIsNone(panel.assignment_handoff)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_wrong_policy_root_and_changed_id_are_not_permitted(self):
+        from dataclasses import replace
+
+        from project_controller.project_assignment_view import (
+            confirm_selected_assignment,
+        )
+        fixture, panel, output = self.assignment_fixture()
+        self.review_action("Подготовить назначение…")
+        preview = panel.assignment_preview
+        with self.assertRaises((OSError, ValueError)):
+            confirm_selected_assignment(replace(preview, assignment_id="other"))
+        external = self.second / "policy.json"
+        external.write_bytes(fixture.policy.read_bytes())
+        manifest = Path(self.review_files["manifest"])
+        for invalid in (str(external), "evidence/policy.json"):
+            fixture.entry["policy"] = invalid
+            manifest.write_bytes(raw(fixture.manifest))
+            self.review_pins["manifest"] = sha(manifest.read_bytes())
+            self.review_action("Комплект подтверждений…")
+            from project_controller import plan_transition_evidence
+            read = plan_transition_evidence.read_bound_file
+            def permitted(directory, path, limit, read=read):
+                self.assertNotEqual(path, str(external))
+                return read(directory, path, limit)
+            with patch.object(plan_transition_evidence, "read_bound_file", side_effect=permitted):
+                self.review_action("Подготовить назначение…")
+            self.assertTrue(panel.assignment_preview is None or panel.assignment_preview.confirmation is None)
+            self.assertFalse(output.exists())
+        fixture.entry["policy"] = str(fixture.policy)
+        manifest.write_bytes(raw(fixture.manifest))
+        self.review_pins["manifest"] = sha(manifest.read_bytes())
+        self.review_action("Комплект подтверждений…")
+        panel.choose_assignment_output.return_value = str(self.second / "assigned.json")
+        self.review_action("Подготовить назначение…")
+        self.assertTrue(panel.assignment_preview is None or panel.assignment_preview.confirmation is None)
+        self.assertFalse((self.second / "assigned.json").exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_handoff_copy_revalidates_both_snapshots_and_policy(self):
+        for kind in ("source", "output", "manifest", "policy", "ci"):
+            with self.subTest(kind=kind):
+                fixture, panel, output = self.assignment_fixture(ci=True)
+                panel.confirm_assignment_choice.return_value = True
+                self.review_action("Подготовить назначение…")
+                self.review_action("Записать и открыть назначение")
+                self.assertIsNotNone(panel.assignment_handoff)
+                path = {"source": Path(self.review_files["plan"]), "output": output,
+                        "manifest": Path(self.review_files["manifest"]), "policy": fixture.policy,
+                        "ci": Path(self.review_files["ci"])}[kind]
+                replacement = path.with_name("replacement.json")
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+                self.review_action("Копировать черновик")
+                self.assertIsNone(panel.assignment_handoff)
+                self.assertIn("RECHECK", panel.status.get())
+                self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_handoff_survives_confirmed_read_only_observations(self):
+        fixture, panel, output = self.assignment_fixture(ci=True)
+        panel.confirm_assignment_choice.return_value = True
+        self.review_action("Подготовить назначение…")
+        self.review_action("Записать и открыть назначение")
+        saved = panel.assignment_handoff
+        self.assertIsNotNone(saved)
+        before = {p: p.read_bytes() for p in fixture.evidence_dir.iterdir()}
+        self.review_files["comparison"] = self.review_files["plan"]
+
+        for index, action in enumerate(("Сравнить с сохранённым планом…", "Проверить план и результат"), 1):
+            with self.subTest(action=action):
+                self.review_action(action)
+                self.assertEqual(panel.plan_path, str(output))
+                self.assertEqual(panel.assignment_handoff, saved)
+                self.assertEqual(panel.draft_text.content, saved.text)
+                self.assertTrue(panel._can_copy_assignment())
+                self.assertEqual(self.window.clipboard_append.call_count, index - 1)
+                if index == 1:
+                    self.assertIsNotNone(panel.plan_comparison)
+                else:
+                    self.assertIsNotNone(panel.result_observation)
+                self.review_action("Копировать черновик")
+                self.assertEqual(self.window.clipboard_append.call_count, index)
+                self.assertEqual(self.window.clipboard_append.call_args.args[0], saved.text)
+                self.assertEqual(before, {p: p.read_bytes() for p in fixture.evidence_dir.iterdir()})
+
+        # A previously successful observation cannot substitute for copy-time checks.
+        fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+        self.review_action("Копировать черновик")
+        self.assertIsNone(panel.assignment_handoff)
+        self.assertEqual(self.window.clipboard_append.call_count, 2)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_handoff_observation_rejects_changed_inputs(self):
+        cases = (("Проверить план и результат", "manifest", True),
+                 ("Проверить план и результат", "manifest", False),
+                 ("Проверить план и результат", "ci", True),
+                 ("Сравнить с сохранённым планом…", "policy", True),
+                 ("Сравнить с сохранённым планом…", "source", True))
+        for action, kind, same_bytes in cases:
+            with self.subTest(action=action, kind=kind, same_bytes=same_bytes):
+                fixture, panel, output = self.assignment_fixture(ci=True)
+                panel.confirm_assignment_choice.return_value = True
+                self.review_action("Подготовить назначение…")
+                self.review_action("Записать и открыть назначение")
+                self.assertIsNotNone(panel.assignment_handoff)
+                self.review_files["comparison"] = self.review_files["plan"]
+                path = (fixture.policy if kind == "policy" else
+                        Path(self.review_files["plan" if kind == "source" else kind]))
+                if same_bytes:
+                    replacement = path.with_name("replacement.json")
+                    replacement.write_bytes(path.read_bytes())
+                    replacement.replace(path)
+                else:
+                    path.write_bytes(path.read_bytes() + b" ")
+                self.review_action(action)
+                # A useful comparison or current plan observation cannot prove
+                # that its original evidence and old source still match.
+                if action == "Сравнить с сохранённым планом…":
+                    self.assertIsNotNone(panel.plan_comparison)
+                else:
+                    self.assertIsNotNone(panel.result_observation)
+                    if not same_bytes:
+                        self.assertEqual(panel.result_observation.readiness["reason"], "quality_manifest_unconfirmed")
+                self.assertIsNone(panel.assignment_handoff)
+                self.assertIsNone(panel._assignment_handoff)
+                self.assertIn("Пакет назначения", panel.status.get())
+                self.assertFalse(panel._can_copy_assignment())
+                self.review_action("Копировать черновик")
+                self.window.clipboard_append.assert_not_called()
+                self.assertTrue(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_handoff_observation_failure_and_late_completion(self):
+        for action, late in (("Сравнить с сохранённым планом…", False),
+                             ("Проверить план и результат", False),
+                             ("Сравнить с сохранённым планом…", True),
+                             ("Проверить план и результат", True)):
+            with self.subTest(action=action, late=late):
+                _, panel, output = self.assignment_fixture()
+                panel.confirm_assignment_choice.return_value = True
+                self.review_action("Подготовить назначение…")
+                self.review_action("Записать и открыть назначение")
+                self.assertIsNotNone(panel.assignment_handoff)
+                self.review_files["comparison"] = str(output) if not late else self.review_files["plan"]
+                if late:
+                    buttons = {call.kwargs["text"]: call.kwargs.get("command")
+                               for call in self.widgets.Button.call_args_list}
+                    buttons[action]()
+                    panel.bind_project(None)
+                    self.drain()
+                    self.assertIsNone(panel.observation)
+                else:
+                    if action == "Проверить план и результат":
+                        replacement = output.with_name("replacement.json")
+                        replacement.write_bytes(output.read_bytes())
+                        replacement.replace(output)
+                    self.review_action(action)
+                    self.assertIn("Пакет назначения", panel.status.get())
+                self.assertIsNone(panel.assignment_handoff)
+                self.assertIsNone(panel._assignment_handoff)
+                self.review_action("Копировать черновик")
+                self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_tampered_packet_never_reaches_clipboard(self):
+        from dataclasses import replace
+        _, panel, _ = self.assignment_fixture()
+        panel.confirm_assignment_choice.return_value = True
+        self.review_action("Подготовить назначение…")
+        self.review_action("Записать и открыть назначение")
+        value = panel.assignment_handoff
+        self.assertIsNotNone(value)
+        panel._assignment_handoff = replace(value, text=value.text + " ")
+        self.review_action("Копировать черновик")
+        self.assertIsNone(panel.assignment_handoff)
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_late_selection_and_unconfirmed_reopen_keep_old_plan(self):
+        fixture, panel, output = self.assignment_fixture()
+        self.review_action("Подготовить назначение…")
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        self.assertIsNone(panel.assignment_preview)
+        self.review_action("Записать и открыть назначение")
+        panel.confirm_assignment_choice.assert_not_called()
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        self.review_action("Подготовить назначение…")
+
+        def move_task(_):
+            panel.tree.selection_set("B")
+            panel.task_selected()
+            return True
+
+        with patch.object(panel, "confirm_assignment_choice", side_effect=move_task):
+            self.review_action("Записать и открыть назначение")
+        self.assertFalse(output.exists())
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        self.review_action("Подготовить назначение…")
+        panel.confirm_assignment_choice.return_value = True
+        from project_controller import project_assignment_view
+        load = project_assignment_view.load_plan
+
+        def replaced(project, path):
+            if path == str(output):
+                replacement = output.with_name("replacement.json")
+                replacement.write_bytes(output.read_bytes())
+                replacement.replace(output)
+            return load(project, path)
+        with patch.object(project_assignment_view, "load_plan", side_effect=replaced):
+            self.review_action("Записать и открыть назначение")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+        self.assertIsNone(panel.assignment_handoff)
+        self.assertIn("Проверьте выбранное имя", panel.status.get())
+        self.window.clipboard_append.assert_not_called()
+        # A late completed preview may not activate another project.
+        panel.choose_assignment_output.return_value = str(output.with_name("another.json"))
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        buttons["Подготовить назначение…"]()
+        panel.bind_project(None)
+        self.drain()
+        self.assertIsNone(panel.assignment_preview)
+        self.assertFalse(output.with_name("another.json").exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_assignment_root_replacement_and_stale_copy_completion(self):
+        fixture, panel, output = self.assignment_fixture()
+        self.review_action("Подготовить назначение…")
+        self.assertIsNotNone(panel.assignment_preview.confirmation)
+        panel.confirm_assignment_choice.return_value = True
+        root = fixture.repo.root
+        moved = root.with_name(root.name + "-moved")
+        root.rename(moved)
+        root.mkdir()
+        try:
+            self.review_action("Записать и открыть назначение")
+            self.assertFalse(output.exists())
+            self.assertFalse((moved / "evidence" / output.name).exists())
+            self.assertIsNone(panel.assignment_handoff)
+        finally:
+            root.rmdir()
+            moved.rename(root)
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить назначение…")
+        self.review_action("Записать и открыть назначение")
+        self.assertIsNotNone(panel.assignment_handoff)
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        buttons["Копировать черновик"]()
+        panel.bind_project(None)
+        self.drain()
+        self.assertIsNone(panel.assignment_handoff)
+        self.window.clipboard_append.assert_not_called()
+
     def receipt_fixture(self, *, attach=True):
         fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
         expected = deepcopy(fixture.a.pop("result"))
