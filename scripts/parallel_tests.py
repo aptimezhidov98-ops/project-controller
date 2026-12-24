@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from project_controller.local_checks import REQUIRED_PROPERTIES
+from scripts.check_ci_properties import LocalPropertyResult
 
 Group = unittest.TestCase | unittest.TestSuite
 
@@ -54,7 +55,9 @@ def complete(passed: set[str], skipped: dict[str, str], *, properties: bool, win
             and (not properties or REQUIRED_PROPERTIES <= passed))
 
 
-class ObservedResult(unittest.TextTestResult):
+class ObservedResult(LocalPropertyResult):
+    """Keep per-test IDs alongside the local check's active-case validation."""
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.started: list[str] = []
@@ -98,7 +101,8 @@ def run_group(group: Group) -> BatchResult:
         raise TypeError("Unexpected unittest result.")
     return BatchResult(tuple(result.started), tuple(result.passed),
                        tuple((case.id(), reason) for case, reason in result.skipped),
-                       result.wasSuccessful() and not result.shouldStop and not result.expectedFailures
+                       result.consistent and result.active is None
+                       and result.wasSuccessful() and not result.shouldStop and not result.expectedFailures
                        and result.started == result.stopped and result.testsRun == len(result.started),
                        elapsed, stream.getvalue())
 
@@ -146,6 +150,7 @@ def run(workers: int) -> bool:
             if not result.matches(expected):
                 valid = False
                 print(f"Failed or incomplete group starting with {expected[0]}", result.log, file=sys.stderr)
+                continue
             passed.update(result.passed)
             skipped.update(result.skipped)
             for name in result.passed:

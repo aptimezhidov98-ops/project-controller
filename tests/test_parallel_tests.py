@@ -64,6 +64,40 @@ class ParallelTests(unittest.TestCase):
             with self.subTest(outcomes=outcomes), patch.object(result, "passed", outcomes):
                 self.assertFalse(result.matches(("a", "b")))
 
+    def test_outcome_reported_during_another_test_is_rejected(self):
+        class Misreported(unittest.TestSuite):
+            def run(self, result, debug=False):
+                first, second = self
+                result.startTest(first)
+                result.addSuccess(first)
+                if self.skip_second:
+                    result.addSkip(second, "reason")
+                else:
+                    result.addSuccess(second)
+                result.stopTest(first)
+                result.startTest(second)
+                result.stopTest(second)
+                return result
+
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                group = Misreported([example("a"), example("b")])
+                group.skip_second = skip
+                expected, = runner.plan([group])
+                self.assertFalse(runner.run_group(group).matches(expected))
+
+    def test_matching_name_cannot_substitute_for_the_active_test(self):
+        class Substitution(unittest.TestSuite):
+            def run(self, result, debug=False):
+                case, = self
+                result.startTest(case)
+                result.addSuccess(example(case.id()))
+                result.stopTest(case)
+                return result
+
+        group = Substitution([example("a")])
+        self.assertFalse(runner.run_group(group).matches(("a",)))
+
     def test_only_exact_platform_and_dependency_skips_are_allowed(self):
         self.assertEqual(runner.expected_skips(windows=False, properties=True), {})
         self.assertEqual(len(runner.expected_skips(windows=True, properties=True)), 1)
