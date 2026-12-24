@@ -1,4 +1,4 @@
-"""Optional, local timing pilot. Run from repository root with python -m scripts.parallel_tests."""
+"""Run the full controller unittest suite in spawned workers, one module per task."""
 
 import argparse
 import importlib.util

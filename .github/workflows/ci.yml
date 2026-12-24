@@ -27,8 +27,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Check CLI entry point
         run: python -m project_controller --help
-      - if: matrix.os != 'ubuntu-latest' || matrix.python != '3.12'
+      - if: runner.os != 'Windows' && (matrix.os != 'ubuntu-latest' || matrix.python != '3.12')
         run: python -m unittest discover -s tests -v
+      - name: Run full Windows suite in three processes
+        if: runner.os == 'Windows'
+        run: python -m scripts.parallel_tests --workers 3
       - name: Run full suite with required Hypothesis properties
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: |
