@@ -14,12 +14,7 @@ from project_controller.git_change_inventory import LocalGit, _run_git
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for exact pins")
-class ParseReuseTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = inventory.DiffCoverageTests()
-        self.repo.setUp()
-        self.addCleanup(self.repo.doCleanups)
-
+class ParseReuseTests(inventory.LazyDiffRepository, unittest.TestCase):
     def pins(self, modules=12, padding=0):
         for i in range(modules):
             self.repo.put(f"pkg/m{i}.py", b"def parse(value): return value\n")
@@ -30,8 +25,8 @@ class ParseReuseTests(unittest.TestCase):
             self.repo.put(f"pkg/m{i}.py", b"def parse(value): return value.strip()\n" + b"#" * padding)
         return base, self.repo.commit()
 
-    def cli(self, pins, *options, imports=True):
-        args = ["--repository", str(self.repo.root), "--base", pins[0], "--result", pins[1], "--format", "context"]
+    def cli(self, pins, *options, imports=True, root=None):
+        args = ["--repository", str(root or self.repo.root), "--base", pins[0], "--result", pins[1], "--format", "context"]
         if imports:
             args.append("--with-direct-imports")
         out, err = StringIO(), StringIO()
@@ -133,11 +128,11 @@ class ParseReuseTests(unittest.TestCase):
                           *(option + (other,) for option in (reuse, compare)
                             for other in ("--compare-direct-import-reads", "--with-static-calls", "--with-source-manifest"))):
             with self.subTest(arguments=arguments), patch("project_controller.git_change_inventory._run_git") as git:
-                self.assertEqual(self.cli(pins, *arguments)[0], 2)
+                self.assertEqual(self.cli(pins, *arguments, root="unread")[0], 2)
                 git.assert_not_called()
         for option in (compare, reuse):
             with patch("project_controller.git_change_inventory._run_git") as git:
-                self.assertEqual(self.cli(pins, *option, imports=False)[0], 2)
+                self.assertEqual(self.cli(pins, *option, imports=False, root="unread")[0], 2)
                 git.assert_not_called()
 
 

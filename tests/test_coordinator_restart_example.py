@@ -18,7 +18,6 @@ class RestartCoordinatorTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
-        self.invoke(0, "init")
 
     def command(self, *args, directory=None):
         root = self.directory if directory is None else directory
@@ -70,6 +69,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.invoke(0, "submit", "B", directory=project)["submissions"], 1)
 
     def test_inspect_rechecks_current_candidate_and_review_not_just_journal(self):
+        self.invoke(0, "init")
         self.invoke(0, "submit", "A")
         self.invoke(0, "complete", "A")
         reviewed = self.invoke(0, "review", "A")
@@ -100,6 +100,7 @@ class RestartCoordinatorTests(unittest.TestCase):
                 self.assertEqual(report["observed_facts"], reviewed["observed_facts"])
 
     def test_inspect_new_attempt_does_not_inherit_retired_review(self):
+        self.invoke(0, "init")
         for command in ("submit", "complete", "review", "reassign", "submit"):
             self.invoke(0, command, "A")
         pending = self.invoke(0, "complete", "A")
@@ -119,6 +120,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.assert_passive_inspect(0), reviewed)
 
     def test_inspect_missing_terminal_receipt_does_not_restore_verification(self):
+        self.invoke(0, "init")
         self.invoke(0, "submit", "A")
         self.invoke(0, "complete", "A")
         self.invoke(0, "review", "A")
@@ -128,6 +130,7 @@ class RestartCoordinatorTests(unittest.TestCase):
                          ("unknown", "reconcile", 1))
 
     def test_inspect_after_interruption_observes_without_recording_or_resending(self):
+        self.invoke(0, "init")
         self.invoke(75, "submit", "A", "--interrupt-after-accept")
         observed = self.assert_passive_inspect(0)
         self.assertEqual((observed["status"], observed["submissions"]), ("accepted", 1))
@@ -141,6 +144,7 @@ class RestartCoordinatorTests(unittest.TestCase):
             db.execute("UPDATE pin SET sha=?", (hashlib.sha256(current).hexdigest(),))
 
     def test_interrupted_plan_publication_requires_manual_reconciliation(self):
+        self.invoke(0, "init")
         self.invoke(0, "submit", "A")
         self.invoke(0, "complete", "A")
         plan = self.directory / "plan.json"
@@ -161,6 +165,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], before)
 
     def test_malformed_expected_plan_pin_is_invalid_evidence(self):
+        self.invoke(0, "init")
         ledger = self.directory / "coordinator.sqlite3"
         with closing(sqlite3.connect(ledger)) as connection, connection:
             connection.execute("UPDATE pin SET sha = ?", ("not-a-pin",))
@@ -169,6 +174,7 @@ class RestartCoordinatorTests(unittest.TestCase):
                          ("invalid", "unavailable_or_invalid_fixture"))
 
     def test_interruption_after_persisted_fake_accept_and_competing_restart(self):
+        self.invoke(0, "init")
         self.invoke(75, "submit", "A", "--interrupt-after-accept")
         with closing(sqlite3.connect(self.directory / "fake.sqlite3")) as fake:
             self.assertEqual(fake.execute("SELECT phase FROM receipts ORDER BY rowid").fetchall(),
@@ -205,6 +211,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.invoke(0, "inspect", "D")["submissions"], 1)
 
     def test_private_directories_do_not_share_same_identity_after_restart(self):
+        self.invoke(0, "init")
         with tempfile.TemporaryDirectory() as directory:
             other = Path(directory)
             self.invoke(0, "init", directory=other)
@@ -420,6 +427,7 @@ class RestartCoordinatorTests(unittest.TestCase):
                 self.assert_budget_debited_once(shared)
 
     def test_active_claim_without_coordinator_intent_cannot_send(self):
+        self.invoke(0, "init")
         plan = self.directory / "plan.json"
         cli = [sys.executable, "-B", "-m", "project_controller"]
         rows = subprocess.run([*cli, "plan", "--file", str(plan)], cwd=EXAMPLE.parents[1],
@@ -449,6 +457,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertFalse(ledger.exists())
 
     def test_receipt_from_another_operation_does_not_restore_current_attempt(self):
+        self.invoke(0, "init")
         accepted = self.invoke(0, "submit", "A")
         self.fake_sql("UPDATE receipts SET id = phase || ':old-operation' WHERE task = ?", ("A",))
         result = self.invoke(4, "submit", "A")
@@ -494,6 +503,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(list(shared.iterdir()), [])
 
     def test_shared_budget_replay_does_not_mix_interrupted_projects(self):
+        self.invoke(0, "init")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             other, ledger = root / "second", root / "budget"
@@ -528,6 +538,7 @@ class RestartCoordinatorTests(unittest.TestCase):
             self.assertEqual({path.name: path.read_bytes() for path in ledger.iterdir() if path.is_file()}, before)
 
     def test_missing_and_contradictory_receipts_never_retry(self):
+        self.invoke(0, "init")
         self.invoke(75, "submit", "A", "--interrupt-before-fake")
         unknown = self.invoke(4, "submit", "A")
         self.assertEqual((unknown["reason"], unknown["submissions"]), ("receipt_missing", 0))
@@ -537,6 +548,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual((invalid["reason"], invalid["submissions"]), ("contradictory_receipts", 0))
 
     def test_dependencies_require_exact_current_artifacts_after_restart(self):
+        self.invoke(0, "init")
         self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
         self.invoke(4, "submit", "A", "--lose-reply")
         self.invoke(0, "complete", "A")
@@ -559,6 +571,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.invoke(0, "submit", "C")["submissions"], 1)
 
     def test_reassignment_keeps_retired_receipts_out_of_current_attempt(self):
+        self.invoke(0, "init")
         self.invoke(0, "submit", "A")
         self.invoke(0, "complete", "A")
         first = self.invoke(0, "review", "A")
@@ -574,6 +587,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertGreater(unknown["ignored_other_attempt_receipts"], 0)
 
     def test_exact_forbidden_result_never_allows_submission_of_dependents(self):
+        self.invoke(0, "init")
         self.invoke(0, "submit", "A")
         (self.directory / "candidate-A.py").write_bytes(b"from pkg.ui import forbidden\n")
         self.invoke(0, "complete", "A")
@@ -586,6 +600,7 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
 
     def test_reassignment_recovers_exact_retirement_without_another_close_or_submit(self):
+        self.invoke(0, "init")
         self.invoke(0, "submit", "A")
         self.invoke(0, "complete", "A")
         first = self.invoke(0, "review", "A")

@@ -26,12 +26,7 @@ _SCAN = {"filtered_path", "no_applicable_target", "target_resolution_unavailable
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for pinned evidence")
-class SourceManifestTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = inventory.DiffCoverageTests()
-        self.repo.setUp()
-        self.addCleanup(self.repo.doCleanups)
-
+class SourceManifestTests(inventory.LazyDiffRepository, unittest.TestCase):
     def report(self, base, result, *flags):
         run = self.repo.call(base, result, *_CONTEXT, *flags)
         self.assertEqual((run.returncode, run.stderr), (0, b""))
@@ -265,7 +260,8 @@ class SourceManifestTests(unittest.TestCase):
         self.assertEqual(report["python_scan"]["counts"]["unparseable_or_unsupported_source"], 1)
 
     def test_new_mode_parse_error_does_not_echo_user_value(self):
-        run = self.repo.call("a" * 40, "b" * 40, "--with-source-manifest", "--format", "hidden-input-value")
+        run = inventory.call_diff_coverage("unread", "a" * 40, "b" * 40, "--with-source-manifest",
+                                          "--format", "hidden-input-value")
         self.assertEqual((run.returncode, run.stdout), (2, b""))
         self.assertNotIn(b"hidden-input-value", run.stderr)
 
