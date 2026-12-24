@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,13 +19,18 @@ from .admission import (
 from .change_set_report import empty_result_view, result_view
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
-from .local_file import is_windows_reserved, read_local_bytes, validate_local_path
+from .local_file import (
+    EvidenceReader,
+    is_windows_reserved,
+    read_local_bytes,
+    validate_local_path,
+)
 from .project_plan_save import (
     PublicationUnconfirmed,
     publish_plan_bytes,
     require_new_plan_path,
 )
-from .project_plan_view import BoundPlanBytes, PlanViewError, read_bound_plan
+from .project_plan_view import BoundPlanBytes, FileStamp, PlanViewError, read_bound_plan
 from .quality import MAX_POLICY_BYTES, MAX_SOURCE_BYTES
 from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
 from .source_paths import permitted_manifest_path
@@ -43,6 +49,23 @@ class AcceptanceRequest:
     repository: str
     ci: CIProof | None
     output: str
+
+
+@dataclass(frozen=True)
+class AcceptanceIO:
+    """Optional registered-workspace boundary, shared throughout one invocation."""
+
+    source_stamp: FileStamp
+    reader: EvidenceReader
+    root_check: Callable[[], None]
+    confirm_evidence: Callable[[], None]
+
+
+@dataclass(frozen=True)
+class AcceptanceExecution:
+    report: dict[str, object]
+    code: int
+    published: BoundPlanBytes | None = None
 
 
 @dataclass(frozen=True)
@@ -140,32 +163,56 @@ def _manual(report: dict[str, object], request: AcceptanceRequest, status: str, 
 
 def _confirm_pins(request: AcceptanceRequest, checks: ReviewedChecks) -> None:
     """Recheck only the evidence paths used by the eligible task and its ancestors."""
-    read_local_bytes(request.manifest, MAX_BYTES, expected_sha256=request.manifest_pin)
+    read = checks.reader if checks.reader is not None else read_local_bytes
+    read(request.manifest, MAX_BYTES, expected_sha256=request.manifest_pin)
     if request.ci is not None:
-        read_local_bytes(request.ci.path, MAX_BYTES, expected_sha256=request.ci.pin)
+        read(request.ci.path, MAX_BYTES, expected_sha256=request.ci.pin)
     for name in relevant_tasks(request.task, checks.tasks):
         files = checks.checks.get(name)
         task = checks.tasks[name]
         if isinstance(files, ChangeSetFiles):
-            read_local_bytes(files.policy, MAX_POLICY_BYTES, expected_sha256=task["inputs"]["quality_policy"])
+            read(files.policy, MAX_POLICY_BYTES, expected_sha256=task["inputs"]["quality_policy"])
         elif files is not None:
-            read_local_bytes(files["policy"], MAX_POLICY_BYTES, expected_sha256=task["inputs"]["quality_policy"])
-            read_local_bytes(files["original"], MAX_SOURCE_BYTES, expected_sha256=task["inputs"]["quality_original"])
-            read_local_bytes(files["candidate"], MAX_SOURCE_BYTES, expected_sha256=task["result"]["artifact_sha256"])
+            read(files["policy"], MAX_POLICY_BYTES, expected_sha256=task["inputs"]["quality_policy"])
+            read(files["original"], MAX_SOURCE_BYTES, expected_sha256=task["inputs"]["quality_original"])
+            read(files["candidate"], MAX_SOURCE_BYTES, expected_sha256=task["result"]["artifact_sha256"])
 
 
-def _prepare(request: AcceptanceRequest, *, absent: bool) -> tuple[dict[str, object], AcceptanceAssessment, _Pending | None]:
+def _source(request: AcceptanceRequest, paths: _Paths, io: AcceptanceIO | None) -> BoundPlanBytes:
+    if io is not None:
+        io.root_check()
+    source = read_bound_plan(paths.directory, paths.source)
+    if source.digest != request.plan_pin or (io is not None and source.stamp != io.source_stamp):
+        raise ValueError("Source plan observation mismatch.")
+    if io is not None:
+        io.root_check()
+    return source
+
+
+def _prepared_source_is_current(request: AcceptanceRequest, paths: _Paths, source: BoundPlanBytes,
+                                checks: ReviewedChecks, io: AcceptanceIO | None) -> None:
+    _confirm_pins(request, checks)
+    if io is not None:
+        io.confirm_evidence()
+    if _source(request, paths, io) != source:
+        raise ValueError("Source plan changed during observation.")
+
+
+def _prepare(request: AcceptanceRequest, *, absent: bool,
+             io: AcceptanceIO | None = None) -> tuple[dict[str, object], AcceptanceAssessment, _Pending | None]:
     report = empty_result_view()
     assessment = AcceptanceAssessment("incomplete")
     try:
+        if io is not None:
+            io.root_check()
         paths = _paths(request, absent=absent)
-        source = read_bound_plan(paths.directory, paths.source)
-        if source.digest != request.plan_pin:
-            raise ValueError("Source plan pin mismatch.")
+        source = _source(request, paths, io)
         document = decode_snapshot(source.data)
         plan = inspect_plan(document)
         checks = read_reviewed_checks(document, plan, request.manifest, request.manifest_pin, request.ci,
-                                      change_repository=request.repository)
+                                      change_repository=request.repository,
+                                      reader=io.reader if io is not None else None,
+                                      root_check=io.root_check if io is not None else None)
         if (looks_sensitive(request.task) or request.task not in checks.tasks
                 or checks.rows[request.task]["input_revision"] != request.revision
                 or checks.tasks[request.task]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
@@ -178,50 +225,59 @@ def _prepare(request: AcceptanceRequest, *, absent: bool) -> tuple[dict[str, obj
         if not isinstance(files, ChangeSetFiles):
             return report, AcceptanceAssessment("incomplete", assessment.findings), None
         data = _prospective(document, request)
-        _confirm_pins(request, checks)
-        if read_bound_plan(paths.directory, paths.source) != source:
-            raise ValueError("Source plan changed during observation.")
+        _prepared_source_is_current(request, paths, source, checks, io)
         token = _token(request, paths, source, report, data, files.policy)
         return report, assessment, _Pending(paths, data, token)
     except (OSError, ValueError):
         return report, AcceptanceAssessment("incomplete", assessment.findings), None
 
 
-def preview_acceptance(request: AcceptanceRequest) -> tuple[dict[str, object], int]:
-    report, assessment, pending = _prepare(request, absent=True)
+def preview_acceptance(request: AcceptanceRequest, *, io: AcceptanceIO | None = None) -> tuple[dict[str, object], int]:
+    report, assessment, pending = _prepare(request, absent=True, io=io)
     _manual(report, request, assessment.status, "fresh_candidate_observation", pending, findings=assessment.findings)
     return report, 0 if assessment.status == "eligible" else 3 if assessment.status == "blocked" else 4
 
 
-def accept_result(request: AcceptanceRequest, confirmation: str) -> tuple[dict[str, object], int]:
-    report, assessment, pending = _prepare(request, absent=True)
+def execute_acceptance(request: AcceptanceRequest, confirmation: str, *,
+                       io: AcceptanceIO | None = None) -> AcceptanceExecution:
+    """Return the writer-confirmed physical observation to the workspace as well."""
+    report, assessment, pending = _prepare(request, absent=True, io=io)
     if pending is None:
         _manual(report, request, assessment.status, "fresh_candidate_unconfirmed", findings=assessment.findings)
-        return report, 3 if assessment.status == "blocked" else 4
+        return AcceptanceExecution(report, 3 if assessment.status == "blocked" else 4)
     if pending.token != confirmation:
         _manual(report, request, "incomplete", "confirmation_mismatch")
-        return report, 4
+        return AcceptanceExecution(report, 4)
 
     def current() -> None:
-        _, _, observed = _prepare(request, absent=False)
+        _, _, observed = _prepare(request, absent=False, io=io)
         if observed != pending:
             raise PlanViewError("Fresh acceptance evidence changed.")
 
     def reopen() -> BoundPlanBytes:
         current()
-        return read_bound_plan(pending.paths.directory, pending.paths.output)
+        published = read_bound_plan(pending.paths.directory, pending.paths.output)
+        if io is not None:
+            io.root_check()
+            io.confirm_evidence()
+        return published
 
     try:
         published = publish_plan_bytes(pending.paths.directory, pending.paths.output, pending.data,
                                        current=current, reopen=reopen)
     except PublicationUnconfirmed:
         _manual(report, request, "publication_unconfirmed", "check_selected_destination")
-        return report, 4
+        return AcceptanceExecution(report, 4)
     except PlanViewError:
         _manual(report, request, "incomplete", "publication_not_permitted")
-        return report, 4
+        return AcceptanceExecution(report, 4)
     _manual(report, request, "published", "new_plan_snapshot")
     manual = report["manual_acceptance"]
     assert isinstance(manual, dict)
     manual["output_sha256"] = published.digest
-    return report, 0
+    return AcceptanceExecution(report, 0, published)
+
+
+def accept_result(request: AcceptanceRequest, confirmation: str) -> tuple[dict[str, object], int]:
+    outcome = execute_acceptance(request, confirmation)
+    return outcome.report, outcome.code

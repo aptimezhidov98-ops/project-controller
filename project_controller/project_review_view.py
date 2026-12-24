@@ -1,7 +1,9 @@
-"""Read-only workspace review of the same pinned inputs used by the local CLI."""
+"""Workspace review and explicit manual acceptance using the existing local core."""
 
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
+from typing import Literal
 
 from .admission import (
     AcceptanceAssessment,
@@ -12,11 +14,20 @@ from .admission import (
 from .change_set_report import result_view
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
+from .manual_acceptance import (
+    AcceptanceExecution,
+    AcceptanceIO,
+    AcceptanceRequest,
+    execute_acceptance,
+    preview_acceptance,
+)
 from .plan_readiness import MAX_MEMBER_VISITS, ReadinessReport, readiness_view
 from .project_plan_view import (
+    EvidenceStamps,
     PlanObservation,
     PlanViewError,
     ProjectEvidenceReader,
+    load_plan,
     project_root_access,
     read_observed_plan,
     require_project_available,
@@ -35,6 +46,7 @@ class ReviewBundle:
     manifest: str
     manifest_pin: str
     ci: CIProof | None
+    plan_pin_origin: Literal["independent_expected", "locally_generated"] = "independent_expected"
 
     def __post_init__(self) -> None:
         if ((self.project.id, self.project.path, self.project.device, self.project.inode)
@@ -103,6 +115,141 @@ def observe_review(bundle: ReviewBundle, task_id: str) -> ResultPanelObservation
         read_observed_plan(bundle.project, bundle.plan)
     require_project_available(bundle.project)
     return observed
+
+
+@dataclass(frozen=True)
+class AcceptancePreview:
+    bundle: ReviewBundle
+    task_id: str
+    output: str
+    request: AcceptanceRequest
+    report: dict[str, object]
+    code: int
+    confirmation: str | None
+    stamps: EvidenceStamps
+
+
+@dataclass(frozen=True)
+class AcceptedPlanOutcome:
+    report: dict[str, object]
+    code: int
+    new_bundle: ReviewBundle | None = None
+    new_review: ResultPanelObservation | None = None
+
+
+def _acceptance_request(bundle: ReviewBundle, task_id: str, output: str) -> AcceptanceRequest:
+    selected = next((task for task in bundle.plan.tasks if task.id == task_id), None)
+    if selected is None or not selected.change_set or selected.input_revision is None or looks_sensitive(task_id):
+        raise PlanViewError("Для выбранной задачи ручная приёмка не подтверждена.")
+    relative = selected_project_path(bundle.project, output)
+    source = Path(bundle.plan.relative_path)
+    if (relative.parent != source.parent or relative.name.casefold() == source.name.casefold()
+            or relative.suffix.lower() != ".json" or not permitted_manifest_path(relative.as_posix())):
+        raise PlanViewError("Выберите отдельное новое имя .json рядом с исходным планом.")
+    return AcceptanceRequest(str(Path(bundle.project.path) / source), task_id, selected.input_revision,
+                             bundle.manifest, bundle.manifest_pin, bundle.plan_pin, bundle.project.path,
+                             bundle.ci, str(Path(bundle.project.path) / relative))
+
+
+def _acceptance_io(bundle: ReviewBundle, reader: ProjectEvidenceReader) -> AcceptanceIO:
+    return AcceptanceIO(bundle.plan.stamp, reader, partial(require_project_available, bundle.project), reader.confirm)
+
+
+def _manual_fields(report: dict[str, object]) -> dict:
+    manual = report.get("manual_acceptance")
+    return manual if isinstance(manual, dict) else {}
+
+
+def preview_selected_acceptance(bundle: ReviewBundle, task_id: str, output: str) -> AcceptancePreview:
+    request = _acceptance_request(bundle, task_id, output)
+    reader = ProjectEvidenceReader(bundle.project)
+    with project_root_access(bundle.project):
+        read_observed_plan(bundle.project, bundle.plan)
+        report, code = preview_acceptance(request, io=_acceptance_io(bundle, reader))
+        confirmation = _manual_fields(report).get("confirmation_sha256")
+        if code == 0:
+            reader.confirm()
+            read_observed_plan(bundle.project, bundle.plan)
+            if not isinstance(confirmation, str) or not is_input_revision(confirmation):
+                raise PlanViewError("Предварительный просмотр не подтверждён.")
+        else:
+            confirmation = None
+    require_project_available(bundle.project)
+    return AcceptancePreview(bundle, task_id, request.output, request, report, code, confirmation, reader.snapshot())
+
+
+def _uncertain(execution: AcceptanceExecution) -> AcceptedPlanOutcome:
+    manual = {**_manual_fields(execution.report), "status": "publication_unconfirmed",
+              "reason": "workspace_reopen_unconfirmed", "output_sha256": None}
+    return AcceptedPlanOutcome({**execution.report, "manual_acceptance": manual}, 4)
+
+
+def _open_accepted(preview: AcceptancePreview, execution: AcceptanceExecution) -> AcceptedPlanOutcome:
+    bundle = preview.bundle
+    published = execution.published
+    if published is None:
+        return _uncertain(execution)
+    opened = load_plan(bundle.project, preview.output)
+    if (opened.stamp != published.stamp or opened.digest != published.digest
+            or opened.digest != _manual_fields(execution.report).get("output_sha256")):
+        return _uncertain(execution)
+    new_bundle = ReviewBundle(bundle.project, opened, opened.digest, bundle.manifest, bundle.manifest_pin,
+                              bundle.ci, plan_pin_origin="locally_generated")
+    try:
+        observation = observe_review(new_bundle, preview.task_id)
+    except (OSError, ValueError):
+        # The writer confirmed the local copy. Later evidence may have
+        # changed; readiness is a separate observation, not a second write.
+        observation = None
+    read_observed_plan(bundle.project, opened)
+    return AcceptedPlanOutcome(execution.report, 0, new_bundle, observation)
+
+
+def confirm_selected_acceptance(preview: AcceptancePreview) -> AcceptedPlanOutcome:
+    """Consume only a fresh explicit preview; use the shared no-clobber writer."""
+    bundle = preview.bundle
+    request = _acceptance_request(bundle, preview.task_id, preview.output)
+    if (preview.code != 0 or preview.confirmation is None or request != preview.request
+            or not is_input_revision(preview.confirmation)):
+        raise PlanViewError("Нужно заново подготовить и подтвердить приёмку.")
+    reader = ProjectEvidenceReader(bundle.project, expected=preview.stamps)
+    execution = None
+    try:
+        with project_root_access(bundle.project):
+            read_observed_plan(bundle.project, bundle.plan)
+            execution = execute_acceptance(request, preview.confirmation, io=_acceptance_io(bundle, reader))
+            if execution.code != 0:
+                return AcceptedPlanOutcome(execution.report, execution.code)
+            outcome = _open_accepted(preview, execution)
+        require_project_available(bundle.project)
+        return outcome
+    except Exception:  # noqa: BLE001 - any known publication must not be reported as a failed write.
+        if execution is not None and execution.code == 0:
+            return _uncertain(execution)
+        raise
+
+
+def acceptance_status(report: dict[str, object]) -> str:
+    status = _manual_fields(report).get("status")
+    return status if isinstance(status, str) else "incomplete"
+
+
+def acceptance_preview_text(preview: AcceptancePreview) -> str:
+    if preview.code == 0 and preview.confirmation is not None:
+        commit = preview.report.get("result_commit")
+        return (f"Предварительный просмотр · задача {preview.task_id}\n"
+                f"Коммит результата: {commit}\nНовое имя: {Path(preview.output).name}\n"
+                "Только решение reviewed → accepted в новой копии. "
+                "До вашего отдельного подтверждения запись не выполняется.")
+    return "Предварительный просмотр не подтверждён. Копия не создана." + acceptance_failure_text(preview.report)
+
+
+def acceptance_failure_text(report: dict[str, object]) -> str:
+    parts: list[str] = []
+    findings = _manual_fields(report).get("findings")
+    if isinstance(findings, list):
+        parts.extend(_id(item["task"]) + ": " + _reason(item["reason"]) for item in findings)
+    return "\n" + "\n".join(parts) if parts else ""
 
 
 _PREPARATION = {
@@ -239,7 +386,8 @@ def _finding_text(value: ResultPanelObservation) -> list[str]:
 def _details(value: ResultPanelObservation) -> list[str]:
     bundle = value.bundle
     parts = ["", "Отпечаток наблюдаемого плана: " + bundle.plan.digest,
-             "Независимо ожидаемый SHA-256 плана: " + bundle.plan_pin,
+             ("SHA-256 локально созданной копии: " if bundle.plan_pin_origin == "locally_generated"
+              else "Независимо ожидаемый SHA-256 плана: ") + bundle.plan_pin,
              "Ожидаемый SHA-256 комплекта качества: " + bundle.manifest_pin]
     if bundle.ci is not None:
         parts.append("Ожидаемый SHA-256 документа CI: " + bundle.ci.pin)
@@ -267,5 +415,5 @@ def review_text(value: ResultPanelObservation, *, detailed: bool = False) -> str
     if detailed:
         parts.extend(_details(value))
     parts.extend(("", "Наблюдение не удостоверяет личность проверяющего. Проверки CI не запускались.",
-                  "Разрешение на исполнение не оценено. Приёмка, запись и строгий черновик здесь ещё не выполняются."))
+                  "Разрешение на исполнение не оценено. Приёмка записывается только после отдельного подтверждения. Строгий черновик пока недоступен."))
     return "\n".join(parts)

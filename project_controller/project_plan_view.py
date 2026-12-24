@@ -311,12 +311,19 @@ def read_bound_plan(directory: DirectoryRef, path: str) -> BoundPlanBytes:
     return _read(directory, selected_project_path(directory, path), MAX_BYTES)
 
 
+EvidenceStamps = tuple[tuple[Path, FileStamp], ...]
+
+
 class ProjectEvidenceReader:
     """One bounded observation of pinned files inside a registered directory."""
 
-    def __init__(self, project: Project):
+    def __init__(self, project: Project, *, expected: EvidenceStamps | None = None):
         self.project = project
+        self._expected = dict(expected) if expected is not None else None
         self._stamps: dict[Path, FileStamp] = {}
+
+    def snapshot(self) -> EvidenceStamps:
+        return tuple(sorted(self._stamps.items(), key=lambda item: item[0].as_posix()))
 
     def __call__(self, path: str, limit: int, *, expected_sha256: str | None = None) -> bytes:
         relative = selected_project_path(self.project, path)
@@ -330,12 +337,16 @@ class ProjectEvidenceReader:
             raise
         if observed.digest != expected_sha256:
             raise LocalFileError("digest_mismatch")
+        if self._expected is not None and self._expected.get(relative) != observed.stamp:
+            raise PlanViewError("Файл подтверждений заменён после предварительного просмотра.")
         if self._stamps.setdefault(relative, observed.stamp) != observed.stamp:
             raise PlanViewError("Комплект изменился во время проверки.")
         return observed.data
 
     def confirm(self) -> None:
         """Discard the whole observation if a file read successfully has since changed."""
+        if self._expected is not None and self._stamps != self._expected:
+            raise PlanViewError("Набор прочитанных подтверждений изменился после предварительного просмотра.")
         for relative, stamp in self._stamps.items():
             _confirm(self.project, relative, stamp)
         require_project_available(self.project)
