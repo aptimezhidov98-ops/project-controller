@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from functools import cached_property
 from pathlib import Path
 
 import test_gate_local as gate_fixture
@@ -13,6 +14,29 @@ from test_quality_python import FILE, TASK, raw, sha
 
 ROOT = Path(__file__).resolve().parents[1]
 GIT = shutil.which("git")
+
+
+def call_diff_coverage(root, base, result, *extra):
+    return subprocess.run((sys.executable, "-B", "-m", "project_controller", "diff-coverage",
+                           "--repository", str(root), "--base", base, "--result", result,
+                           *map(str, extra)), cwd=ROOT, capture_output=True, timeout=15, check=False)
+
+
+def new_diff_repository(owner):
+    repo = DiffCoverageTests()
+    owner.addCleanup(repo.doCleanups)
+    repo.setUp()
+    return repo
+
+
+class LazyDiffRepository:
+    """Each test gets its own real repository only if it reads or writes one."""
+
+    @cached_property
+    def repo(self):
+        repo = new_diff_repository(self)
+        self.addCleanup(self.__dict__.pop, "repo", None)
+        return repo
 
 
 @unittest.skipUnless(GIT, "Git is required for local change coverage")
@@ -40,9 +64,7 @@ class DiffCoverageTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def call(self, base, result, *extra):
-        return subprocess.run((sys.executable, "-B", "-m", "project_controller", "diff-coverage",
-                               "--repository", str(self.root), "--base", base, "--result", result,
-                               *map(str, extra)), cwd=ROOT, capture_output=True, timeout=15, check=False)
+        return call_diff_coverage(self.root, base, result, *extra)
 
     def report(self, base, result, *extra):
         run = self.call(base, result, *extra)

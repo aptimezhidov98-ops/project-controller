@@ -13,26 +13,24 @@ from project_controller.git_change_inventory import _run_git
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for local context comparisons")
-class ContextReadComparisonTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = inventory.DiffCoverageTests()
-        self.repo.setUp()
-        self.addCleanup(self.repo.doCleanups)
-
-    def pins(self, clients=10, *, malformed=False):
+class ContextReadComparisonTests(inventory.LazyDiffRepository, unittest.TestCase):
+    def base_commit(self, clients=10, *, malformed=False):
         self.repo.put("pkg/api.py", b"def parse(value): return value\n")
         for number in range(clients):
             self.repo.put(f"pkg/client_{number:02}.py", b"from pkg.api import parse\n")
         if malformed:
             self.repo.put("pkg/bad.py", b"def broken(:\n")
-        base = self.repo.commit()
+        return self.repo.commit()
+
+    def pins(self, clients=10, *, malformed=False):
+        base = self.base_commit(clients, malformed=malformed)
         self.repo.put("pkg/api.py", b"def parse(value): return value.strip()\n")
         return base, self.repo.commit()
 
-    def run_context(self, base, result, *flags, imports=True):
+    def run_context(self, base, result, *flags, imports=True, root=None):
         out = StringIO()
         error = StringIO()
-        argv = ["--repository", str(self.repo.root), "--base", base, "--result", result,
+        argv = ["--repository", str(root or self.repo.root), "--base", base, "--result", result,
                 "--format", "context"]
         if imports:
             argv.append("--with-direct-imports")
@@ -83,7 +81,7 @@ class ContextReadComparisonTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)["auto"]["mode_used"], "sequential")
 
     def test_unavailable_commit_does_not_leak_path(self):
-        base, _ = self.pins()
+        base = self.base_commit()
         code, raw, error = self.run_context(base, "f" * 40, "--compare-direct-import-reads")
         self.assertEqual((code, error), (4, ""))
         report = json.loads(raw)
@@ -92,7 +90,7 @@ class ContextReadComparisonTests(unittest.TestCase):
         self.assertNotIn(str(self.repo.root), raw)
 
     def test_invalid_options_rejected_before_io(self):
-        base, result = self.pins(2)
+        base, result = "a" * 40, "b" * 40
         scenarios = [
             (("--direct-import-read-mode", "sequential"), False),
             (("--compare-direct-import-reads",), False),
@@ -104,7 +102,7 @@ class ContextReadComparisonTests(unittest.TestCase):
         for flags, imports in scenarios:
             with self.subTest(flags=flags, imports=imports), patch(
                     "project_controller.git_change_inventory._run_git") as transport:
-                code, raw, _ = self.run_context(base, result, *flags, imports=imports)
+                code, raw, _ = self.run_context(base, result, *flags, imports=imports, root="unread")
                 self.assertEqual((code, raw), (2, ""))
                 transport.assert_not_called()
 
@@ -120,7 +118,10 @@ class ContextReadComparisonTests(unittest.TestCase):
         self.assertEqual((report["auto"]["mode_used"], report["auto"]["unverified"]), ("batch", 11))
 
     def test_no_targets_does_not_read_or_claim_speedup(self):
-        base, _ = self.pins(2)
+        base, result = self.pins(2)
+        # A mistaken comparison against current HEAD must not satisfy this case.
+        self.assertNotEqual(base, result)
+        self.assertEqual(self.repo.git("rev-parse", "HEAD"), result)
         code, raw, _ = self.run_context(base, base, "--compare-direct-import-reads")
         self.assertEqual(code, 4)  # Existing brief marks the unscanned scope incomplete.
         report = json.loads(raw)

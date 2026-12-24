@@ -60,11 +60,15 @@ class ChangeSetResultTests(unittest.TestCase):
 
     def bind(self, *, verdict="success", reviewer="reviewer"):
         # Independent oracle: reconstruct the canonical tuple from actual Git plumbing.
-        tree = self.repo.git("rev-parse", self.result + "^{tree}")
-        base_tree = self.repo.git("rev-parse", self.base + "^{tree}")
-        entries = [[label, "modified", "100644", "100644",
-                    self.repo.git("rev-parse", self.base + ":" + label),
-                    self.repo.git("rev-parse", self.result + ":" + label)] for label in FILES]
+        queries = (self.result + "^{tree}", self.base + "^{tree}",
+                   *(f"{oid}:{label}" for label in FILES for oid in (self.base, self.result)))
+        oids = self.repo.git("rev-parse", *queries).splitlines()
+        self.assertEqual(len(oids), len(queries))
+        for oid in oids:
+            self.assertRegex(oid, r"\A[0-9a-f]{40}\Z")
+        tree, base_tree, *file_oids = oids
+        entries = [[label, "modified", "100644", "100644", *file_oids[2 * i:2 * i + 2]]
+                   for i, label in enumerate(FILES)]
         digest = hashlib.sha256(json.dumps(["pc-change-set-v1", self.base, self.result, base_tree, tree, entries],
                                            ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
         row = next(r for r in inspect_plan(self.plan)["tasks"] if r["id"] == "A")

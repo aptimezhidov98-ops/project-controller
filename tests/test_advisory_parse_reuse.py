@@ -18,12 +18,7 @@ FLAGS = ("--compare-complexity", "--compare-duplicates", "--compare-tests",
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for exact local observations")
-class AdvisoryReuseCLI(unittest.TestCase):
-    def setUp(self):
-        self.repo = inventory.DiffCoverageTests()
-        self.repo.setUp()
-        self.addCleanup(self.repo.doCleanups)
-
+class AdvisoryReuseCLI(inventory.LazyDiffRepository, unittest.TestCase):
     def pins(self, size=6):
         for index in range(size):
             self.repo.put(f"tests/test_mod{index}.py", f"def test_{index}(x=None): return x\n".encode())
@@ -57,10 +52,10 @@ class AdvisoryReuseCLI(unittest.TestCase):
         self.assertNotIn("test_mod", json.dumps(report))
 
 
-    def local(self, pins, *options):
+    def local(self, pins, *options, root=None):
         with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             try:
-                code = diff_coverage_command(["--repository", str(self.repo.root), "--base", pins[0],
+                code = diff_coverage_command(["--repository", str(root or self.repo.root), "--base", pins[0],
                                               "--result", pins[1], *options])
             except SystemExit as error:
                 code = error.code
@@ -143,7 +138,7 @@ class AdvisoryReuseCLI(unittest.TestCase):
                         (*FLAGS, "--compare-advisory-parse-reuse", "--assess-change"),
                         (*FLAGS, "--compare-advisory-parse-reuse", "--reviewed-plan", "unread")):
             with self.subTest(flags=options), patch("project_controller.git_change_inventory._run_git") as git:
-                self.assertEqual(self.local(("a"*40, "b"*40), *options)[0], 2)
+                self.assertEqual(self.local(("a"*40, "b"*40), *options, root="unread")[0], 2)
                 git.assert_not_called()
 
     def test_not_applicable_and_cap_fallback_do_not_claim_parse_reduction(self):
