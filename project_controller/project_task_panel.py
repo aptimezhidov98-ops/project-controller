@@ -21,9 +21,16 @@ from .project_plan_view import (
     prepare_observed_draft,
 )
 from .project_review_view import (
+    AcceptancePreview,
+    AcceptedPlanOutcome,
     ResultPanelObservation,
     ReviewBundle,
+    acceptance_failure_text,
+    acceptance_preview_text,
+    acceptance_status,
+    confirm_selected_acceptance,
     observe_review,
+    preview_selected_acceptance,
     review_text,
 )
 from .workspace_store import Project
@@ -109,6 +116,10 @@ class ProjectTaskPanel:
         self.choose_ci = self._ask_ci
         self.review_bundle: ReviewBundle | None = None
         self.result_observation: ResultPanelObservation | None = None
+        self.acceptance_preview: AcceptancePreview | None = None
+        self._acceptance_dialog_open = False
+        self.choose_acceptance_output = self._pick_acceptance_output
+        self.confirm_acceptance_choice = self._ask_acceptance
         self._review_detailed = False
         self.project: Project | None = None
         self.plan_path: str | None = None
@@ -215,17 +226,17 @@ class ProjectTaskPanel:
         frame = ttk.Frame(notebook, padding=4)
         notebook.add(frame, text="Проверка и приёмка")
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(4, weight=1)
-        self.review_choose = ttk.Button(frame, text="Комплект подтверждений…", command=self.choose_review_bundle)
-        self.review_choose.grid(row=0, column=0, sticky="w")
-        self.review_check = ttk.Button(frame, text="Проверить план и результат", command=self.check_review)
-        self.review_check.grid(row=1, column=0, sticky="w", pady=4)
-        self.review_reset = ttk.Button(frame, text="Отсоединить комплект", command=self.clear_review_bundle)
-        self.review_reset.grid(row=2, column=0, sticky="w")
-        self.review_details = ttk.Button(frame, text="Показать точные отпечатки", command=self.toggle_review_details)
-        self.review_details.grid(row=3, column=0, sticky="w", pady=4)
+        controls = ttk.Frame(frame)
+        controls.grid(row=0, column=0, sticky="ew")
+        frame.rowconfigure(1, weight=1)
+        self.review_choose = ttk.Button(controls, text="Комплект подтверждений…", command=self.choose_review_bundle)
+        self.review_check = ttk.Button(controls, text="Проверить план и результат", command=self.check_review)
+        self.review_reset = ttk.Button(controls, text="Отсоединить комплект", command=self.clear_review_bundle)
+        self.review_details = ttk.Button(controls, text="Показать точные отпечатки", command=self.toggle_review_details)
+        self.acceptance_prepare = ttk.Button(controls, text="Подготовить приёмку…", command=self.prepare_acceptance)
+        self.acceptance_confirm = ttk.Button(controls, text="Подтвердить и открыть копию", command=self.confirm_acceptance)
         area = ttk.Frame(frame)
-        area.grid(row=4, column=0, sticky="nsew")
+        area.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
         area.columnconfigure(0, weight=1)
         area.rowconfigure(0, weight=1)
         self.review_text = tk.Text(area, wrap="word", font="TkDefaultFont", width=1, height=8,
@@ -234,6 +245,22 @@ class ProjectTaskPanel:
         self.review_text.configure(yscrollcommand=scroll.set)
         self.review_text.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
+        self._layout_review_controls(wide=False)
+        frame.bind("<Configure>", self._resize_review_controls)
+
+    def _layout_review_controls(self, *, wide: bool) -> None:
+        pairs = ((self.review_choose, self.review_check), (self.review_reset, self.review_details),
+                 (self.acceptance_prepare, self.acceptance_confirm))
+        for index, pair in enumerate(pairs):
+            for column, button in enumerate(pair):
+                row = index if wide else 2 * index + column
+                button.grid(row=row, column=column if wide else 0, sticky="w", padx=(0, 4), pady=2)
+
+    def _resize_review_controls(self, event) -> None:
+        width = max(self.review_choose.winfo_reqwidth() + self.review_check.winfo_reqwidth(),
+                    self.review_reset.winfo_reqwidth() + self.review_details.winfo_reqwidth(),
+                    self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth())
+        self._layout_review_controls(wide=event.width >= width + 16)
 
     def _ask_pin(self, kind: str) -> str | None:
         from tkinter import simpledialog
@@ -289,6 +316,7 @@ class ProjectTaskPanel:
             return
         self._generation += 1
         self.review_bundle = bundle
+        self.acceptance_preview = None
         self.result_observation = self.quality = self.draft = None
         self.status.set("Комплект выбран, но ещё не проверен.")
         self._render()
@@ -297,6 +325,7 @@ class ProjectTaskPanel:
         if not self._ready or self.editor is not None:
             return
         self._generation += 1
+        self.acceptance_preview = None
         self.review_bundle = self.result_observation = self.draft = None
         self.status.set("Комплект отсоединён. Готовность по подтверждениям не оценивается.")
         self._render()
@@ -308,6 +337,7 @@ class ProjectTaskPanel:
             return
         self._generation += 1
         token = self._generation
+        self.acceptance_preview = None
         self.result_observation = self.draft = None
         self.status.set("Проверяю закреплённый комплект; исходники не выполняются…")
         self._render()
@@ -319,6 +349,126 @@ class ProjectTaskPanel:
                 and self.observation == value.bundle.plan and self.task_id == value.task_id):
             self.result_observation = value
             self.status.set("Локальное наблюдение завершено. Ничего не принято и не отправлено.")
+            self._render()
+        self.changed()
+
+    def _pick_acceptance_output(self, bundle: ReviewBundle) -> str:
+        from tkinter import filedialog
+
+        source = Path(bundle.project.path) / bundle.plan.relative_path
+        value = filedialog.asksaveasfilename(parent=self.root, initialdir=str(source.parent),
+                                            initialfile=source.stem + "-accepted.json", defaultextension=".json",
+                                            filetypes=(("JSON", "*.json"),),
+                                            title="Выберите новое имя копии принятого плана")
+        return value if isinstance(value, str) else ""
+
+    def _ask_acceptance(self, preview: AcceptancePreview) -> bool:
+        from tkinter import messagebox
+
+        return messagebox.askyesno(
+            "Подтвердить ручную приёмку",
+            acceptance_preview_text(preview) + "\nПерезапись запрещена. Исполнители не запускаются. Подтвердить?",
+            parent=self.root,
+        )
+
+    def _same_review(self, generation: int, bundle: ReviewBundle, task_id: str) -> bool:
+        return (generation == self._generation and self.project == bundle.project
+                and self.observation == bundle.plan and self.review_bundle == bundle
+                and self.task_id == task_id and self.editor is None)
+
+    def _can_preview(self) -> bool:
+        value = self.result_observation
+        return (self._ready and not self._acceptance_dialog_open and value is not None and self._same_review(self._generation, value.bundle, value.task_id)
+                and value.eligibility is not None and value.eligibility.status == "eligible" and not value.limit_reached)
+
+    def _can_confirm(self) -> bool:
+        value = self.acceptance_preview
+        return (self._ready and not self._acceptance_dialog_open and value is not None and value.confirmation is not None
+                and self._same_review(self._generation, value.bundle, value.task_id))
+
+    def prepare_acceptance(self) -> None:
+        value = self.result_observation
+        if not self._can_preview() or value is None:
+            return
+        self._generation += 1
+        token = self._generation
+        self.acceptance_preview = None
+        self._render()
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            output = self.choose_acceptance_output(value.bundle)
+        except Exception:  # noqa: BLE001 - picker failure never supplies a confirmation.
+            self.status.set("Не удалось выбрать новое имя.")
+            return
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if (not output or not self._ready or not self._same_review(token, value.bundle, value.task_id)):
+            return
+        self.status.set("Заново проверяю все обязательные подтверждения для новой копии…")
+        self.start(partial(preview_selected_acceptance, value.bundle, value.task_id, output),
+                   partial(self._acceptance_prepared, token), failure=partial(self._acceptance_failed, token))
+
+    def _acceptance_prepared(self, token: int, preview: AcceptancePreview) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            self.acceptance_preview = preview
+            if preview.code != 0:
+                self.result_observation = None
+            self.status.set("Предварительный просмотр готов. Файл ещё не записан." if preview.confirmation else
+                            "RECHECK: Предварительная приёмка не подтверждена.")
+            self._render()
+        self.changed()
+
+    def confirm_acceptance(self) -> None:
+        preview = self.acceptance_preview
+        if not self._can_confirm() or preview is None:
+            return
+        before = self._generation
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            confirmed = self.confirm_acceptance_choice(preview)
+        except Exception:  # noqa: BLE001 - dialog failure never supplies a confirmation.
+            self.status.set("Подтверждение не получено.")
+            return
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if (confirmed is not True or not self._ready or self.acceptance_preview is not preview
+                or not self._same_review(before, preview.bundle, preview.task_id)):
+            return
+        self._generation += 1
+        token = self._generation
+        self.acceptance_preview = self.result_observation = self.draft = None
+        self.status.set("Повторно сверяю комплект и сохраняю только новое имя…")
+        self._render()
+        self.start(partial(confirm_selected_acceptance, preview),
+                   partial(self._acceptance_confirmed, token, preview), failure=partial(self._acceptance_failed, token))
+
+    def _acceptance_confirmed(self, token: int, preview: AcceptancePreview, outcome: AcceptedPlanOutcome) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            bundle = outcome.new_bundle
+            if outcome.code == 0 and bundle is not None:
+                self._clear_observation()
+                self.plan_path = preview.output
+                self._populate_plan(bundle.plan, preview.task_id)
+                self.review_bundle = bundle
+                self.result_observation = outcome.new_review
+                note = "" if outcome.new_review is not None else " Готовность нужно проверить заново."
+                self.status.set("Новая копия принята, записана и подтверждена; исходный план не изменён." + note)
+            elif acceptance_status(outcome.report) == "publication_unconfirmed":
+                self.status.set("RECHECK: Копия могла быть создана. Проверьте выбранное имя, не повторяйте запись наугад.")
+            else:
+                self.status.set("RECHECK: Приёмка не подтверждена. Исходный снимок остался выбранным."
+                                + acceptance_failure_text(outcome.report))
+            self._render()
+        self.changed()
+
+    def _acceptance_failed(self, token: int, _message: str) -> None:
+        if token == self._generation:
+            self.acceptance_preview = self.result_observation = None
+            self.status.set("RECHECK: Операция не подтверждена. Проверьте выбранное имя и обновите подтверждения.")
             self._render()
         self.changed()
 
@@ -340,7 +490,9 @@ class ProjectTaskPanel:
             text = ("Выберите текущий план, затем комплект подтверждений внутри папки проекта. "
                     "Ожидаемые SHA-256 получайте независимо от проверяемых файлов. "
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
-                    "приёмка и строгий черновик из этого экрана пока недоступны.")
+                    "приёмка новой копии возможна только после отдельного просмотра и подтверждения; строгий черновик пока недоступен.")
+        if self.acceptance_preview is not None:
+            text += "\n\n" + acceptance_preview_text(self.acceptance_preview)
         self.review_details.configure(text="Скрыть точные отпечатки" if self._review_detailed else "Показать точные отпечатки")
         self.review_text.configure(state="normal")
         self.review_text.delete("1.0", "end")
@@ -395,6 +547,7 @@ class ProjectTaskPanel:
     def _clear_observation(self) -> None:
         self.observation = self.quality = self.draft = None
         self.review_bundle = self.result_observation = None
+        self.acceptance_preview = None
         self.task_id = None
         self.label = ""
         self.scope.set("")
@@ -412,6 +565,8 @@ class ProjectTaskPanel:
         return path
 
     def _open_editor(self, project: Project, draft: PlanDraft, source: PlanObservation | None) -> None:
+        self.acceptance_preview = None
+        self._render_review()
         self.editor = PlanEditor(self.tk, self.ttk, self.root, project, draft, source=source,
                                  submit=self._save_editor, closed=self._editor_closed)
         self.status.set("Редактор плана открыт. Файл записывается только при явном сохранении.")
@@ -503,15 +658,19 @@ class ProjectTaskPanel:
 
     def _loaded(self, token: int, observation: PlanObservation) -> None:
         if token == self._generation and self.project is not None and observation.project_id == self.project.id:
-            self.observation = observation
-            for task in observation.tasks:
-                first_line = " ".join(task.goal.split())[:80]
-                self.tree.insert("", "end", iid=task.id, text=f"{task.id} · {_ACTIONS[task.action]} · {first_line}")
-            if observation.tasks:
-                self._set_task(observation.tasks[0])
+            self._populate_plan(observation)
             self.status.set("Снимок плана получен. Никакой запуск или приёмка не разрешены.")
             self._render()
         self.changed()
+
+    def _populate_plan(self, observation: PlanObservation, task_id: str | None = None) -> None:
+        self.observation = observation
+        for task in observation.tasks:
+            first_line = " ".join(task.goal.split())[:80]
+            self.tree.insert("", "end", iid=task.id, text=f"{task.id} · {_ACTIONS[task.action]} · {first_line}")
+        if observation.tasks:
+            selected = next((task for task in observation.tasks if task.id == task_id), observation.tasks[0])
+            self._set_task(selected)
 
     def _failure(self, token: int, message: str) -> None:
         if token == self._generation:
@@ -524,6 +683,7 @@ class ProjectTaskPanel:
         self.task_id = task.id
         self.quality = self.draft = None
         self.result_observation = None
+        self.acceptance_preview = None
         self.tree.selection_set(task.id)
         self.scope_combo.configure(values=task.labels)
         self.scope_label.configure(text="Область многофайловой задачи" if task.change_set else "Область выбранной задачи · один Python-файл")
@@ -554,6 +714,7 @@ class ProjectTaskPanel:
             self.label = label
             self.quality = self.draft = None
             self.result_observation = None
+            self.acceptance_preview = None
             self.status.set("Выбран файл. Проверка ещё не выполнялась.")
             self._render()
 
@@ -673,6 +834,8 @@ class ProjectTaskPanel:
         self.review_choose.configure(state="normal" if enabled and self.observation is not None else "disabled")
         self.review_check.configure(state="normal" if enabled and self.review_bundle is not None and task is not None else "disabled")
         self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
+        self.acceptance_prepare.configure(state="normal" if self._can_preview() else "disabled")
+        self.acceptance_confirm.configure(state="normal" if self._can_confirm() else "disabled")
         can_copy = (ordinary and self.draft is not None and self.draft.text is not None
                     and self._draft_matches(self._generation, self.draft))
         self.copy_draft_button.configure(state="normal" if can_copy else "disabled")

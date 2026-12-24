@@ -726,6 +726,329 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertEqual(panel.result_observation.result["artifact_sha256"], fixture.a["result"]["artifact_sha256"])
         self.assertEqual(panel.result_observation.eligibility.status, "blocked")
 
+    def acceptance_fixture(self, *, verdict="success", selected=None, clear=True):
+        fixture, panel = self.select_review_fixture(verdict=verdict, selected=changes.FILES[:] if selected is None else selected, clear=clear, reviewed=True)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        output = fixture.evidence_dir / "accepted.json"
+        panel.choose_acceptance_output = Mock(return_value=str(output))
+        panel.confirm_acceptance_choice = Mock(return_value=False)
+        return fixture, panel, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_requires_explicit_confirmation_and_reopens_only_new_snapshot(self):
+        fixture, panel, output = self.acceptance_fixture()
+        original = panel.observation
+        source = Path(self.review_files["plan"])
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in fixture.evidence_dir.iterdir()}
+        git_before = fixture.repo.git("status", "--porcelain")
+        panel.choose_acceptance_output.return_value = ""
+        self.review_action("Подготовить приёмку…")
+        self.assertIsNone(panel.acceptance_preview)
+        self.assertFalse(output.exists())
+        panel.choose_acceptance_output.return_value = str(output)
+        self.review_action("Подготовить приёмку…")
+        self.assertIsNotNone(panel.acceptance_preview.confirmation)
+        self.assertFalse(output.exists())
+        self.review_action("Подтвердить и открыть копию")
+        self.assertFalse(output.exists())
+        self.assertIs(panel.observation, original)
+        panel.confirm_acceptance_choice.return_value = True
+        with (patch("project_controller.manual_acceptance.read_local_bytes", side_effect=AssertionError("direct pin read")),
+              patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("direct quality read")),
+              patch("project_controller.quality_manifest.read_local_bytes", side_effect=AssertionError("direct manifest read")),
+              patch("project_controller.ci_admission.read_local_bytes", side_effect=AssertionError("direct CI read"))):
+            self.review_action("Подтвердить и открыть копию")
+        expected = json.loads(source.read_bytes())
+        expected["tasks"][0]["review"]["decision"] = "accepted"
+        self.assertEqual(json.loads(output.read_bytes()), expected)
+        self.assertEqual(panel.plan_path, str(output))
+        self.assertEqual(panel.observation.digest, sha(output.read_bytes()))
+        self.assertEqual(panel.review_bundle.plan_pin, panel.observation.digest)
+        self.assertEqual(panel.review_bundle.plan_pin_origin, "locally_generated")
+        self.assertNotEqual(panel.observation.stamp.inode, original.stamp.inode)
+        self.assertEqual(panel.task_id, "A")
+        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
+        self.assertIn("C: ожидание по плану", panel.review_text.content)
+        self.assertIn("D: готовность к ручному черновику", panel.review_text.content)
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}, before)
+        self.assertEqual(fixture.repo.git("rev-parse", "HEAD"), fixture.result)
+        self.assertEqual(fixture.repo.git("status", "--porcelain"), git_before)
+        self.assertIsNone(panel.acceptance_preview)
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        panel.prepare_draft()
+        panel.copy_draft()
+        self.drain()
+        self.window.clipboard_append.assert_not_called()
+        self.assertIsNone(panel.draft)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_blocks_rejected_incomplete_and_conflicting_destination(self):
+        fixture, panel, output = self.acceptance_fixture(verdict="failure", selected=changes.FILES[:2], clear=False)
+        self.review_action("Подготовить приёмку…")
+        panel.choose_acceptance_output.assert_not_called()
+        self.assertFalse(output.exists())
+        self.assertIsNone(panel.acceptance_preview)
+        # New current candidate, but deliberately stale review/CI and one omitted file.
+        for label, content in zip(changes.FILES, (gate.CLEAR, gate.CLEAR, b"from pkg.domain import second\n")):
+            fixture.repo.put(label, content)
+        fixture.repo.git("add", *changes.FILES)
+        fixture.repo.git("commit", "--no-gpg-sign", "-qm", "corrected selected result")
+        fixture.result = fixture.entry["result_commit"] = fixture.repo.git("rev-parse", "HEAD")
+        fixture.args("readiness")
+        self.review_pins = {key: sha(Path(path).read_bytes()) for key, path in self.review_files.items()}
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.review_action("Подготовить приёмку…")
+        panel.choose_acceptance_output.assert_not_called()
+        self.assertFalse(output.exists())
+        fixture.entry["selected_files"] = changes.FILES[:]
+        fixture.bind()
+        fixture.a["review"]["decision"] = "reviewed"
+        fixture.args("readiness")
+        self.review_pins = {key: sha(Path(path).read_bytes()) for key, path in self.review_files.items()}
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.review_action("Подготовить приёмку…")
+        self.assertIsNotNone(panel.acceptance_preview.confirmation)
+        output.write_bytes(b"existing file")
+        panel.confirm_acceptance_choice.return_value = True
+        self.review_action("Подтвердить и открыть копию")
+        self.assertEqual(output.read_bytes(), b"existing file")
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+        self.assertNotIn("Новая копия принята", panel.status.get())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_rejects_replaced_pinned_file_and_after_stage_change(self):
+        fixture, panel, output = self.acceptance_fixture()
+        panel.confirm_acceptance_choice.return_value = True
+        for kind in ("plan", "manifest", "ci", "policy"):
+            with self.subTest(kind=kind):
+                panel.refresh_plan()
+                self.drain()
+                self.review_action("Комплект подтверждений…")
+                self.review_action("Проверить план и результат")
+                self.review_action("Подготовить приёмку…")
+                self.assertIsNotNone(panel.acceptance_preview.confirmation)
+                selected = fixture.policy if kind == "policy" else Path(self.review_files[kind])
+                replacement = selected.with_name("replacement.json")
+                replacement.write_bytes(selected.read_bytes())
+                replacement.replace(selected)
+                self.review_action("Подтвердить и открыть копию")
+                self.assertFalse(output.exists())
+                self.assertIsNone(panel.acceptance_preview)
+                self.assertEqual(panel.plan_path, self.review_files["plan"])
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.review_action("Подготовить приёмку…")
+        from project_controller import project_plan_save
+        write = project_plan_save._write_bytes
+
+        def stage(fd, data):
+            write(fd, data)
+            fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+
+        with patch.object(project_plan_save, "_write_bytes", side_effect=stage):
+            self.review_action("Подтвердить и открыть копию")
+        self.assertFalse(output.exists())
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_uncertain_reopen_does_not_activate_equal_bytes_replacement(self):
+        fixture, panel, output = self.acceptance_fixture()
+        self.review_action("Подготовить приёмку…")
+        panel.confirm_acceptance_choice.return_value = True
+        from project_controller import project_review_view
+        load = project_review_view.load_plan
+
+        def replaced(project, path):
+            if path == str(output):
+                replacement = output.with_name("replacement.json")
+                replacement.write_bytes(output.read_bytes())
+                replacement.replace(output)
+            return load(project, path)
+
+        with patch.object(project_review_view, "load_plan", side_effect=replaced):
+            self.review_action("Подтвердить и открыть копию")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+        self.assertIsNone(panel.acceptance_preview)
+        self.assertIn("Проверьте выбранное имя", panel.status.get())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_modal_selection_change_cannot_publish(self):
+        fixture, panel, output = self.acceptance_fixture()
+        self.review_action("Подготовить приёмку…")
+
+        def switched(*args):
+            panel.tree.selection_set("B")
+            panel.task_selected()
+            return True
+
+        panel.confirm_acceptance_choice.side_effect = switched
+        self.review_action("Подтвердить и открыть копию")
+        self.assertFalse(output.exists())
+        self.assertEqual(panel.task_id, "B")
+        self.assertIsNone(panel.acceptance_preview)
+        self.window.clipboard_append.assert_not_called()
+
+    def _reload_review_inputs(self, fixture, panel):
+        fixture.args("readiness")
+        self.review_pins = {key: sha(Path(path).read_bytes()) for key, path in self.review_files.items()}
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_mixed_legacy_evidence_uses_same_rooted_reader_through_publish(self):
+        fixture, panel, output = self.acceptance_fixture()
+        peer = gate.GateLocalTests()
+        peer.setUp()
+        self.addCleanup(peer.doCleanups)
+        peer.fixture(gate.CLEAR)
+        ancestor = peer.task
+        ancestor["id"] = "E"
+        fixture.plan["tasks"].append(ancestor)
+        row = next(r for r in changes.inspect_plan(fixture.plan)["tasks"] if r["id"] == "E")
+        ancestor["result"]["definition_revision"] = row["definition_revision"]
+        for binding in (ancestor["result"], ancestor["review"]):
+            binding["input_revision"] = row["input_revision"]
+        fixture.a["depends_on"] = ["E"]
+        fixture.bind()
+        fixture.a["review"]["decision"] = "reviewed"
+        paths = {}
+        for kind in ("policy", "original", "candidate"):
+            target = fixture.evidence_dir / ("legacy-" + peer.paths[kind].name)
+            target.write_bytes(peer.paths[kind].read_bytes())
+            paths[kind] = str(target)
+        fixture.manifest["tasks"]["E"] = {"label": gate.FILE, **paths}
+        for kind in ("original", "candidate"):
+            self._reload_review_inputs(fixture, panel)
+            self.review_action("Подготовить приёмку…")
+            self.assertIsNotNone(panel.acceptance_preview.confirmation)
+            path = Path(paths[kind])
+            alternative = path.with_name("replacement.bin")
+            alternative.write_bytes(path.read_bytes())
+            alternative.replace(path)
+            panel.confirm_acceptance_choice.return_value = True
+            self.review_action("Подтвердить и открыть копию")
+            self.assertFalse(output.exists())
+        self._reload_review_inputs(fixture, panel)
+        with (patch("project_controller.manual_acceptance.read_local_bytes", side_effect=AssertionError("direct pin read")),
+              patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("direct quality read"))):
+            self.review_action("Подготовить приёмку…")
+            self.assertIsNotNone(panel.acceptance_preview.confirmation)
+            self.review_action("Подтвердить и открыть копию")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, str(output))
+        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_direct_preview_does_not_follow_external_or_linked_evidence(self):
+        fixture, panel, output = self.acceptance_fixture()
+        from project_controller.project_review_view import preview_selected_acceptance
+        outside = self.second / "policy.json"
+        outside.write_bytes(fixture.policy.read_bytes())
+        hardlink = fixture.evidence_dir / "linked-policy.json"
+        os.link(outside, hardlink)
+        redirect = fixture.evidence_dir / "redirect"
+        try:
+            redirect.symlink_to(self.second, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            redirect.write_text("not a directory")
+        for path in (outside, hardlink, redirect / outside.name):
+            with self.subTest(path=path.name):
+                fixture.entry["policy"] = str(path)
+                self._reload_review_inputs(fixture, panel)
+                with (patch("project_controller.manual_acceptance.read_local_bytes", side_effect=AssertionError("direct pin read")),
+                      patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("direct quality read"))):
+                    preview = preview_selected_acceptance(panel.review_bundle, "A", str(output))
+                self.assertEqual(preview.code, 4)
+                self.assertIsNone(preview.confirmation)
+                self.assertFalse(output.exists())
+                self.assertNotIn(str(path), json.dumps(preview.report))
+        # A regular in-project file with the same pin remains usable.
+        fixture.entry["policy"] = str(fixture.policy)
+        self._reload_review_inputs(fixture, panel)
+        preview = preview_selected_acceptance(panel.review_bundle, "A", str(output))
+        self.assertEqual(preview.code, 0)
+        self.assertIsNotNone(preview.confirmation)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_concurrent_confirmation_and_changed_destination(self):
+        fixture, panel, output = self.acceptance_fixture()
+        from concurrent.futures import ThreadPoolExecutor
+        from dataclasses import replace
+
+        from project_controller.project_plan_view import PlanViewError
+        from project_controller.project_review_view import (
+            confirm_selected_acceptance,
+            preview_selected_acceptance,
+        )
+
+        self.review_action("Подготовить приёмку…")
+        preview = panel.acceptance_preview
+        other = output.with_name("different.json")
+        with self.assertRaises(PlanViewError):
+            confirm_selected_acceptance(replace(preview, output=str(other)))
+        self.assertFalse(other.exists())
+        outside = self.second / "outside.json"
+        with self.assertRaises(PlanViewError):
+            preview_selected_acceptance(panel.review_bundle, "A", str(outside))
+        self.assertFalse(outside.exists())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(confirm_selected_acceptance, (preview, preview)))
+        self.assertEqual(sorted(value.code for value in outcomes), [0, 4])
+        successful = next(value for value in outcomes if value.code == 0)
+        self.assertIsNotNone(successful.new_bundle)
+        self.assertEqual(sha(output.read_bytes()), successful.new_bundle.plan_pin)
+        self.assertEqual(fixture.a["review"]["decision"], "reviewed")
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_confirmed_copy_and_later_readiness_failure_are_distinct(self):
+        fixture, panel, output = self.acceptance_fixture()
+        self.review_action("Подготовить приёмку…")
+        panel.confirm_acceptance_choice.return_value = True
+        from project_controller.project_plan_view import PlanViewError
+        with patch("project_controller.project_review_view.observe_review",
+                   side_effect=PlanViewError("Later observation unavailable")):
+            self.review_action("Подтвердить и открыть копию")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, str(output))
+        self.assertEqual(panel.observation.digest, sha(output.read_bytes()))
+        self.assertIsNone(panel.result_observation)
+        self.assertIn("Готовность нужно проверить заново", panel.status.get())
+        self.assertNotIn("B: готовность к ручному черновику", panel.review_text.content)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_acceptance_double_click_and_stale_completion_do_not_activate_other_project(self):
+        fixture, panel, output = self.acceptance_fixture()
+        self.review_action("Подготовить приёмку…")
+        panel.confirm_acceptance_choice.return_value = True
+        from project_controller import manual_acceptance
+
+        with patch.object(manual_acceptance, "publish_plan_bytes", wraps=manual_acceptance.publish_plan_bytes) as publish:
+            panel.confirm_acceptance()
+            panel.confirm_acceptance()
+        self.assertEqual(publish.call_count, 1)
+        other = self.store.add_project(str(self.second))
+        panel.bind_project(other)
+        self.drain()
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.project, other)
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.review_bundle)
+        self.assertIsNone(panel.acceptance_preview)
+        self.assertNotIn("Новая копия принята", panel.status.get())
+
     def ordinary_plan(self):
         files = self.make_task_files()
         path = Path(files["plan"])
