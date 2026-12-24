@@ -7,6 +7,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
+from .ci_admission import CIProof
 from .plan_authoring import PlanDraft, copy_plan
 from .project_plan_editor import PlanEditor
 from .project_plan_save import save_plan
@@ -18,6 +19,12 @@ from .project_plan_view import (
     check_task,
     load_plan,
     prepare_observed_draft,
+)
+from .project_review_view import (
+    ResultPanelObservation,
+    ReviewBundle,
+    observe_review,
+    review_text,
 )
 from .workspace_store import Project
 
@@ -31,6 +38,8 @@ _TITLES = {
     "policy": "Выберите закреплённый файл политики (JSON v1)",
     "original": "Выберите закреплённый исходный файл Python",
     "candidate": "Выберите проверяемый файл Python из области задачи",
+    "manifest": "Выберите независимо подготовленный комплект проверок качества (JSON v2)",
+    "ci": "Выберите независимо подготовленное подтверждение CI (JSON)",
 }
 _ACTIONS = {"prepare": "подготовка", "wait": "ожидание", "recheck": "перепроверка", "none": "приёмка заявлена"}
 _ISSUES = {
@@ -96,6 +105,11 @@ class ProjectTaskPanel:
         self.editor: PlanEditor | None = None
         self.start, self.changed = start, changed
         self.choose_file = choose_file or self._pick
+        self.choose_pin = self._ask_pin
+        self.choose_ci = self._ask_ci
+        self.review_bundle: ReviewBundle | None = None
+        self.result_observation: ResultPanelObservation | None = None
+        self._review_detailed = False
         self.project: Project | None = None
         self.plan_path: str | None = None
         self.observation: PlanObservation | None = None
@@ -164,6 +178,7 @@ class ProjectTaskPanel:
         self.details.grid(row=0, column=0, sticky="nsew")
         details_scroll.grid(row=0, column=1, sticky="ns")
         self._build_draft(tk, ttk, content)
+        self._build_review(tk, ttk, content)
         self.status_label = ttk.Label(frame, textvariable=self.status, justify="left")
         self.status_label.grid(row=6, column=0, sticky="ew", pady=(6, 0))
         frame.bind("<Configure>", self._resize)
@@ -196,6 +211,142 @@ class ProjectTaskPanel:
             self.draft_text.bind(event, self._copy_shortcut)
         self.draft_text.bind("<<Cut>>", lambda _event=None: "break")
 
+    def _build_review(self, tk, ttk, notebook) -> None:
+        frame = ttk.Frame(notebook, padding=4)
+        notebook.add(frame, text="Проверка и приёмка")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(4, weight=1)
+        self.review_choose = ttk.Button(frame, text="Комплект подтверждений…", command=self.choose_review_bundle)
+        self.review_choose.grid(row=0, column=0, sticky="w")
+        self.review_check = ttk.Button(frame, text="Проверить план и результат", command=self.check_review)
+        self.review_check.grid(row=1, column=0, sticky="w", pady=4)
+        self.review_reset = ttk.Button(frame, text="Отсоединить комплект", command=self.clear_review_bundle)
+        self.review_reset.grid(row=2, column=0, sticky="w")
+        self.review_details = ttk.Button(frame, text="Показать точные отпечатки", command=self.toggle_review_details)
+        self.review_details.grid(row=3, column=0, sticky="w", pady=4)
+        area = ttk.Frame(frame)
+        area.grid(row=4, column=0, sticky="nsew")
+        area.columnconfigure(0, weight=1)
+        area.rowconfigure(0, weight=1)
+        self.review_text = tk.Text(area, wrap="word", font="TkDefaultFont", width=1, height=8,
+                                   padx=8, pady=6, state="disabled")
+        scroll = ttk.Scrollbar(area, orient="vertical", command=self.review_text.yview)
+        self.review_text.configure(yscrollcommand=scroll.set)
+        self.review_text.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+
+    def _ask_pin(self, kind: str) -> str | None:
+        from tkinter import simpledialog
+
+        subject = {"plan": "плана", "manifest": "комплекта качества", "ci": "документа CI"}[kind]
+        return simpledialog.askstring("Ожидаемый SHA-256",
+                                      f"Вставьте независимо ожидаемый SHA-256 {subject}. "
+                                      "Не используйте отпечаток, рассчитанный по непроверенному файлу.",
+                                      parent=self.root)
+
+    def _ask_ci(self) -> bool | None:
+        from tkinter import messagebox
+
+        return messagebox.askyesnocancel("Подтверждения CI",
+                                         "Выбрать документ CI?\nНет — без документа: обязательная CI останется неподтверждённой.",
+                                         parent=self.root)
+
+    def _collect_bundle(self, project: Project, plan: PlanObservation, generation: int) -> ReviewBundle | None:
+        plan_pin = self.choose_pin("plan")
+        if plan_pin is None:
+            return None
+        manifest = self._choose("manifest", generation, project)
+        if not manifest:
+            return None
+        manifest_pin = self.choose_pin("manifest")
+        if manifest_pin is None:
+            return None
+        decision = self.choose_ci()
+        if decision is None:
+            return None
+        proof = None
+        if decision:
+            path = self._choose("ci", generation, project)
+            pin = self.choose_pin("ci") if path else None
+            if pin is None:
+                return None
+            proof = CIProof(path, pin, project.path)
+        return ReviewBundle(project, plan, plan_pin, manifest, manifest_pin, proof)
+
+    def choose_review_bundle(self) -> None:
+        project, plan, generation = self.project, self.observation, self._generation
+        if not self._ready or self.editor is not None or project is None or plan is None:
+            return
+        try:
+            bundle = self._collect_bundle(project, plan, generation)
+        except Exception:  # noqa: BLE001 - picker errors never supply a confirmation.
+            if generation == self._generation and self.project == project and self.observation == plan:
+                self.clear_review_bundle()
+                self.status.set("RECHECK: Ожидаемые отпечатки или выбранные файлы не подтверждены.")
+            return
+        if (bundle is None or generation != self._generation or self.project != project
+                or self.observation != plan or not self._ready or self.editor is not None):
+            return
+        self._generation += 1
+        self.review_bundle = bundle
+        self.result_observation = self.quality = self.draft = None
+        self.status.set("Комплект выбран, но ещё не проверен.")
+        self._render()
+
+    def clear_review_bundle(self) -> None:
+        if not self._ready or self.editor is not None:
+            return
+        self._generation += 1
+        self.review_bundle = self.result_observation = self.draft = None
+        self.status.set("Комплект отсоединён. Готовность по подтверждениям не оценивается.")
+        self._render()
+
+    def check_review(self) -> None:
+        bundle, task = self.review_bundle, self._selected()
+        if (not self._ready or self.editor is not None or bundle is None or task is None
+                or bundle.project != self.project or bundle.plan != self.observation):
+            return
+        self._generation += 1
+        token = self._generation
+        self.result_observation = self.draft = None
+        self.status.set("Проверяю закреплённый комплект; исходники не выполняются…")
+        self._render()
+        self.start(partial(observe_review, bundle, task.id), partial(self._reviewed, token),
+                   failure=partial(self._failure, token))
+
+    def _reviewed(self, token: int, value: ResultPanelObservation) -> None:
+        if (token == self._generation and value.bundle == self.review_bundle and self.project == value.bundle.project
+                and self.observation == value.bundle.plan and self.task_id == value.task_id):
+            self.result_observation = value
+            self.status.set("Локальное наблюдение завершено. Ничего не принято и не отправлено.")
+            self._render()
+        self.changed()
+
+    def toggle_review_details(self) -> None:
+        self._review_detailed = not self._review_detailed
+        self._render_review()
+
+    def _render_review(self) -> None:
+        if self.result_observation is not None:
+            text = review_text(self.result_observation, detailed=self._review_detailed)
+        elif self.review_bundle is not None:
+            text = "Комплект выбран. Нажмите «Проверить план и результат»."
+            if self._review_detailed:
+                bundle = self.review_bundle
+                text += (f"\nОтпечаток снимка: {bundle.plan.digest}\n"
+                         f"Ожидаемый отпечаток: {bundle.plan_pin}\n"
+                         f"Ожидаемый отпечаток комплекта качества: {bundle.manifest_pin}")
+        else:
+            text = ("Выберите текущий план, затем комплект подтверждений внутри папки проекта. "
+                    "Ожидаемые SHA-256 получайте независимо от проверяемых файлов. "
+                    "Здесь доступны сведения о готовности и проверка многофайлового результата; "
+                    "приёмка и строгий черновик из этого экрана пока недоступны.")
+        self.review_details.configure(text="Скрыть точные отпечатки" if self._review_detailed else "Показать точные отпечатки")
+        self.review_text.configure(state="normal")
+        self.review_text.delete("1.0", "end")
+        self.review_text.insert("1.0", text)
+        self.review_text.configure(state="disabled")
+
     def _copy_shortcut(self, _event=None) -> str:
         self.copy_draft()
         return "break"
@@ -223,7 +374,7 @@ class ProjectTaskPanel:
     def _pick(self, kind: str, folder: str) -> str:
         from tkinter import filedialog
 
-        filters = [("JSON", "*.json")] if kind in ("plan", "policy") else [("Python", "*.py")]
+        filters = [("JSON", "*.json")] if kind in ("plan", "policy", "manifest", "ci") else [("Python", "*.py")]
         value = filedialog.askopenfilename(parent=self.root, initialdir=folder, title=_TITLES[kind],
                                            filetypes=(*filters, ("Все файлы", "*")))
         return value if isinstance(value, str) else ""
@@ -243,6 +394,7 @@ class ProjectTaskPanel:
 
     def _clear_observation(self) -> None:
         self.observation = self.quality = self.draft = None
+        self.review_bundle = self.result_observation = None
         self.task_id = None
         self.label = ""
         self.scope.set("")
@@ -371,8 +523,10 @@ class ProjectTaskPanel:
     def _set_task(self, task: TaskObservation) -> None:
         self.task_id = task.id
         self.quality = self.draft = None
+        self.result_observation = None
         self.tree.selection_set(task.id)
         self.scope_combo.configure(values=task.labels)
+        self.scope_label.configure(text="Область многофайловой задачи" if task.change_set else "Область выбранной задачи · один Python-файл")
         self.label = task.labels[0] if task.labels else ""
         self.scope.set(self.label)
 
@@ -399,12 +553,16 @@ class ProjectTaskPanel:
             self._generation += 1
             self.label = label
             self.quality = self.draft = None
+            self.result_observation = None
             self.status.set("Выбран файл. Проверка ещё не выполнялась.")
             self._render()
 
     def check_quality(self) -> None:
         project, observation, task = self.project, self.observation, self._selected()
         if not self._ready or self.editor is not None or project is None or observation is None or task is None or not self.label:
+            return
+        if self.review_bundle is not None:
+            self.status.set("Используйте проверку закреплённого комплекта.")
             return
         if task.unavailable:
             self.status.set(task.unavailable)
@@ -445,6 +603,9 @@ class ProjectTaskPanel:
         project, observation, task = self.project, self.observation, self._selected()
         if not self._ready or self.editor is not None or project is None or observation is None or task is None:
             return
+        if self.review_bundle is not None:
+            self.status.set("Строгий черновик из этого раздела пока недоступен. Обычная подготовка не заменяет проверку.")
+            return
         self._generation += 1
         token = self._generation
         self.draft = None
@@ -467,6 +628,7 @@ class ProjectTaskPanel:
     def copy_draft(self) -> None:
         project, observation, draft = self.project, self.observation, self.draft
         if (not self._ready or self.editor is not None or project is None or observation is None
+                or self.review_bundle is not None
                 or draft is None or draft.text is None or not self._draft_matches(self._generation, draft)):
             return
         self._generation += 1
@@ -505,9 +667,13 @@ class ProjectTaskPanel:
         self.choose.configure(state="normal" if enabled else "disabled")
         self.reload.configure(state="normal" if enabled and self.plan_path is not None else "disabled")
         self.scope_combo.configure(state="readonly" if enabled and task and task.labels else "disabled")
-        self.check_button.configure(state="normal" if enabled and task and self.label and not task.unavailable else "disabled")
-        self.prepare_draft_button.configure(state="normal" if enabled and task is not None else "disabled")
-        can_copy = (enabled and self.draft is not None and self.draft.text is not None
+        ordinary = enabled and self.review_bundle is None
+        self.check_button.configure(state="normal" if ordinary and task and self.label and not task.unavailable else "disabled")
+        self.prepare_draft_button.configure(state="normal" if ordinary and task is not None else "disabled")
+        self.review_choose.configure(state="normal" if enabled and self.observation is not None else "disabled")
+        self.review_check.configure(state="normal" if enabled and self.review_bundle is not None and task is not None else "disabled")
+        self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
+        can_copy = (ordinary and self.draft is not None and self.draft.text is not None
                     and self._draft_matches(self._generation, self.draft))
         self.copy_draft_button.configure(state="normal" if can_copy else "disabled")
 
@@ -546,4 +712,5 @@ class ProjectTaskPanel:
         self.draft_text.delete("1.0", "end")
         self.draft_text.insert("1.0", draft_text)
         self.draft_text.configure(state="disabled")
+        self._render_review()
         self.refresh(self._ready)

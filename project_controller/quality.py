@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 from .import_rule import Rule, evaluate_import_rule
-from .local_file import LocalFileError, read_local_bytes
+from .local_file import EvidenceReader, LocalFileError, read_local_bytes
 from .quality_report import MAX_LABEL_CHARS as MAX_LABEL_CHARS
 from .quality_report import MAX_SOURCE_BYTES as MAX_SOURCE_BYTES
 from .quality_report import (
@@ -48,16 +48,16 @@ _EVIDENCE_READ_ERRORS = {
 }
 
 
-def _read_pinned(path, expected, limit):
+def _read_pinned(path, expected, limit, *, reader: EvidenceReader | None = None):
     try:
-        return read_local_bytes(path, limit, expected_sha256=expected)
+        return (reader or read_local_bytes)(path, limit, expected_sha256=expected)
     except LocalFileError as error:
         raise QualityError(_EVIDENCE_READ_ERRORS[error.reason]) from error
 
 
-def read_quality_rule(path: str, expected: str) -> Rule:
+def read_quality_rule(path: str, expected: str, *, reader: EvidenceReader | None = None) -> Rule:
     """Decode exactly the caller-pinned and bounded local policy, not a verdict."""
-    return _decode_rule(_read_pinned(path, expected, MAX_POLICY_BYTES))
+    return _decode_rule(_read_pinned(path, expected, MAX_POLICY_BYTES, reader=reader))
 
 
 def _decode_rule(data: bytes) -> Rule:
@@ -176,25 +176,25 @@ class PreparationRule(TypedDict):
 
 
 def _read_baseline(policy_path: str, original_path: str, policy_sha: str,
-                   original_sha: str) -> tuple[Rule, bytes]:
-    return (read_quality_rule(policy_path, policy_sha),
-            _read_pinned(original_path, original_sha, MAX_SOURCE_BYTES))
+                   original_sha: str, *, reader: EvidenceReader | None = None) -> tuple[Rule, bytes]:
+    return (read_quality_rule(policy_path, policy_sha, reader=reader),
+            _read_pinned(original_path, original_sha, MAX_SOURCE_BYTES, reader=reader))
 
 
 def preparation_rule(task: dict[str, object], label: str, policy_path: str,
-                     original_path: str) -> PreparationRule:
+                     original_path: str, *, reader: EvidenceReader | None = None) -> PreparationRule:
     """Verify the pinned pre-work inputs; do not read or evaluate a future result."""
     if not is_source_label(label) or task.get("scope") != [label]:
         raise QualityError("Preparation requires an exact single-file scope.")
     policy_sha, original_sha = _quality_pins(task)
-    rule, _ = _read_baseline(policy_path, original_path, policy_sha, original_sha)
+    rule, _ = _read_baseline(policy_path, original_path, policy_sha, original_sha, reader=reader)
     return {"file": label, "kind": "python_forbidden_import", "rule": rule.id, "module": rule.module,
             "policy_sha256": policy_sha, "original_sha256": original_sha}
 
 
-def _check_files(args, policy_sha, original_sha):
-    rule, original = _read_baseline(args.policy, args.original, policy_sha, original_sha)
-    candidate = _read_pinned(args.candidate, args.candidate_sha256, MAX_SOURCE_BYTES)
+def _check_files(args, policy_sha, original_sha, *, reader: EvidenceReader | None = None):
+    rule, original = _read_baseline(args.policy, args.original, policy_sha, original_sha, reader=reader)
+    candidate = _read_pinned(args.candidate, args.candidate_sha256, MAX_SOURCE_BYTES, reader=reader)
     return _report(rule, args, policy_sha, original_sha, original, candidate)
 
 

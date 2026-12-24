@@ -4,7 +4,7 @@ from collections import Counter
 from functools import partial
 from typing import Literal, TypedDict
 
-from .admission import ReviewedChecks, read_reviewed_checks, relevant_tasks
+from .admission import Admission, ReviewedChecks, read_reviewed_checks, relevant_tasks
 from .ci_admission import CIDocumentIssue, CIProof
 from .handoff import looks_sensitive
 from .strict_draft import strict_manual_draft
@@ -63,7 +63,8 @@ def _summarize_result(view: ReadinessRow, draft: dict) -> None:
         view["reason"] = draft["reason"]
 
 
-def _observe_rows(document: dict, plan: dict, checks: ReviewedChecks | None) -> tuple[list[ReadinessRow], int]:
+def _observe_rows(document: dict, plan: dict, checks: ReviewedChecks | None, *,
+                  admissions: dict[str, Admission] | None = None) -> tuple[list[ReadinessRow], int]:
     rows: list[ReadinessRow] = []
     used = 0
     for row in plan["tasks"]:  # inspect_plan already guarantees stable ID order.
@@ -85,6 +86,8 @@ def _observe_rows(document: dict, plan: dict, checks: ReviewedChecks | None) -> 
         assess = partial(checks.evaluate, row["id"], before_dispatch=True)
         draft = strict_manual_draft(document, plan, row["id"], row["input_revision"], assess, before_dispatch=True)
         _summarize_result(view, draft)
+        if admissions is not None:
+            admissions[row["id"]] = draft["admission"]
     return rows, used
 
 
@@ -113,10 +116,16 @@ def observe_plan_readiness(path: str, manifest: str, manifest_pin: str, plan_pin
         checks: ReviewedChecks | None = read_reviewed_checks(document, plan, manifest, manifest_pin, ci_proof, change_repository=change_repository)
     except (OSError, ValueError):
         checks, issue = None, "quality_manifest_unconfirmed"
+    return readiness_view(document, plan, checks, issue=issue)
+
+
+def readiness_view(document: dict, plan: dict, checks: ReviewedChecks | None, *, issue: str | None = None,
+                   admissions: dict[str, Admission] | None = None) -> ReadinessReport:
+    """Project the existing bounded observation, sharing its member cache if supplied."""
     ci_issue = checks.ci_document_issue if checks is not None else None
     if ci_issue is not None:
         issue = "reviewed_ci_unconfirmed"
-    rows, visits = _observe_rows(document, plan, checks)
+    rows, visits = _observe_rows(document, plan, checks, admissions=admissions)
     report = _report(rows, visits, issue)
     if ci_issue is not None:
         report["ci_document_issue"] = ci_issue

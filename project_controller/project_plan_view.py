@@ -29,6 +29,8 @@ from .quality import (
     evaluate_quality_file,
     is_source_label,
 )
+from .quality_manifest import CHANGE_SET_MODE
+from .source_paths import permitted_manifest_path
 from .task_plan import (
     MAX_BYTES,
     PlanError,
@@ -79,6 +81,7 @@ class TaskObservation:
     policy_pin: str | None
     original_pin: str | None
     claimed_artifact: str | None
+    change_set: bool = False
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -90,6 +93,8 @@ class TaskObservation:
             return "RECHECK: ревизия входа задачи не установлена."
         if not self.labels:
             return "RECHECK: в области задачи нет поддерживаемого конкретного файла Python."
+        if self.change_set:
+            return "Многофайловое изменение проверяется во вкладке «Проверка и приёмка»."
         if not self.policy_pin or not self.original_pin:
             return "RECHECK: план не закрепляет SHA-256 политики и исходного файла."
         return None
@@ -306,6 +311,36 @@ def read_bound_plan(directory: DirectoryRef, path: str) -> BoundPlanBytes:
     return _read(directory, selected_project_path(directory, path), MAX_BYTES)
 
 
+class ProjectEvidenceReader:
+    """One bounded observation of pinned files inside a registered directory."""
+
+    def __init__(self, project: Project):
+        self.project = project
+        self._stamps: dict[Path, FileStamp] = {}
+
+    def __call__(self, path: str, limit: int, *, expected_sha256: str | None = None) -> bytes:
+        relative = selected_project_path(self.project, path)
+        if not permitted_manifest_path(relative.as_posix()) or not is_input_revision(expected_sha256):
+            raise PlanViewError("Нужен безопасный файл проекта с независимо ожидаемым SHA-256.")
+        try:
+            observed = _read(self.project, relative, limit)
+        except PlanViewError as error:
+            if isinstance(error.__cause__, LocalFileError):
+                raise error.__cause__ from None
+            raise
+        if observed.digest != expected_sha256:
+            raise LocalFileError("digest_mismatch")
+        if self._stamps.setdefault(relative, observed.stamp) != observed.stamp:
+            raise PlanViewError("Комплект изменился во время проверки.")
+        return observed.data
+
+    def confirm(self) -> None:
+        """Discard the whole observation if a file read successfully has since changed."""
+        for relative, stamp in self._stamps.items():
+            _confirm(self.project, relative, stamp)
+        require_project_available(self.project)
+
+
 def _decode(data: bytes):
     try:
         plan = decode_snapshot(data)
@@ -354,6 +389,7 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
             tuple(map(_visible, task["scope"])), tuple(map(_visible, task["constraints"])), advice["action"], advice["reason"], _explanation(row, task, advice["action"], advice["reason"]),
             row["input_revision"], policy if is_input_revision(policy) else None,
             original if is_input_revision(original) else None, task.get("result", {}).get("artifact_sha256"),
+            task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
         ))
     return tuple(observations)
 
@@ -412,7 +448,8 @@ def _declared_requirements(tasks: dict, selected: str) -> tuple[str, ...]:
     requirements = []
     for key in sorted(relevant_tasks(selected, tasks)):
         if requires_quality(tasks[key]):
-            requirements.append(f"{key}: обязательная проверка качества (quality_policy / quality_original)")
+            mode = "quality_policy / quality_base_commit" if tasks[key]["inputs"].get("quality_mode") == CHANGE_SET_MODE else "quality_policy / quality_original"
+            requirements.append(f"{key}: обязательная проверка качества ({mode})")
         if requires_ci(tasks[key]):
             requirements.append(f"{key}: обязательная проверка CI (ci_repository / ci_branch / ci_policy)")
     return tuple(requirements)

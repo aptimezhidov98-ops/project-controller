@@ -1,6 +1,7 @@
 """Decide local draft admission using a pinned plan and mandatory quality inputs."""
 
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Literal, TypedDict
@@ -20,6 +21,7 @@ from .ci_admission import (
 )
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import LocalGit
+from .local_file import EvidenceReader
 from .quality import PreparationRule, preparation_rule
 from .quality_manifest import (
     CHANGE_SET_MODE,
@@ -68,7 +70,8 @@ def _not_required(task: dict) -> tuple[Status, str]:
     return "no_local_veto", "not_required_in_pinned_manifest"
 
 
-def _check_task(task: dict, row: dict, files: CheckFiles | None) -> tuple[Status, str]:
+def _check_task(task: dict, row: dict, files: CheckFiles | None, *,
+                reader: EvidenceReader | None = None) -> tuple[Status, str]:
     if files is None:
         return _not_required(task)
     result = task.get("result")
@@ -79,7 +82,7 @@ def _check_task(task: dict, row: dict, files: CheckFiles | None) -> tuple[Status
         files["candidate"], result["artifact_sha256"], result["tree"],
     )
     try:
-        _, _, verdict = evaluate_file_gate(task, row, evidence)
+        _, _, verdict = evaluate_file_gate(task, row, evidence, reader=reader)
     except (OSError, ValueError):
         return "recheck", "quality_evidence_unconfirmed"
     if verdict == "blocked":
@@ -93,12 +96,13 @@ def recheck(task: str, reason: str) -> Admission:
     return {"status": "recheck", "findings": [{"task": task, "status": "recheck", "reason": reason}]}
 
 
-def _before_result(task: dict, files: CheckFiles | None) -> tuple[Status, str, PreparationRule | None]:
+def _before_result(task: dict, files: CheckFiles | None, *,
+                   reader: EvidenceReader | None = None) -> tuple[Status, str, PreparationRule | None]:
     if files is None:
         status, reason = _not_required(task)
         return status, reason, None
     try:
-        rule = preparation_rule(task, files["label"], files["policy"], files["original"])
+        rule = preparation_rule(task, files["label"], files["policy"], files["original"], reader=reader)
     except (OSError, ValueError):
         return "recheck", "preparation_inputs_unconfirmed", None
     return "no_local_veto", "preparation_inputs_verified", rule
@@ -148,13 +152,15 @@ class ReviewedChecks:
     ci: ReviewedCI | None
     ci_document_issue: CIDocumentIssue | None = None
     change_repository: str | None = None
+    reader: EvidenceReader | None = None
+    root_check: Callable[[], None] | None = None
     _seen: dict[tuple[str, bool], MemberCheck] = field(default_factory=dict, init=False, repr=False)
 
     @cached_property
     def change_git(self) -> LocalGit:
         if self.change_repository is None:
             raise ValueError("Missing selected change repository.")
-        return LocalGit(self.change_repository)
+        return LocalGit(self.change_repository, root_check=self.root_check)
 
     def _inspect_change_set(self, task: dict, row: dict, files: CheckEntry, *, prework: bool) -> MemberCheck:
         unknown: CheckOutcome = ("recheck", "mandatory_check_unconfirmed")
@@ -164,9 +170,9 @@ class ReviewedChecks:
         try:
             repository = self.change_git
             if prework:
-                rule = prepare_change_set(task, row, files, repository)
+                rule = prepare_change_set(task, row, files, repository, reader=self.reader)
                 return MemberCheck(("no_local_veto", "preparation_inputs_verified"), deferred=rule)
-            observation = observe_change_set(task, row, files, repository)
+            observation = observe_change_set(task, row, files, repository, reader=self.reader)
         except (OSError, ValueError, subprocess.SubprocessError):
             return MemberCheck(unknown, ci_unknown)
         ci = ci_unknown
@@ -188,10 +194,10 @@ class ReviewedChecks:
         if current not in self.checks:
             quality: CheckOutcome = ("recheck", "mandatory_quality_unknown")
         elif prework:
-            status, reason, rule = _before_result(task, files)
+            status, reason, rule = _before_result(task, files, reader=self.reader)
             return MemberCheck((status, reason), deferred=rule)
         else:
-            quality = _check_task(task, row, files)
+            quality = _check_task(task, row, files, reader=self.reader)
         ci = None
         if not prework and requires_ci(task):
             label = files["label"] if files is not None else None
@@ -243,16 +249,18 @@ class ReviewedChecks:
 
 
 def read_reviewed_checks(document: dict, plan_report: dict, manifest: str, manifest_pin: str,
-                         ci_proof: CIProof | None = None, *, change_repository: str | None = None) -> ReviewedChecks:
+                         ci_proof: CIProof | None = None, *, change_repository: str | None = None,
+                         reader: EvidenceReader | None = None,
+                         root_check: Callable[[], None] | None = None) -> ReviewedChecks:
     tasks = {task["id"]: task for task in document["tasks"]}
-    checks: dict[str, CheckEntry] = (read_change_manifest(manifest, manifest_pin, document["project"])
+    checks: dict[str, CheckEntry] = (read_change_manifest(manifest, manifest_pin, document["project"], reader=reader)
                                      if change_repository is not None else
-                                     dict(read_quality_manifest(manifest, manifest_pin, document["project"])))
+                                     dict(read_quality_manifest(manifest, manifest_pin, document["project"], reader=reader)))
     if checks.keys() - tasks.keys():
         raise ValueError("Unbound quality manifest entries.")
     rows = {row["id"]: row for row in plan_report["tasks"]}
-    ci, issue = read_reviewed_ci(ci_proof, document["project"], set(tasks))
-    return ReviewedChecks(tasks, rows, checks, ci, issue, change_repository)
+    ci, issue = read_reviewed_ci(ci_proof, document["project"], set(tasks), reader=reader, root_check=root_check)
+    return ReviewedChecks(tasks, rows, checks, ci, issue, change_repository, reader, root_check)
 
 
 def evaluate_strict_inputs(document: dict, plan_report: dict, task_id: str, manifest: str, manifest_pin: str,

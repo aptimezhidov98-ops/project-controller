@@ -13,7 +13,12 @@ from .change_set_result import ChangeSetIdentity
 from .git_change_inventory import LocalGit
 from .github import GitHubError, is_literal_branch_ref, validate_repository
 from .json_input import decode_local_json
-from .local_file import LocalFileError, read_local_bytes, validate_local_path
+from .local_file import (
+    EvidenceReader,
+    LocalFileError,
+    read_local_bytes,
+    validate_local_path,
+)
 from .quality import MAX_SOURCE_BYTES
 from .task_plan import (
     MAX_BYTES,
@@ -55,10 +60,11 @@ class CIProof:
 class ReviewedCI:
     repository_path: str
     tasks: dict[str, object]
+    root_check: Callable[[], None] | None = None
 
     @cached_property
     def repository(self) -> LocalGit:
-        return LocalGit(self.repository_path)
+        return LocalGit(self.repository_path, root_check=self.root_check)
 
     def evaluate(self, task: dict, row: dict, label: str | None) -> tuple[CIStatus, str]:
         return self._evaluate(task, row, lambda proof: self._verify_tree(proof, task, label))
@@ -109,12 +115,13 @@ def requires_ci(task: dict) -> bool:
 
 
 def read_reviewed_ci(proof: CIProof | None, project: str,
-                     known_tasks: set[str]) -> tuple[ReviewedCI | None, CIDocumentIssue | None]:
+                     known_tasks: set[str], *, reader: EvidenceReader | None = None,
+                     root_check: Callable[[], None] | None = None) -> tuple[ReviewedCI | None, CIDocumentIssue | None]:
     """Document integrity is separate from the independently bound records of known tasks."""
     if proof is None:
         return None, None
     try:
-        raw = read_local_bytes(proof.path, MAX_BYTES, expected_sha256=proof.pin)
+        raw = (reader or read_local_bytes)(proof.path, MAX_BYTES, expected_sha256=proof.pin)
     except LocalFileError as error:
         if error.reason == "digest_mismatch":
             return None, "pin_mismatch"
@@ -128,7 +135,7 @@ def read_reviewed_ci(proof: CIProof | None, project: str,
     except ValueError:
         return None, "invalid_document"
     issue: CIDocumentIssue | None = "surplus_task_ids" if tasks.keys() - known_tasks else None
-    return ReviewedCI(proof.repository_path, {key: value for key, value in tasks.items() if key in known_tasks}), issue
+    return ReviewedCI(proof.repository_path, {key: value for key, value in tasks.items() if key in known_tasks}, root_check), issue
 
 
 def _decode_ci_tasks(raw: bytes, project: str) -> dict[str, object]:

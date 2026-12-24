@@ -5,9 +5,13 @@ import ntpath
 import os
 import stat
 from pathlib import PureWindowsPath
-from typing import Literal
+from typing import Literal, Protocol
 
 _Failure = Literal["unsafe_path", "not_regular", "oversize_before_read", "overflow", "changed", "digest_mismatch"]
+
+
+class EvidenceReader(Protocol):
+    def __call__(self, path: str, limit: int, *, expected_sha256: str | None = None) -> bytes: ...
 
 
 class LocalFileError(ValueError):
