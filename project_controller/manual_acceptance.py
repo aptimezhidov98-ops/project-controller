@@ -19,23 +19,17 @@ from .admission import (
 from .change_set_report import empty_result_view, result_view
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
-from .local_file import (
-    EvidenceReader,
-    is_windows_reserved,
-    read_local_bytes,
-    validate_local_path,
-)
+from .local_file import EvidenceReader, read_local_bytes
 from .project_plan_save import (
+    PlanCopyPaths,
     PublicationUnconfirmed,
+    bind_plan_copy,
     publish_plan_bytes,
-    require_new_plan_path,
 )
 from .project_plan_view import BoundPlanBytes, FileStamp, PlanViewError, read_bound_plan
 from .quality import MAX_POLICY_BYTES, MAX_SOURCE_BYTES
 from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
-from .source_paths import permitted_manifest_path
 from .task_plan import MAX_BYTES, decode_snapshot, inspect_plan
-from .workspace_store import DirectoryBinding, bind_local_directory
 
 
 @dataclass(frozen=True)
@@ -69,44 +63,14 @@ class AcceptanceExecution:
 
 
 @dataclass(frozen=True)
-class _Paths:
-    directory: DirectoryBinding
-    source: str
-    output: str
-
-
-@dataclass(frozen=True)
 class _Pending:
-    paths: _Paths
+    paths: PlanCopyPaths
     data: bytes
     token: str
 
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _plan_path(value: str) -> Path:
-    validate_local_path(value)
-    path = Path(value)
-    if ".." in path.parts or (path.drive and not path.is_absolute()):
-        raise ValueError("Invalid selected plan name.")
-    absolute = path.absolute()
-    if (len(str(absolute).encode("utf-8")) > 4096 or absolute.suffix.lower() != ".json"
-            or any(part.startswith(".") or not permitted_manifest_path(part) or is_windows_reserved(part)
-                   for part in absolute.parts[1:])):
-        raise ValueError("Invalid selected plan name.")
-    return absolute
-
-
-def _paths(request: AcceptanceRequest, *, absent: bool) -> _Paths:
-    source, output = _plan_path(request.path), _plan_path(request.output)
-    if source.parent != output.parent or source.name.casefold() == output.name.casefold():
-        raise ValueError("Choose a distinct new plan in the source directory.")
-    directory = bind_local_directory(str(source.parent))
-    if absent:
-        require_new_plan_path(directory, str(output))
-    return _Paths(directory, str(source), str(output))
 
 
 def _prospective(document: dict, request: AcceptanceRequest) -> bytes:
@@ -124,7 +88,7 @@ def _prospective(document: dict, request: AcceptanceRequest) -> bytes:
     return data
 
 
-def _token(request: AcceptanceRequest, paths: _Paths, source: BoundPlanBytes,
+def _token(request: AcceptanceRequest, paths: PlanCopyPaths, source: BoundPlanBytes,
            report: dict, data: bytes, policy_path: str) -> str:
     # A comparison key for a particular fresh observation, not an authority or signature.
     selected_paths = [str(Path(request.manifest).absolute()), str(Path(policy_path).absolute()),
@@ -178,7 +142,7 @@ def _confirm_pins(request: AcceptanceRequest, checks: ReviewedChecks) -> None:
             read(files["candidate"], MAX_SOURCE_BYTES, expected_sha256=task["result"]["artifact_sha256"])
 
 
-def _source(request: AcceptanceRequest, paths: _Paths, io: AcceptanceIO | None) -> BoundPlanBytes:
+def _source(request: AcceptanceRequest, paths: PlanCopyPaths, io: AcceptanceIO | None) -> BoundPlanBytes:
     if io is not None:
         io.root_check()
     source = read_bound_plan(paths.directory, paths.source)
@@ -189,7 +153,7 @@ def _source(request: AcceptanceRequest, paths: _Paths, io: AcceptanceIO | None) 
     return source
 
 
-def _prepared_source_is_current(request: AcceptanceRequest, paths: _Paths, source: BoundPlanBytes,
+def _prepared_source_is_current(request: AcceptanceRequest, paths: PlanCopyPaths, source: BoundPlanBytes,
                                 checks: ReviewedChecks, io: AcceptanceIO | None) -> None:
     _confirm_pins(request, checks)
     if io is not None:
@@ -205,7 +169,7 @@ def _prepare(request: AcceptanceRequest, *, absent: bool,
     try:
         if io is not None:
             io.root_check()
-        paths = _paths(request, absent=absent)
+        paths = bind_plan_copy(request.path, request.output, absent=absent)
         source = _source(request, paths, io)
         document = decode_snapshot(source.data)
         plan = inspect_plan(document)

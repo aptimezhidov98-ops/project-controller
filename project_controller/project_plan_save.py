@@ -7,10 +7,12 @@ import os
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TypeVar
 from uuid import uuid4
 
+from .local_file import is_windows_reserved, validate_local_path
 from .plan_authoring import PlanDraft, serialize_plan
 from .project_plan_view import (
     FileStamp,
@@ -23,7 +25,13 @@ from .project_plan_view import (
     require_project_available,
     selected_project_path,
 )
-from .workspace_store import DirectoryRef, Project
+from .source_paths import permitted_manifest_path
+from .workspace_store import (
+    DirectoryBinding,
+    DirectoryRef,
+    Project,
+    bind_local_directory,
+)
 
 _EXISTS = "Файл с таким именем уже существует. Выберите новое имя; перезапись запрещена."
 _UNCERTAIN = ("Сохранение не подтверждено: файл мог быть создан. Не повторяйте запись наугад. "
@@ -53,6 +61,37 @@ def require_new_plan_path(directory: DirectoryRef, path: str) -> None:
     name = _name(directory, path)
     with project_root_access(directory) as parent:
         _ensure_absent(_at(directory, name, parent), parent)
+
+
+@dataclass(frozen=True)
+class PlanCopyPaths:
+    directory: DirectoryBinding
+    source: str
+    output: str
+
+
+def _plan_path(value: str) -> Path:
+    validate_local_path(value)
+    path = Path(value)
+    if ".." in path.parts or (path.drive and not path.is_absolute()):
+        raise ValueError("Invalid selected plan name.")
+    absolute = path.absolute()
+    if (len(str(absolute).encode("utf-8")) > 4096 or absolute.suffix.lower() != ".json"
+            or any(part.startswith(".") or not permitted_manifest_path(part) or is_windows_reserved(part)
+                   for part in absolute.parts[1:])):
+        raise ValueError("Invalid selected plan name.")
+    return absolute
+
+
+def bind_plan_copy(source_path: str, output_path: str, *, absent: bool) -> PlanCopyPaths:
+    """Bind the same new sibling name contract for explicit plan transitions."""
+    source, output = _plan_path(source_path), _plan_path(output_path)
+    if source.parent != output.parent or source.name.casefold() == output.name.casefold():
+        raise ValueError("Choose a distinct new plan in the source directory.")
+    directory = bind_local_directory(str(source.parent))
+    if absent:
+        require_new_plan_path(directory, str(output))
+    return PlanCopyPaths(directory, str(source), str(output))
 
 
 def _write_bytes(fd: int, data: bytes) -> None:
