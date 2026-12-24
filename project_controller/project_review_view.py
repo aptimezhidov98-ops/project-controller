@@ -289,6 +289,9 @@ _REASONS = {
     "changes_requested": "Запрошены изменения",
     "input_revision_mismatch": "Ревизия выбранной задачи изменилась",
     "draft_too_large": "Черновик превышает предел размера",
+    "mandatory_quality_stop": "Остановлено обязательной проверкой",
+    "mandatory_quality_recheck": "Обязательные сведения требуют перепроверки",
+    "plan_state_unverified": "Состояние задачи не подтверждено",
     "unsafe_copy_content": "Текст черновика не может быть безопасно представлен",
     "not_selected": "не выбран для проверки",
     "blob_unverified": "байты не подтверждены",
@@ -330,6 +333,23 @@ def _id(value: str | None) -> str:
 
 def _reason(code: str) -> str:
     return _REASONS.get(code, "Состояние требует сверки")
+
+
+def describe_strict_draft(report: dict, *, rendered: bool, future_ci: bool) -> str:
+    if rendered:
+        lines = ["Строгий черновик подготовлен по текущим подтверждениям."]
+    elif report["status"] == "prepared":
+        lines = ["Черновик превышает предел размера представления. Текст не обрезается."]
+    else:
+        lines = [_reason(report["reason"])]
+    admission = report["admission"]
+    if "ci_document_issue" in admission:
+        lines.append("Документ CI: " + _CI_ISSUE[admission["ci_document_issue"]])
+    lines.extend(_id(item["task"]) + ": " + _reason(item["reason"]) for item in admission["findings"])
+    if future_ci:
+        lines.append("Будущие проверки CI выбранной задачи не оценивались.")
+    lines.append("Только локальный черновик для ручного просмотра; разрешение на исполнение не оценено.")
+    return "\n".join(lines)
 
 
 def _row_text(row) -> str:
@@ -415,5 +435,5 @@ def review_text(value: ResultPanelObservation, *, detailed: bool = False) -> str
     if detailed:
         parts.extend(_details(value))
     parts.extend(("", "Наблюдение не удостоверяет личность проверяющего. Проверки CI не запускались.",
-                  "Разрешение на исполнение не оценено. Приёмка записывается только после отдельного подтверждения. Строгий черновик пока недоступен."))
+                  "Разрешение на исполнение не оценено. Приёмка записывается только после отдельного подтверждения. Строгий черновик и копирование — отдельным действием во вкладке «Черновик»."))
     return "\n".join(parts)

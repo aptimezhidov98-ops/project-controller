@@ -33,6 +33,7 @@ from .project_review_view import (
     preview_selected_acceptance,
     review_text,
 )
+from .project_strict_draft import StrictDraftObservation, prepare_strict_observed_draft
 from .workspace_store import Project
 
 if TYPE_CHECKING:
@@ -126,6 +127,8 @@ class ProjectTaskPanel:
         self.observation: PlanObservation | None = None
         self.quality: QualityObservation | None = None
         self.draft: DraftObservation | None = None
+        self.strict_draft: StrictDraftObservation | None = None
+        self._draft_strict_mode = False
         self.task_id: str | None = None
         self.label = ""
         self._generation = 0
@@ -318,6 +321,7 @@ class ProjectTaskPanel:
         self.review_bundle = bundle
         self.acceptance_preview = None
         self.result_observation = self.quality = self.draft = None
+        self.strict_draft = None
         self.status.set("Комплект выбран, но ещё не проверен.")
         self._render()
 
@@ -327,6 +331,7 @@ class ProjectTaskPanel:
         self._generation += 1
         self.acceptance_preview = None
         self.review_bundle = self.result_observation = self.draft = None
+        self.strict_draft = None
         self.status.set("Комплект отсоединён. Готовность по подтверждениям не оценивается.")
         self._render()
 
@@ -339,6 +344,7 @@ class ProjectTaskPanel:
         token = self._generation
         self.acceptance_preview = None
         self.result_observation = self.draft = None
+        self.strict_draft = None
         self.status.set("Проверяю закреплённый комплект; исходники не выполняются…")
         self._render()
         self.start(partial(observe_review, bundle, task.id), partial(self._reviewed, token),
@@ -393,6 +399,7 @@ class ProjectTaskPanel:
         self._generation += 1
         token = self._generation
         self.acceptance_preview = None
+        self.strict_draft = None
         self._render()
         self._acceptance_dialog_open = True
         self.refresh(self._ready)
@@ -441,6 +448,7 @@ class ProjectTaskPanel:
         self._generation += 1
         token = self._generation
         self.acceptance_preview = self.result_observation = self.draft = None
+        self.strict_draft = None
         self.status.set("Повторно сверяю комплект и сохраняю только новое имя…")
         self._render()
         self.start(partial(confirm_selected_acceptance, preview),
@@ -483,14 +491,16 @@ class ProjectTaskPanel:
             text = "Комплект выбран. Нажмите «Проверить план и результат»."
             if self._review_detailed:
                 bundle = self.review_bundle
+                origin = ("SHA-256 локально созданной копии" if bundle.plan_pin_origin == "locally_generated"
+                          else "Независимо ожидаемый SHA-256 плана")
                 text += (f"\nОтпечаток снимка: {bundle.plan.digest}\n"
-                         f"Ожидаемый отпечаток: {bundle.plan_pin}\n"
+                         f"{origin}: {bundle.plan_pin}\n"
                          f"Ожидаемый отпечаток комплекта качества: {bundle.manifest_pin}")
         else:
             text = ("Выберите текущий план, затем комплект подтверждений внутри папки проекта. "
                     "Ожидаемые SHA-256 получайте независимо от проверяемых файлов. "
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
-                    "приёмка новой копии возможна только после отдельного просмотра и подтверждения; строгий черновик пока недоступен.")
+                    "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик».")
         if self.acceptance_preview is not None:
             text += "\n\n" + acceptance_preview_text(self.acceptance_preview)
         self.review_details.configure(text="Скрыть точные отпечатки" if self._review_detailed else "Показать точные отпечатки")
@@ -546,6 +556,7 @@ class ProjectTaskPanel:
 
     def _clear_observation(self) -> None:
         self.observation = self.quality = self.draft = None
+        self.strict_draft = None
         self.review_bundle = self.result_observation = None
         self.acceptance_preview = None
         self.task_id = None
@@ -566,7 +577,8 @@ class ProjectTaskPanel:
 
     def _open_editor(self, project: Project, draft: PlanDraft, source: PlanObservation | None) -> None:
         self.acceptance_preview = None
-        self._render_review()
+        self.strict_draft = None
+        self._render()
         self.editor = PlanEditor(self.tk, self.ttk, self.root, project, draft, source=source,
                                  submit=self._save_editor, closed=self._editor_closed)
         self.status.set("Редактор плана открыт. Файл записывается только при явном сохранении.")
@@ -682,6 +694,7 @@ class ProjectTaskPanel:
     def _set_task(self, task: TaskObservation) -> None:
         self.task_id = task.id
         self.quality = self.draft = None
+        self.strict_draft = None
         self.result_observation = None
         self.acceptance_preview = None
         self.tree.selection_set(task.id)
@@ -713,6 +726,7 @@ class ProjectTaskPanel:
             self._generation += 1
             self.label = label
             self.quality = self.draft = None
+            self.strict_draft = None
             self.result_observation = None
             self.acceptance_preview = None
             self.status.set("Выбран файл. Проверка ещё не выполнялась.")
@@ -738,6 +752,7 @@ class ProjectTaskPanel:
         self._generation += 1
         token = self._generation
         self.quality = self.draft = None
+        self.strict_draft = None
         self.status.set("Проверяю один файл по закреплённому локальному правилу…")
         self._render()
         work = partial(check_task, project, observation, task_id=task.id, label=self.label,
@@ -753,6 +768,83 @@ class ProjectTaskPanel:
             self._render()
         self.changed()
 
+    def _strict_matches(self, token: int, value: StrictDraftObservation) -> bool:
+        selected = self._selected()
+        return (self._same_review(token, value.bundle, value.task_id) and selected is not None
+                and value.input_revision == selected.input_revision)
+
+    def _prepare_strict(self, bundle: ReviewBundle, task_id: str) -> None:
+        if not self._ready or self._acceptance_dialog_open or not self._same_review(self._generation, bundle, task_id):
+            return
+        self._generation += 1
+        token = self._generation
+        self.strict_draft = self.draft = None
+        self.result_observation = self.acceptance_preview = None
+        self.status.set("Сверяю текущие обязательные подтверждения строгого черновика…")
+        self._render()
+        self.start(partial(prepare_strict_observed_draft, bundle, task_id), partial(self._strict_prepared, token),
+                   failure=partial(self._strict_failed, token))
+
+    def _strict_prepared(self, token: int, value: StrictDraftObservation) -> None:
+        if token != self._generation:
+            self.changed()
+            return
+        if not self._strict_matches(token, value):
+            self._strict_failed(token, "Выбор задачи или черновик не подтверждены.")
+            return
+        self.strict_draft = value
+        self.status.set("Строгий черновик подготовлен только для ручной проверки." if value.copyable else
+                        "Строгий черновик недоступен. Причины показаны во вкладке «Черновик».")
+        self._render()
+        self.changed()
+
+    def _strict_failed(self, token: int, _message: str) -> None:
+        if token == self._generation:
+            self.strict_draft = self.draft = None
+            self.result_observation = self.acceptance_preview = None
+            self.status.set("RECHECK: Подтверждения или черновик изменились. Обновите снимок и подготовьте заново.")
+            self._render()
+        self.changed()
+
+    def _can_copy_strict(self) -> bool:
+        value = self.strict_draft
+        return (self._ready and not self._acceptance_dialog_open and value is not None and value.copyable and
+                self._strict_matches(self._generation, value))
+
+    def _copy_strict(self) -> None:
+        current = self.strict_draft
+        if not self._can_copy_strict() or current is None:
+            return
+        self._generation += 1
+        token = self._generation
+        self.strict_draft = None
+        self.result_observation = self.acceptance_preview = None
+        self.status.set("Заново сверяю весь применимый комплект перед копированием…")
+        self._render()
+        self.start(partial(prepare_strict_observed_draft, current.bundle, current.task_id,
+                           expected_stamps=current.stamps),
+                   partial(self._strict_copied, token, current), failure=partial(self._strict_failed, token))
+
+    def _strict_copied(self, token: int, expected: StrictDraftObservation, observed: StrictDraftObservation) -> None:
+        if token != self._generation:
+            self.changed()
+            return
+        if (not self._strict_matches(token, observed) or not observed.copyable
+                or observed != expected or observed.text is None):
+            self._strict_failed(token, "Черновик не совпадает с текущими подтверждениями.")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(observed.text)
+        except Exception:  # noqa: BLE001 - a failed explicit copy is not a success.
+            self.strict_draft = None
+            self.status.set("Не удалось скопировать. Подготовьте строгий черновик заново.")
+        else:
+            self.strict_draft = observed
+            self.status.set("Строгий черновик скопирован для ручной проверки. Ничего не отправлено.")
+        self._render()
+        self.changed()
+
     def _draft_matches(self, token: int, value: DraftObservation) -> bool:
         task = self._selected()
         return (token == self._generation and self.project is not None and self.observation is not None
@@ -765,7 +857,7 @@ class ProjectTaskPanel:
         if not self._ready or self.editor is not None or project is None or observation is None or task is None:
             return
         if self.review_bundle is not None:
-            self.status.set("Строгий черновик из этого раздела пока недоступен. Обычная подготовка не заменяет проверку.")
+            self._prepare_strict(self.review_bundle, task.id)
             return
         self._generation += 1
         token = self._generation
@@ -787,6 +879,9 @@ class ProjectTaskPanel:
         self.changed()
 
     def copy_draft(self) -> None:
+        if self.review_bundle is not None:
+            self._copy_strict()
+            return
         project, observation, draft = self.project, self.observation, self.draft
         if (not self._ready or self.editor is not None or project is None or observation is None
                 or self.review_bundle is not None
@@ -830,7 +925,13 @@ class ProjectTaskPanel:
         self.scope_combo.configure(state="readonly" if enabled and task and task.labels else "disabled")
         ordinary = enabled and self.review_bundle is None
         self.check_button.configure(state="normal" if ordinary and task and self.label and not task.unavailable else "disabled")
-        self.prepare_draft_button.configure(state="normal" if ordinary and task is not None else "disabled")
+        strict = self.review_bundle is not None
+        if strict != self._draft_strict_mode:
+            self.prepare_draft_button.configure(text="Подготовить строгий черновик" if strict else "Подготовить черновик")
+            self.copy_draft_button.configure(text="Копировать строгий черновик" if strict else "Копировать черновик")
+            self._draft_strict_mode = strict
+        self.prepare_draft_button.configure(state="normal" if enabled and task is not None and
+                                            not self._acceptance_dialog_open else "disabled")
         self.review_choose.configure(state="normal" if enabled and self.observation is not None else "disabled")
         self.review_check.configure(state="normal" if enabled and self.review_bundle is not None and task is not None else "disabled")
         self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
@@ -838,7 +939,7 @@ class ProjectTaskPanel:
         self.acceptance_confirm.configure(state="normal" if self._can_confirm() else "disabled")
         can_copy = (ordinary and self.draft is not None and self.draft.text is not None
                     and self._draft_matches(self._generation, self.draft))
-        self.copy_draft_button.configure(state="normal" if can_copy else "disabled")
+        self.copy_draft_button.configure(state="normal" if can_copy or self._can_copy_strict() else "disabled")
 
     def _render(self) -> None:
         if self.project is None:
@@ -871,6 +972,15 @@ class ProjectTaskPanel:
         draft_text = (draft.text or draft.explanation) if draft is not None else (
             "Выберите задачу и нажмите «Подготовить черновик». Текст не отправляется и не копируется автоматически. "
             "Разрешение на исполнение не оценено.")
+        if self.review_bundle is not None:
+            checked = self.strict_draft
+            self.draft_heading.configure(text="Строгий черновик · только ручная проверка"
+                                         + ("\n" + checked.explanation if checked is not None and checked.copyable else ""))
+            draft_text = (checked.text or checked.explanation) if checked is not None else (
+                "Нажмите «Подготовить строгий черновик». Текущие подтверждения будут проверены заново. "
+                "Разрешение на исполнение не оценено.")
+        else:
+            self.draft_heading.configure(text="Черновик для ручной проверки")
         self.draft_text.configure(state="normal")
         self.draft_text.delete("1.0", "end")
         self.draft_text.insert("1.0", draft_text)
