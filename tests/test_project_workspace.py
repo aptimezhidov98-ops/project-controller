@@ -685,6 +685,8 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.review_action("Сохранить комплект качества")
         self.assertFalse(output.exists())
+        self.assertIsNotNone(panel.manifest_preview)
+        panel.manifest_save.configure.assert_called_with(state="normal")
         panel.confirm_manifest_choice.return_value = True
         self.review_action("Сохранить комплект качества")
         self.assertTrue(output.exists())
@@ -749,6 +751,37 @@ class WorkspaceViewTests(unittest.TestCase):
         panel.choose_manifest_output.return_value = str(output)
         fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
         self.review_action("Подготовить комплект качества…")
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_restarting_then_cancelling_clears_the_ready_status(self):
+        _, panel, output = self.manifest_fixture()
+        for picker, cancelled in (("choose_file", ""), ("choose_manifest_commit", None),
+                                  ("choose_manifest_files", None), ("choose_manifest_output", "")):
+            with self.subTest(picker=picker):
+                self.review_action("Подготовить комплект качества…")
+                self.assertIsNotNone(panel.manifest_preview)
+                self.assertIn("комплект подготовлен", panel.status.get())
+                with patch.object(panel, picker, return_value=cancelled) as dialog:
+                    self.review_action("Подготовить комплект качества…")
+                dialog.assert_called_once()
+                self.assertIsNone(panel.manifest_preview)
+                self.assertNotIn("Предварительный комплект качества", panel.review_text.content)
+                panel.manifest_save.configure.assert_called_with(state="disabled")
+                self.review_action("Сохранить комплект качества")
+                panel.confirm_manifest_choice.assert_not_called()
+                self.assertFalse(output.exists())
+                self.assertIn("Предпросмотр комплекта сброшен", panel.status.get())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_restart_preserves_picker_errors(self):
+        _, panel, output = self.manifest_fixture()
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNotNone(panel.manifest_preview)
+        panel.choose_manifest_files.side_effect = OSError("picker failed")
+        self.review_action("Подготовить комплект качества…")
+        self.assertIn("Не удалось выбрать данные комплекта", panel.status.get())
         self.assertIsNone(panel.manifest_preview)
         self.assertFalse(output.exists())
 

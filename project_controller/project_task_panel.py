@@ -583,11 +583,13 @@ class ProjectTaskPanel:
         project, plan, task = self.project, self.observation, self._selected()
         if project is None or plan is None or task is None or not self._can_prepare_manifest():
             return
+        if self.manifest_preview is not None:
+            self.status.set("Предпросмотр комплекта сброшен. Новый файл не записан.")
         self._generation += 1
         token = self._generation
         self._manifest_preview = None
         self._acceptance_dialog_open = True
-        self.refresh(self._ready)
+        self._render()
         try:
             selection = self._manifest_choice(token, project, plan, task)
         except Exception:  # noqa: BLE001 - picker failure never supplies a selection.
