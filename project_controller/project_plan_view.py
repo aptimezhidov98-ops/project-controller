@@ -30,6 +30,7 @@ from .quality import (
     is_source_label,
 )
 from .quality_manifest import CHANGE_SET_MODE
+from .repair_state import repair_attempt_candidate, repair_source_candidate
 from .source_paths import permitted_manifest_path
 from .task_plan import (
     MAX_BYTES,
@@ -85,6 +86,8 @@ class TaskObservation:
     receipt_assignment: str | None = None
     assignment_candidate: bool = False
     review_candidate: bool = False
+    repair_candidate: bool = False
+    repair_assignment: str | None = None
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -415,6 +418,8 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
             and task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
             row["stage"] == "produced" and row["result_status"] == "applicable" and "review" not in task
             and task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
+            repair_source_candidate(task, row),
+            task["assignment_id"] if repair_attempt_candidate(plan["project"], task, row) else None,
         ))
     return tuple(observations)
 
