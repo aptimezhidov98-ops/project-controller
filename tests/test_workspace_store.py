@@ -1,11 +1,13 @@
 """Real, local SQLite workspace contracts; no model, Git, or project file reads."""
 
+import json
 import os
 import sqlite3
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from time import perf_counter
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -20,6 +22,35 @@ from project_controller.workspace_store import (
 
 def uid():
     return str(uuid4())
+
+
+def _error_site(error):
+    trace = error.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    if trace is None:
+        return None
+    return {"function": trace.tb_frame.f_code.co_name, "line": trace.tb_lineno}
+
+
+def _worker_error(error):
+    # Do not log message bodies, paths, arbitrary exception text or source lines.
+    cause = error.__cause__
+    detail = cause if cause is not None else error
+    return {
+        "error": type(error).__name__, "cause": type(cause).__name__ if cause is not None else None,
+        "error_site": _error_site(error), "cause_site": _error_site(cause) if cause is not None else None,
+        "sqlite_errorcode": getattr(detail, "sqlite_errorcode", None),
+        "sqlite_errorname": getattr(detail, "sqlite_errorname", None),
+        "errno": getattr(detail, "errno", None), "winerror": getattr(detail, "winerror", None),
+    }
+
+
+def _is_message_conflict(error):
+    # Only the existing ID/body mismatch branch is a successful conflict test.
+    # A busy SQLite connection or unavailable workspace is not that conflict.
+    return (type(error) is WorkspaceError and error.__cause__ is None
+            and error.args == ("Идентификатор поручения уже связан с другой записью.",))
 
 
 class WorkspaceStoreTests(unittest.TestCase):
@@ -373,33 +404,91 @@ class WorkspaceStoreTests(unittest.TestCase):
         cid, mid = uid(), uid()
         results, refused = [], []
         barrier = threading.Barrier(2)
+        observations = [{"worker": index, "outcome": "pending"} for index in range(len(bodies))]
 
-        def write(body):
-            barrier.wait(timeout=5)
+        def write(index, body):
+            started = perf_counter()
+            observed = {"worker": index, "phase": "barrier", "outcome": "unfinished"}
             try:
+                barrier.wait(timeout=5)
+                observed["phase"] = "save_draft"
                 results.append(store.save_draft(project.id, cid, mid, body, new_conversation=True))
-            except WorkspaceError:
-                refused.append(body)
+                observed["outcome"] = "saved"
+            except WorkspaceError as error:
+                conflict = _is_message_conflict(error)
+                refused.append(conflict)
+                observed.update(outcome="refused", expected_conflict=conflict, **_worker_error(error))
+            except Exception as error:
+                observed.update(outcome="unexpected", **_worker_error(error))
+            finally:
+                observed["elapsed_ms"] = round((perf_counter() - started) * 1000, 3)
+                observations[index] = observed
 
-        threads = [threading.Thread(target=write, args=(body,)) for body in bodies]
+        threads = [threading.Thread(target=write, args=(index, body)) for index, body in enumerate(bodies)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(5)
-            self.assertFalse(thread.is_alive())
+            self.assertFalse(thread.is_alive(), json.dumps(observations))
+        diagnostic = json.dumps(observations)
+        self.assertTrue(all(item["outcome"] in ("saved", "refused") for item in observations), diagnostic)
         if bodies[0] == bodies[1]:
-            self.assertEqual(len(results), 2)
-            self.assertEqual(results[0], results[1])
-            self.assertEqual(refused, [])
+            self.assertEqual(len(results), 2, diagnostic)
+            self.assertEqual(results[0], results[1], diagnostic)
+            self.assertEqual(refused, [], diagnostic)
         else:
-            self.assertEqual(len(results), 1)
-            self.assertEqual(len(refused), 1)
-        self.assertEqual(store.messages(project.id, cid).items, (results[0],))
+            self.assertEqual(len(results), 1, diagnostic)
+            self.assertEqual(len(refused), 1, diagnostic)
+            self.assertEqual(refused, [True], diagnostic)
+        self.assertEqual(store.messages(project.id, cid).items, (results[0],), diagnostic)
 
     def test_same_id_concurrent_exact_replays_and_conflicts(self):
         for bodies in (("same", "same"), ("first", "different")):
             with self.subTest(bodies=bodies):
                 self._same_id_race(bodies)
+
+    def test_same_id_race_diagnostic_does_not_hide_unexpected_refusals(self):
+        # Synthetic errors exercise the test's oracle/diagnostic, not SQLite's
+        # actual busy behaviour (covered by test_busy_write_preserves_committed_records_and_can_retry).
+        original = WorkspaceStore.save_draft
+        for bodies, cause_type in ((("same", "same"), "sqlite"), (("first", "different"), "sqlite"),
+                                   (("first", "different"), "filesystem")):
+            with self.subTest(bodies=bodies, cause_type=cause_type):
+                first = threading.Event()
+                lock = threading.Lock()
+
+                def injected(store, *args, first=first, lock=lock, cause_type=cause_type, **kwargs):
+                    # Only one call is refused. No simulated timeout or write retry.
+                    with lock:
+                        reject = not first.is_set()
+                        first.set()
+                    if reject:
+                        if cause_type == "sqlite":
+                            cause = sqlite3.OperationalError("PRIVATE synthetic cause")
+                            cause.sqlite_errorcode = 5
+                            cause.sqlite_errorname = "SQLITE_BUSY"
+                        else:
+                            cause = PermissionError(13, "PRIVATE synthetic path")
+                            cause.winerror = 5
+                        raise WorkspaceError("PRIVATE synthetic refusal") from cause
+                    return original(store, *args, **kwargs)
+
+                with patch.object(WorkspaceStore, "save_draft", new=injected), self.assertRaises(AssertionError) as failed:
+                    self._same_id_race(bodies)
+                detail = str(failed.exception)
+                self.assertIn("WorkspaceError", detail)
+                self.assertIn('"worker": 0', detail)
+                self.assertIn('"worker": 1', detail)
+                self.assertIn('"elapsed_ms":', detail)
+                self.assertNotIn("PRIVATE", detail)
+                if cause_type == "sqlite":
+                    self.assertIn("OperationalError", detail)
+                    self.assertIn('"sqlite_errorcode": 5', detail)
+                    self.assertIn("SQLITE_BUSY", detail)
+                else:
+                    self.assertIn("PermissionError", detail)
+                    self.assertIn('"errno": 13', detail)
+                    self.assertIn('"winerror": 5', detail)
 
     def test_history_cursor_stays_stable_during_new_inserts(self):
         project = self.store.add_project(str(self.first))
