@@ -65,6 +65,18 @@ class Project:
 
 
 @dataclass(frozen=True)
+class DirectoryBinding:
+    """An observed local directory identity, not a registered project."""
+
+    path: str
+    device: str
+    inode: str
+
+
+DirectoryRef = Project | DirectoryBinding
+
+
+@dataclass(frozen=True)
 class Conversation:
     seq: int
     id: str
@@ -213,6 +225,12 @@ def _identity(path: Path) -> tuple[str, str]:
     if not info.st_ino:
         raise WorkspaceError("Не удалось установить идентификатор папки.")
     return str(info.st_dev), str(info.st_ino)
+
+
+def bind_local_directory(value: str) -> DirectoryBinding:
+    path = _absolute(value)
+    device, inode = _identity(path)
+    return DirectoryBinding(str(path), device, inode)
 
 
 def _file_identity(path: Path) -> tuple[int, int]:
@@ -404,7 +422,7 @@ class WorkspaceStore:
             return Project(int(cursor.lastrowid or 0), project_id, str(path), device, inode, created)
 
     @staticmethod
-    def project_available(project: Project) -> bool:
+    def project_available(project: DirectoryRef) -> bool:
         try:
             return _identity(_absolute(project.path)) == (project.device, project.inode)
         except (OSError, WorkspaceError):

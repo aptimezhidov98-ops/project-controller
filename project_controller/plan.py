@@ -49,16 +49,27 @@ def _ci_request(args: argparse.Namespace, parser: _PlanParser, *, strict: bool) 
     return CIProof(paths[0], pins[0], repos[0])
 
 
+def _add_result_arguments(parser: _PlanParser, argv: list[str]) -> None:
+    if any(arg.partition("=")[0] == "--change-repository" for arg in argv):
+        parser.add_argument("--change-repository", action="append")
+    if any(arg.partition("=")[0] == "--assess-result" for arg in argv):
+        parser.add_argument("--assess-result", action="append")
+    if any(arg.partition("=")[0] == "--accept-result" for arg in argv):
+        parser.add_argument("--accept-result", action="append")
+    if any(arg.partition("=")[0] == "--acceptance-preview" for arg in argv):
+        parser.add_argument("--acceptance-preview", action="count")
+    for flag in ("--confirm-acceptance", "--output-plan"):
+        if any(arg.partition("=")[0] == flag for arg in argv):
+            parser.add_argument(flag, action="append")
+
+
 def _plan_parser(argv: list[str]) -> _PlanParser:
     parser = _PlanParser(prog="project_controller plan", allow_abbrev=False,
                          description="Inspect a local plan snapshot without executing or saving anything.")
     parser.add_argument("--file", metavar="PATH", required=True, action="append")
     # Keep the existing help and error usage unchanged for ordinary plan calls.
     parser.add_argument("--coordination", action="count", default=0, help=argparse.SUPPRESS)
-    if any(arg.partition("=")[0] == "--change-repository" for arg in argv):
-        parser.add_argument("--change-repository", action="append")
-    if any(arg.partition("=")[0] == "--assess-result" for arg in argv):
-        parser.add_argument("--assess-result", action="append")
+    _add_result_arguments(parser, argv)
     draft_flags = ("--draft-task", "--input-revision")
     if any(arg.partition("=")[0] in draft_flags for arg in argv):
         parser.add_argument("--draft-task", metavar="ID", action="append",
@@ -88,6 +99,9 @@ def plan_command(argv: list[str]) -> int:
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
     change_repository = _change_request(args, parser)
+    if any(getattr(args, name, None) is not None
+           for name in ("accept_result", "acceptance_preview", "confirm_acceptance", "output_plan")):
+        return _manual_acceptance_command(args, parser, change_repository)
     if getattr(args, "assess_result", None) is not None:
         return _assess_result_command(args, parser, change_repository)
     if getattr(args, "readiness_report", 0):
@@ -129,6 +143,42 @@ def _assess_result_command(args: argparse.Namespace, parser: _PlanParser, change
     ci = _ci_request(args, parser, strict=True)
     try:
         report, code = assess_result(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(report))
+    return code
+
+
+def _manual_acceptance_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
+    from .manual_acceptance import AcceptanceRequest, accept_result, preview_acceptance
+
+    preview = getattr(args, "acceptance_preview", None)
+    confirmations = getattr(args, "confirm_acceptance", None)
+    assess, accept = getattr(args, "assess_result", None), getattr(args, "accept_result", None)
+    revisions, outputs = getattr(args, "input_revision", None), getattr(args, "output_plan", None)
+    tasks = assess if preview == 1 else accept
+    exclusive = ("draft_task", "coordination", "before_dispatch", "readiness_report", "preview_context_file", "context_repository")
+    if (change_repository is None or tasks is None or len(tasks) != 1 or not is_task_id(tasks[0])
+            or revisions is None or len(revisions) != 1 or not is_input_revision(revisions[0])
+            or outputs is None or len(outputs) != 1 or any(getattr(args, name, None) for name in exclusive)):
+        parser.error("manual acceptance requires one task revision, repository and destination")
+    confirmation = None
+    if preview == 1:
+        if accept is not None or confirmations is not None:
+            parser.error("acceptance preview cannot confirm or publish")
+    else:
+        if (preview is not None or assess is not None or confirmations is None
+                or len(confirmations) != 1 or not is_input_revision(confirmations[0])):
+            parser.error("accept-result requires one explicit confirmation pin")
+        confirmation = confirmations[0]
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("manual acceptance requires reviewed inputs")
+    ci = _ci_request(args, parser, strict=True)
+    request = AcceptanceRequest(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci, outputs[0])
+    try:
+        report, code = preview_acceptance(request) if confirmation is None else accept_result(request, confirmation)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130

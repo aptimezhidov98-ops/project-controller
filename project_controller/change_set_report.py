@@ -1,31 +1,27 @@
 """Project the same fresh change-set observation used by strict preparation."""
 
-from .admission import read_reviewed_checks
+from .admission import ReviewedChecks, read_reviewed_checks
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
 from .quality_manifest import CHANGE_SET_MODE
 from .task_plan import inspect_plan, read_snapshot
 
 
-def assess_result(path: str, task_id: str, revision: str, manifest: str, manifest_pin: str,
-                  plan_pin: str, repository: str, ci_proof: CIProof | None) -> tuple[dict[str, object], int]:
-    view: dict[str, object] = {
+def empty_result_view() -> dict[str, object]:
+    return {
         "schema_version": 1, "kind": "local_change_set_result", "task": None, "input_revision": None,
         "artifact_sha256": None, "base_commit": None, "result_commit": None, "base_tree": None, "tree": None,
         "files": [], "policy_sha256": None, "rule": None, "findings": [], "verdict": "recheck", "reason": "reviewed_inputs_unconfirmed", "review_status": "unverified",
         "ci": {"status": "not_evaluated", "reason": "inputs_unconfirmed"},
         "repair_draft": None, "acceptance": "not_evaluated", "authorization": "not_evaluated",
     }
-    try:
-        document = read_snapshot(path, expected_sha256=plan_pin)
-        plan = inspect_plan(document)
-        checks = read_reviewed_checks(document, plan, manifest, manifest_pin, ci_proof, change_repository=repository)
-        if (looks_sensitive(task_id) or task_id not in checks.tasks or checks.rows[task_id]["input_revision"] != revision
-                or checks.tasks[task_id]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
-            return view, 4
-        member = checks.member(task_id, prework=False)
-    except (OSError, ValueError):
+
+def result_view(checks: ReviewedChecks, task_id: str, revision: str, plan_pin: str) -> tuple[dict[str, object], int]:
+    view = empty_result_view()
+    if (looks_sensitive(task_id) or task_id not in checks.tasks or checks.rows[task_id]["input_revision"] != revision
+            or checks.tasks[task_id]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
         return view, 4
+    member = checks.member(task_id, prework=False)
     view.update(task=task_id, input_revision=revision, reason=member.quality[1])
     if checks.ci_document_issue is not None:
         view["ci_document_issue"] = checks.ci_document_issue
@@ -59,3 +55,13 @@ def assess_result(path: str, task_id: str, revision: str, manifest: str, manifes
                      else ("recheck", 4) if findings else ("verified_for_scope", 0))
     view["verdict"] = verdict
     return view, code
+
+def assess_result(path: str, task_id: str, revision: str, manifest: str, manifest_pin: str,
+                  plan_pin: str, repository: str, ci_proof: CIProof | None) -> tuple[dict[str, object], int]:
+    try:
+        document = read_snapshot(path, expected_sha256=plan_pin)
+        plan = inspect_plan(document)
+        checks = read_reviewed_checks(document, plan, manifest, manifest_pin, ci_proof, change_repository=repository)
+        return result_view(checks, task_id, revision, plan_pin)
+    except (OSError, ValueError):
+        return empty_result_view(), 4

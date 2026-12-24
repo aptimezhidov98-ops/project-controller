@@ -123,6 +123,22 @@ class MemberCheck:
                 for status, reason in outcomes if status != "no_local_veto"]
 
 
+AcceptanceStatus = Literal["eligible", "blocked", "incomplete", "already_accepted"]
+
+
+@dataclass(frozen=True)
+class AcceptanceAssessment:
+    status: AcceptanceStatus
+    findings: tuple[Finding, ...] = ()
+
+
+
+def _summary(findings: list[Finding]) -> Status:
+    if any(finding["status"] == "stop" for finding in findings):
+        return "stop"
+    return "recheck" if findings else "no_local_veto"
+
+
 @dataclass
 class ReviewedChecks:
     """One bounded, pinned input observation. Never reused by another invocation."""
@@ -185,7 +201,6 @@ class ReviewedChecks:
     def evaluate(self, task_id: str, *, before_dispatch: bool) -> Assessment:
         """Same rules for one draft and the report; shared ancestors keep one observation."""
         findings: list[Finding] = []
-        summary: Status = "no_local_veto"
         deferred = None
         for current in sorted(relevant_tasks(task_id, self.tasks)):
             prework = before_dispatch and current == task_id
@@ -194,14 +209,37 @@ class ReviewedChecks:
                 deferred = member.deferred
             findings.extend(member.findings(current))
         # Fold severity only after collecting all independently observed facts.
-        if any(finding["status"] == "stop" for finding in findings):
-            summary = "stop"
-        elif findings:
-            summary = "recheck"
-        admission: Admission = {"status": summary, "findings": findings}
+        admission: Admission = {"status": _summary(findings), "findings": findings}
         if self.ci_document_issue is not None:
             admission["ci_document_issue"] = self.ci_document_issue
         return admission, deferred
+
+
+    def acceptance_candidate(self, task_id: str) -> AcceptanceAssessment:
+        """Project the same facts, without treating a reviewed candidate as already accepted."""
+        member = self.member(task_id, prework=False)
+        ancestors = [finding for current in sorted(relevant_tasks(task_id, self.tasks) - {task_id})
+                     for finding in self.member(current, prework=False).findings(current)]
+        observation = member.observation
+        all_clear = (observation is not None and observation.identity is not None and bool(observation.files)
+                     and all(item["verdict"] == "clear" for item in observation.files))
+        selected = member.findings(task_id)
+        summary = _summary(ancestors + selected)
+        if all_clear and observation is not None and observation.review == "reviewed":
+            # The ordinary result correctly awaits acceptance. For this explicit
+            # eligibility projection alone, that is not an outstanding quality check.
+            selected = [finding for finding in selected if finding["reason"] != "mandatory_check_unconfirmed"]
+        findings = tuple(sorted(ancestors + selected, key=lambda finding: finding["task"]))
+        if summary == "stop":
+            return AcceptanceAssessment("blocked", findings)
+        if (self.ci_document_issue is not None or ancestors or not all_clear or observation is None
+                or (member.ci is not None and member.ci[0] != "no_local_veto")):
+            return AcceptanceAssessment("incomplete", findings)
+        if observation.review == "accepted":
+            return AcceptanceAssessment("already_accepted", findings)
+        if observation.review == "reviewed":
+            return AcceptanceAssessment("eligible", findings)
+        return AcceptanceAssessment("incomplete", findings)
 
 
 def read_reviewed_checks(document: dict, plan_report: dict, manifest: str, manifest_pin: str,

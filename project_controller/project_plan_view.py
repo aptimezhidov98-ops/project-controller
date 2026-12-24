@@ -38,7 +38,7 @@ from .task_plan import (
     is_input_revision,
 )
 from .windows_probe_pin import lock_directory_path, lock_executable_path
-from .workspace_store import Project, WorkspaceError, WorkspaceStore
+from .workspace_store import DirectoryRef, Project, WorkspaceError, WorkspaceStore
 
 
 class PlanViewError(WorkspaceError):
@@ -55,7 +55,7 @@ class FileStamp:
 
 
 @dataclass(frozen=True)
-class _Read:
+class BoundPlanBytes:
     data: bytes
     stamp: FileStamp
 
@@ -167,7 +167,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def selected_project_path(project: Project, value: str) -> Path:
+def selected_project_path(project: DirectoryRef, value: str) -> Path:
     try:
         if type(value) is not str or len(value) > 4096 or "\x00" in value or len(value.encode("utf-8")) > 4096:
             raise ValueError
@@ -187,7 +187,7 @@ def selected_project_path(project: Project, value: str) -> Path:
         raise PlanViewError("Выберите отдельный локальный файл внутри зарегистрированной папки проекта.") from error
 
 
-def require_project_available(project: Project) -> None:
+def require_project_available(project: DirectoryRef) -> None:
     if not WorkspaceStore.project_available(project):
         raise PlanViewError("Папка проекта недоступна или её идентификатор изменился.")
 
@@ -199,7 +199,7 @@ def _same_project(project: Project, observation: PlanObservation) -> None:
 
 
 @contextmanager
-def _posix_directory(project: Project, parts: tuple[str, ...]) -> Iterator[int]:
+def _posix_directory(project: DirectoryRef, parts: tuple[str, ...]) -> Iterator[int]:
     # Resolve components through already opened descriptors, never through an
     # untrusted intermediate symlink or a renamed textual path.
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
@@ -224,13 +224,13 @@ def _posix_directory(project: Project, parts: tuple[str, ...]) -> Iterator[int]:
 
 
 @contextmanager
-def _posix_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int | None]]:
+def _posix_leaf(project: DirectoryRef, relative: Path) -> Iterator[tuple[str, int | None]]:
     with _posix_directory(project, relative.parts[:-1]) as fd:
         yield relative.name, fd
 
 
 @contextmanager
-def project_root_access(project: Project) -> Iterator[int | None]:
+def project_root_access(project: DirectoryRef) -> Iterator[int | None]:
     """Hold the registered root for an explicit new file operation only."""
     require_project_available(project)
     if os.name == "nt":
@@ -244,7 +244,7 @@ def project_root_access(project: Project) -> Iterator[int | None]:
 
 
 @contextmanager
-def _windows_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int | None]]:
+def _windows_leaf(project: DirectoryRef, relative: Path) -> Iterator[tuple[str, int | None]]:
     path = Path(project.path) / relative
     # The existing Windows path lock is a read-only handle pin, not execution.
     # It denies ordinary rename/delete of ancestors and write/delete of the leaf.
@@ -253,7 +253,7 @@ def _windows_leaf(project: Project, relative: Path) -> Iterator[tuple[str, int |
         yield str(path), None
 
 
-def _stamp(info: os.stat_result, project: Project) -> FileStamp:
+def _stamp(info: os.stat_result, project: DirectoryRef) -> FileStamp:
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or str(info.st_dev) != project.device):
@@ -261,13 +261,13 @@ def _stamp(info: os.stat_result, project: Project) -> FileStamp:
     return FileStamp(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _stat_leaf(name: str, parent: int | None, project: Project) -> FileStamp:
+def _stat_leaf(name: str, parent: int | None, project: DirectoryRef) -> FileStamp:
     info = os.lstat(name) if parent is None else os.lstat(name, dir_fd=parent)
     return _stamp(info, project)
 
 
 @contextmanager
-def _access(project: Project, relative: Path) -> Iterator[tuple[str, int | None, FileStamp]]:
+def _access(project: DirectoryRef, relative: Path) -> Iterator[tuple[str, int | None, FileStamp]]:
     try:
         require_project_available(project)
         with (_windows_leaf(project, relative) if os.name == "nt" else _posix_leaf(project, relative)) as (name, fd):
@@ -284,13 +284,13 @@ def _access(project: Project, relative: Path) -> Iterator[tuple[str, int | None,
         raise PlanViewError("Выбранный файл недоступен или путь содержит перенаправление.") from error
 
 
-def _confirm(project: Project, relative: Path, expected: FileStamp) -> None:
+def _confirm(project: DirectoryRef, relative: Path, expected: FileStamp) -> None:
     with _access(project, relative) as (_, _, observed):
         if observed != expected:
             raise PlanViewError("Выбранный файл изменился при проверке.")
 
 
-def _read(project: Project, relative: Path, limit: int) -> _Read:
+def _read(project: DirectoryRef, relative: Path, limit: int) -> BoundPlanBytes:
     with _access(project, relative) as (name, parent, stamp):
         # A selected path may already have moved since its descriptor was pinned.
         _confirm(project, relative, stamp)
@@ -298,7 +298,12 @@ def _read(project: Project, relative: Path, limit: int) -> _Read:
     # Reopen the current path: a POSIX directory descriptor may have been moved
     # while we read the originally authorized file.
     _confirm(project, relative, stamp)
-    return _Read(data, stamp)
+    return BoundPlanBytes(data, stamp)
+
+
+def read_bound_plan(directory: DirectoryRef, path: str) -> BoundPlanBytes:
+    """Read one bounded, stamp-verified file through the observed directory."""
+    return _read(directory, selected_project_path(directory, path), MAX_BYTES)
 
 
 def _decode(data: bytes):
