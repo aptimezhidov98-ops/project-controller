@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import test_change_set_result as changes
 import test_gate_local as gate
-from test_quality_python import raw, sha
+from test_quality_python import raw, run_cli, sha
 from workspace_sqlite_fixture import fixture_connection, require_explicit_sqlite_close
 
 from project_controller.project_workspace import ProjectWorkspace
@@ -22,9 +22,16 @@ from project_controller.workspace_store import WorkspaceError, WorkspaceStore
 class Variable:
     def __init__(self, value=""):
         self.value = value
+        self.callbacks = []
+
+    def trace_add(self, mode, callback):
+        assert mode == "write"
+        self.callbacks.append(callback)
 
     def set(self, value):
         self.value = value
+        for callback in self.callbacks:
+            callback("", "", "write")
 
     def get(self):
         return self.value
@@ -146,6 +153,183 @@ class WorkspaceViewTests(unittest.TestCase):
         self.view.new_conversation()
         self.view.composer.content = text
         return text
+
+    def select_resource_fixture(self, *, estimate=40, spent="0", ledger=True):
+        self.add(self.first)
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        self.assertIn("Проверить условные ресурсы", buttons)
+        panel = self.view.resources
+        policy = self.first / "models.json"
+        policy.write_text(json.dumps({
+            "budget": 70, "project_budget": {"budget": 70, "spent": 0},
+            "period_budget": {"budget": 70, "spent": 0},
+            "models": [{"model": "chosen", "effort": "medium", "available": True, "cost": estimate}],
+        }), encoding="utf-8")
+        directory = self.root / "shared_journal"
+        panel.pick_policy = lambda: str(policy)
+        panel.pick_ledger = lambda: str(directory)
+        buttons["Выбрать политику моделей…"]()
+        if ledger:
+            buttons["Выбрать существующий журнал…"]()
+        for field, value in (("model", "chosen"), ("effort", "medium"), ("risk", "development"),
+                             ("spent", spent), ("journal_project", "beta"), ("journal_task", "B"),
+                             ("journal_period", "dec")):
+            panel.fields[field].set(value)
+        return panel, policy, directory, buttons["Проверить условные ресурсы"]
+
+    def seed_resource_journal(self, directory, *, beta=False):
+        from project_controller.budget_ledger import (
+            Reservation,
+            reserve_locally,
+            scoped_budgets,
+        )
+
+        directory.mkdir(mode=0o700)
+        for project, task, units in (("alpha", "A", 45), ("beta", "B", 0)) if beta else (("alpha", "A", 45),):
+            budgets = scoped_budgets(project, task, "dec", (70, 70, 70))
+            request = Reservation(project, task, "dec", "one", units, budgets)
+            self.assertEqual(reserve_locally(str(directory), request)["status"], "reserved")
+
+    def test_resource_panel_matches_cli_and_keeps_confirmed_shortfall_separate(self):
+        panel, policy, directory, check = self.select_resource_fixture()
+        self.seed_resource_journal(directory)
+        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        check()
+        self.drain()
+        code, out, err = run_cli("recommend", "development", "--policy", policy, "--all-budgets",
+                                 "--spent", "0", "--check-pair", "chosen", "medium", "--reservation-snapshot",
+                                 directory, "beta", "B", "dec")
+        self.assertEqual((code, err), (0, ""))
+        expected = json.loads(out)
+        self.assertEqual(panel.observation.report, expected)
+        self.assertEqual(expected["status"], "within_policy")
+        self.assertEqual(expected["reservation_snapshot"]["status"], "insufficient_at_snapshot")
+        self.assertEqual(expected["reservation_snapshot"]["remaining"],
+                         {"task": None, "project": None, "period": 25})
+        self.assertIn("Оценка пары: 40", panel.details.content)
+        self.assertIn("Соответствует заявленной политике", panel.details.content)
+        self.assertIn("Подтверждена условная нехватка", panel.details.content)
+        self.assertIn("Период: 25", panel.details.content)
+        self.assertIn("Отдельная оценка ревью не включена", panel.details.content)
+        self.assertIn("Разрешение на исполнение не оценено", panel.details.content)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
+        self.assertEqual(self.store.conversations(self.view.project.id).items, ())
+        self.window.clipboard_append.assert_not_called()
+
+    def test_resource_panel_unknown_spend_does_not_turn_positive_ledger_into_policy_approval(self):
+        panel, policy, directory, check = self.select_resource_fixture(estimate=25, spent="unknown")
+        self.seed_resource_journal(directory, beta=True)
+        check()
+        self.drain()
+        result = panel.observation.report
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertIsNone(result["effective_remaining_budget"])
+        self.assertEqual(result["reservation_snapshot"]["status"], "enough_at_snapshot")
+        self.assertIn("Недостаточно данных", panel.details.content)
+        self.assertIn("Указанный расход: неизвестно", panel.details.content)
+        self.assertIn("На момент снимка условных единиц хватает", panel.details.content)
+
+    def test_resource_panel_missing_or_corrupt_journal_never_creates_or_overwrites(self):
+        panel, _, directory, check = self.select_resource_fixture()
+        check()
+        self.drain()
+        self.assertEqual(panel.observation.report["reservation_snapshot"]["status"], "incomplete")
+        self.assertFalse(directory.exists())
+        directory.mkdir(mode=0o700)
+        db = directory / "budget-reservations-v1.sqlite3"
+        check()
+        self.drain()
+        self.assertEqual(panel.observation.report["reservation_snapshot"]["status"], "incomplete")
+        self.assertFalse(db.exists())
+        db.write_bytes(b"not a journal")
+        check()
+        self.drain()
+        self.assertEqual(panel.observation.report["reservation_snapshot"]["status"], "incomplete")
+        self.assertEqual(db.read_bytes(), b"not a journal")
+        self.assertEqual(tuple(directory.iterdir()), (db,))
+        self.assertIn("Условные остатки не подтверждены", panel.details.content)
+
+    def test_resource_panel_project_change_invalidates_completed_and_late_observation(self):
+        panel, _, directory, check = self.select_resource_fixture()
+        self.seed_resource_journal(directory)
+        check()
+        self.drain()
+        self.assertIsNotNone(panel.observation)
+        self.add(self.second)
+        self.assertIsNone(panel.observation)
+        self.assertNotIn("25", panel.details.content)
+        self.assertEqual(panel.fields["model"].get(), "")
+        panel, _, directory, check = self.select_resource_fixture()
+        check()
+        self.assertTrue(self.view._busy)
+        # A late callback must not attach old data to a newly bound UI.
+        panel.bind_project(next(p for p in self.store.projects().items if p.path == str(self.second)))
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertNotIn("Подтверждена условная нехватка", panel.details.content)
+
+    def test_resource_panel_no_journal_never_invents_ledger_balances_and_edits_clear_report(self):
+        panel, policy, directory, check = self.select_resource_fixture(ledger=False)
+        check()
+        self.drain()
+        code, out, err = run_cli("recommend", "development", "--policy", policy, "--all-budgets",
+                                 "--spent", "0", "--check-pair", "chosen", "medium")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertIn("Журнал не выбран", panel.details.content)
+        self.assertFalse(directory.exists())
+        panel.fields["spent"].set("unknown")
+        self.assertIsNone(panel.observation)
+        self.assertNotIn("Соответствует заявленной политике", panel.details.content)
+
+    def test_resource_panel_invalid_policy_or_ids_fail_closed_and_reread(self):
+        panel, policy, directory, check = self.select_resource_fixture()
+        self.seed_resource_journal(directory)
+        check()
+        self.drain()
+        self.assertIsNotNone(panel.observation)
+        prior = policy.read_bytes()
+        policy.write_text('{"budget":70,"budget":80}', encoding="utf-8")
+        check()
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertIn("Не удалось", panel.details.content)
+        policy.write_bytes(prior)
+        panel.fields["journal_task"].set("../B")
+        with patch("project_controller.project_resources.observe_snapshot") as ledger_read:
+            check()
+            self.drain()
+        ledger_read.assert_not_called()
+        self.assertIsNone(panel.observation)
+        self.assertNotIn(str(directory), panel.details.content)
+        panel.fields["journal_task"].set("B")
+        policy.write_bytes(b" " * (64 * 1024 + 1))
+        with patch("project_controller.project_resources.observe_snapshot") as ledger_read:
+            check()
+            self.drain()
+        ledger_read.assert_not_called()
+        self.assertIsNone(panel.observation)
+
+    def test_resource_panel_rejection_stays_separate_and_late_parameter_edit_discards_report(self):
+        panel, _, directory, check = self.select_resource_fixture(estimate=25)
+        self.seed_resource_journal(directory, beta=True)
+        panel.fields["risk"].set("high-risk")
+        check()
+        self.drain()
+        self.assertEqual(panel.observation.report["status"], "outside_policy")
+        self.assertEqual(panel.observation.report["reservation_snapshot"]["status"], "enough_at_snapshot")
+        self.assertIn("Уровень ниже минимального", panel.details.content)
+        check()
+        panel.fields["model"].set("other")
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertNotIn("На момент снимка условных единиц хватает", panel.details.content)
+        self.review_action("Отсоединить журнал")
+        self.assertIsNone(panel.observation)
+        panel.fields["model"].set("chosen")
+        check()
+        self.drain()
+        self.assertNotIn("reservation_snapshot", panel.observation.report)
+        self.assertIn("Журнал не выбран", panel.details.content)
 
     def test_folder_picker_cancel_explicit_save_and_restart_history(self):
         self.view.add_folder()

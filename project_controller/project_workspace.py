@@ -11,6 +11,7 @@ from threading import Thread
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
+from .project_resources import ProjectResourcePanel
 from .project_task_panel import ProjectTaskPanel
 from .workspace_store import (
     Conversation,
@@ -28,7 +29,8 @@ if TYPE_CHECKING:
     from tkinter import ttk
 
 _T = TypeVar("_T")
-_BOUNDARY = "В беседе модель не запускалась; приёмка и лимиты не оценивались. Локальные проверки — во вкладке Задачи."
+_BOUNDARY = ("В беседе модель не запускалась; приёмка и лимиты не оценивались. "
+             "Локальные проверки — во вкладке Задачи, условные остатки — во вкладке Ресурсы.")
 _LOCAL = "Текст сохраняется локально на этом компьютере. Не вводите пароли и ключи."
 
 
@@ -205,11 +207,14 @@ class ProjectWorkspace:
         notebook.grid(row=0, column=0, sticky="nsew")
         conversation = ttk.Frame(notebook, padding=4)
         task_frame = ttk.Frame(notebook, padding=4)
+        resource_frame = ttk.Frame(notebook, padding=4)
         notebook.add(conversation, text="Беседа")
         notebook.add(task_frame, text="Задачи")
+        notebook.add(resource_frame, text="Ресурсы")
         notebook.select(conversation)
         self.tasks = ProjectTaskPanel(tk, ttk, task_frame, self.root, start=self._start,
                                      changed=self._refresh, choose_file=self.choose_task_file)
+        self.resources = ProjectResourcePanel(tk, ttk, resource_frame, self.root, start=self._start, changed=self._refresh)
         conversation.columnconfigure(0, weight=1)
         conversation.rowconfigure(2, weight=1)
         conversation.rowconfigure(4, weight=0)
@@ -453,6 +458,7 @@ class ProjectWorkspace:
     def _project_loaded(self, selection: ProjectSelection) -> None:
         self.project, self.available = selection.project, selection.available
         self.tasks.bind_project(selection.project)
+        self.resources.bind_project(selection.project)
         self.project_tree.selection_set(self.project.id)
         self._clear()
         self.conversation_id, self.new = None, False
@@ -633,3 +639,4 @@ class ProjectWorkspace:
         # retry succeeds or the owner explicitly discards the editor contents.
         self.composer.configure(state="normal" if editing and self.pending is None else "disabled")
         self.tasks.refresh(worker_ready)
+        self.resources.refresh(ready and self.available)
