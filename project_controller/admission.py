@@ -124,7 +124,20 @@ def _before_result(task: dict, files: CheckFiles | None) -> tuple[Status, str, P
 
 
 Assessment = tuple[Admission, PreparationRule | None]
-MemberCheck = tuple[Status, str, PreparationRule | None]
+CheckOutcome = tuple[Status, str]
+
+
+@dataclass(frozen=True)
+class MemberCheck:
+    quality: CheckOutcome
+    ci: CheckOutcome | None = None
+    deferred: PreparationRule | None = None
+
+    def findings(self, task: str) -> list[Finding]:
+        # A summary never erases a different source's reason.
+        outcomes = (self.quality,) if self.ci is None else (self.quality, self.ci)
+        return [{"task": task, "status": status, "reason": reason}
+                for status, reason in outcomes if status != "no_local_veto"]
 
 
 @dataclass
@@ -139,20 +152,18 @@ class ReviewedChecks:
     def _inspect(self, current: str, *, prework: bool) -> MemberCheck:
         task, row = self.tasks[current], self.rows[current]
         files = self.checks.get(current)
-        status: Status
         if current not in self.checks:
-            status, reason = "recheck", "mandatory_quality_unknown"
+            quality: CheckOutcome = ("recheck", "mandatory_quality_unknown")
         elif prework:
-            return _before_result(task, files)
+            status, reason, rule = _before_result(task, files)
+            return MemberCheck((status, reason), deferred=rule)
         else:
-            status, reason = _check_task(task, row, files)
+            quality = _check_task(task, row, files)
+        ci = None
         if not prework and requires_ci(task):
             label = files["label"] if files is not None else None
-            ci_status, ci_reason = (self.ci.evaluate(task, row, label) if self.ci else
-                                    ("recheck", "mandatory_ci_unconfirmed"))
-            if ci_status == "stop" or status == "no_local_veto":
-                status, reason = ci_status, ci_reason
-        return status, reason, None
+            ci = self.ci.evaluate(task, row, label) if self.ci else ("recheck", "mandatory_ci_unconfirmed")
+        return MemberCheck(quality, ci)
 
     def evaluate(self, task_id: str, *, before_dispatch: bool) -> Assessment:
         """Same rules for one draft and the report; shared ancestors keep one observation."""
@@ -164,13 +175,15 @@ class ReviewedChecks:
             key = (current, prework)
             if key not in self._seen:
                 self._seen[key] = self._inspect(current, prework=prework)
-            status, reason, rule = self._seen[key]
+            member = self._seen[key]
             if prework:
-                deferred = rule
-            if status != "no_local_veto":
-                findings.append({"task": current, "status": status, "reason": reason})
-            if status == "stop" or (status == "recheck" and summary != "stop"):
-                summary = status
+                deferred = member.deferred
+            findings.extend(member.findings(current))
+        # Fold severity only after collecting all independently observed facts.
+        if any(finding["status"] == "stop" for finding in findings):
+            summary = "stop"
+        elif findings:
+            summary = "recheck"
         return {"status": summary, "findings": findings}, deferred
 
 
