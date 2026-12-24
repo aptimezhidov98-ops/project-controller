@@ -26,6 +26,7 @@ from .project_plan_view import (
     read_bound_file,
     read_bound_plan,
     require_project_available,
+    selected_project_path,
 )
 from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
 from .source_paths import permitted_manifest_path
@@ -36,7 +37,7 @@ from .task_plan import (
     is_input_revision,
     is_task_id,
 )
-from .workspace_store import DirectoryBinding, bind_local_directory
+from .workspace_store import DirectoryBinding, Project, bind_local_directory
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,14 @@ class ResultRequest:
     repository: str
     author: str
     output: str
+
+
+@dataclass(frozen=True)
+class ResultIO:
+    """Optional exact registered workspace and observed source stamp."""
+
+    project: Project
+    source_stamp: FileStamp
 
 
 @dataclass(frozen=True)
@@ -90,15 +99,22 @@ class _PinnedFile:
 class _ReceiptReader:
     """Only the explicitly pinned manifest and selected rule are read."""
 
-    def __init__(self) -> None:
+    def __init__(self, project: Project | None = None) -> None:
+        self.project = project
         self.files: dict[str, _PinnedFile] = {}
 
     def __call__(self, path: str, limit: int, *, expected_sha256: str | None = None) -> bytes:
+        if self.project is not None:
+            relative = selected_project_path(self.project, path)
+            if not permitted_manifest_path(relative.as_posix()):
+                raise ValueError("Unconfirmed evidence path.")
         absolute = _absolute(path)
         if expected_sha256 is None or not is_input_revision(expected_sha256) or not permitted_manifest_path(absolute.name):
             raise ValueError("Unconfirmed evidence path or pin.")
         directory = bind_local_directory(str(absolute.parent))
-        observed = read_bound_file(directory, str(absolute), limit)
+        observed = read_bound_file(self.project or directory, str(absolute), limit)
+        if self.project is not None:
+            require_project_available(directory)
         pin = _PinnedFile(directory, str(absolute), limit, expected_sha256, observed.stamp)
         if observed.digest != expected_sha256 or self.files.setdefault(pin.path, pin) != pin:
             raise ValueError("Receipt evidence changed.")
@@ -109,7 +125,11 @@ class _ReceiptReader:
 
     def confirm(self) -> None:
         for record in self.snapshot():
-            current = read_bound_file(record.directory, record.path, record.limit)
+            if self.project is not None:
+                require_project_available(record.directory)
+            current = read_bound_file(self.project or record.directory, record.path, record.limit)
+            if self.project is not None:
+                require_project_available(record.directory)
             if current.stamp != record.stamp or current.digest != record.pin:
                 raise ValueError("Receipt evidence changed.")
 
@@ -169,23 +189,44 @@ def _token(request: ResultRequest, paths: PlanCopyPaths, source: BoundPlanBytes,
     return _sha(json.dumps(values, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii"))
 
 
-def _prepare(request: ResultRequest, *, absent: bool) -> tuple[dict[str, object], str, _Pending | None]:
+def _workspace_paths(request: ResultRequest, io: ResultIO | None) -> None:
+    if io is not None:
+        require_project_available(io.project)
+        if request.repository != io.project.path:
+            raise ValueError("Unconfirmed workspace repository.")
+        for path in (request.path, request.output):
+            relative = selected_project_path(io.project, path)
+            if not permitted_manifest_path(relative.as_posix()):
+                raise ValueError("Unconfirmed workspace plan path.")
+
+
+def _source(request: ResultRequest, paths: PlanCopyPaths, io: ResultIO | None) -> BoundPlanBytes:
+    source = read_bound_plan(io.project if io is not None else paths.directory, paths.source)
+    if source.digest != request.plan_pin or (io is not None and source.stamp != io.source_stamp):
+        raise ValueError("Source plan observation mismatch.")
+    return source
+
+
+def _prepare(request: ResultRequest, *, absent: bool,
+             io: ResultIO | None = None) -> tuple[dict[str, object], str, _Pending | None]:
     report = empty_result_view()
     try:
         if (not is_task_id(request.task) or looks_sensitive(request.task) or not is_task_id(request.author)
                 or looks_sensitive(request.author) or not is_input_revision(request.revision)):
             raise ValueError("Invalid receipt identity.")
+        _workspace_paths(request, io)
         paths = bind_plan_copy(request.path, request.output, absent=absent)
-        source = read_bound_plan(paths.directory, paths.source)
-        if source.digest != request.plan_pin:
-            raise ValueError("Source plan pin mismatch.")
+        source = _source(request, paths, io)
         document = decode_snapshot(source.data)
         plan = inspect_plan(document)
         repository = bind_local_directory(str(_absolute(request.repository)))
-        reader = _ReceiptReader()
+        if io is not None and (repository.path, repository.device, repository.inode) != (
+                io.project.path, io.project.device, io.project.inode):
+            raise ValueError("Workspace repository changed.")
+        reader = _ReceiptReader(io.project if io is not None else None)
         checks = read_reviewed_checks(document, plan, request.manifest, request.manifest_pin,
                                       change_repository=repository.path, reader=reader,
-                                      root_check=partial(require_project_available, repository))
+                                      root_check=partial(require_project_available, io.project if io is not None else repository))
         if not _selected(checks, request):
             return report, "assigned_task_unconfirmed", None
         report, _ = result_view(checks, request.task, request.revision, request.plan_pin)
@@ -197,7 +238,7 @@ def _prepare(request: ResultRequest, *, absent: bool) -> tuple[dict[str, object]
         data = _prospective(document, checks, request, identity)
         reader.confirm()
         require_project_available(repository)
-        if read_bound_plan(paths.directory, paths.source) != source:
+        if _source(request, paths, io) != source:
             raise ValueError("Source plan changed.")
         return report, "fresh_result_observation", _Pending(paths, data, _token(
             request, paths, source, reader, repository, identity, data))
@@ -216,26 +257,26 @@ def _manual(report: dict[str, object], request: ResultRequest, status: str, reas
     }
 
 
-def preview_result(request: ResultRequest) -> tuple[dict[str, object], int]:
-    report, reason, pending = _prepare(request, absent=True)
+def preview_result(request: ResultRequest, *, io: ResultIO | None = None) -> tuple[dict[str, object], int]:
+    report, reason, pending = _prepare(request, absent=True, io=io)
     _manual(report, request, "recordable" if pending else "incomplete", reason, pending)
     return report, 0 if pending else 4
 
 
-def execute_result(request: ResultRequest, confirmation: str) -> ResultExecution:
-    report, reason, pending = _prepare(request, absent=True)
+def execute_result(request: ResultRequest, confirmation: str, *, io: ResultIO | None = None) -> ResultExecution:
+    report, reason, pending = _prepare(request, absent=True, io=io)
     if pending is None or pending.token != confirmation:
         _manual(report, request, "incomplete", reason if pending is None else "confirmation_mismatch")
         return ResultExecution(report, 4)
 
     def current() -> None:
-        _, _, observed = _prepare(request, absent=False)
+        _, _, observed = _prepare(request, absent=False, io=io)
         if observed != pending:
             raise PlanViewError("Fresh result receipt evidence changed.")
 
     def reopen() -> BoundPlanBytes:
         current()
-        return read_bound_plan(pending.paths.directory, pending.paths.output)
+        return read_bound_plan(io.project if io is not None else pending.paths.directory, pending.paths.output)
 
     try:
         published = publish_plan_bytes(pending.paths.directory, pending.paths.output, pending.data,

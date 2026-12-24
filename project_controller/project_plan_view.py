@@ -82,6 +82,7 @@ class TaskObservation:
     original_pin: str | None
     claimed_artifact: str | None
     change_set: bool = False
+    receipt_assignment: str | None = None
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -405,6 +406,9 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
             row["input_revision"], policy if is_input_revision(policy) else None,
             original if is_input_revision(original) else None, task.get("result", {}).get("artifact_sha256"),
             task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
+            task.get("assignment_id") if row["stage"] == "assigned" and row["result_status"] == "none"
+            and "result" not in task and "review" not in task
+            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE else None,
         ))
     return tuple(observations)
 
