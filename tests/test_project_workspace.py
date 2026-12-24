@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -646,6 +647,278 @@ class WorkspaceViewTests(unittest.TestCase):
         buttons[name]()
         self.drain()
 
+    def select_comparison_fixture(self, change=None):
+        from project_controller.task_plan import inspect_plan
+
+        self.add(self.first)
+        first = changes.task("A")
+        first["assignment_id"] = "job-A"
+        other = {"schema_version": 1, "project": "declared-example",
+                 "tasks": [first, changes.task("B", "A")]}
+        pins = inspect_plan(other)["tasks"][0]
+        binding = {"input_revision": pins["input_revision"], "assignment_id": first["assignment_id"],
+                   "artifact_sha256": "a" * 64, "tree": "b" * 40}
+        first["result"] = {**binding, "definition_revision": pins["definition_revision"],
+                           "author": "private-author", "reference": "http://example.test/PRIVATE"}
+        first["review"] = {**binding, "reviewer": "private-reviewer", "decision": "reviewed"}
+        current = deepcopy(other)
+        current["tasks"][0]["review"]["decision"] = "accepted"
+        if change is not None:
+            change(other, current)
+        source, selected = self.first / "current.json", self.first / "comparison.json"
+        source.write_bytes(raw(current))
+        selected.write_bytes(raw(other))
+        self.task_file.side_effect = lambda kind, _: str(source if kind == "plan" else selected)
+        panel = self.view.tasks
+        panel.choose_plan()
+        self.drain()
+        self.assertIsNotNone(panel.observation)
+        return panel, source, selected
+
+    def test_compare_saved_plans_shows_declared_review_change_without_admission_or_writes(self):
+        panel, current, other = self.select_comparison_fixture()
+        selected_plan = panel.observation
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in (current, other)}
+        with (patch("subprocess.Popen", side_effect=AssertionError("unexpected process")) as launch,
+              patch("socket.create_connection", side_effect=AssertionError("unexpected network")) as network,
+              patch("project_controller.budget_ledger.reserve_locally", side_effect=AssertionError) as reserve):
+            self.review_action("Сравнить с сохранённым планом…")
+        launch.assert_not_called()
+        network.assert_not_called()
+        reserve.assert_not_called()
+        self.assertIs(panel.observation, selected_plan)
+        self.assertIsNotNone(panel.plan_comparison)
+        self.assertEqual(panel.plan_comparison.current.digest, sha(current.read_bytes()))
+        self.assertEqual(panel.plan_comparison.other.digest, sha(other.read_bytes()))
+        self.assertEqual(panel.plan_comparison.acceptance, "not_evaluated")
+        self.assertEqual(panel.plan_comparison.authorization, "not_evaluated")
+        report = panel.review_text.content
+        self.assertIn("Сравнение сохранённых планов", report)
+        self.assertIn("current.json", report)
+        self.assertIn("comparison.json", report)
+        self.assertIn("Задача A", report)
+        self.assertIn("Результат: без изменений", report)
+        self.assertIn("Ревью: запись изменена", report)
+        self.assertIn("проверено → принято", report)
+        self.assertIn("Стадия по плану: проверено → приёмка заявлена", report)
+        self.assertIn("Хронология и происхождение снимков не установлены", report)
+        self.assertIn("Свежесть подтверждений и разрешение на исполнение не оценены", report)
+        self.assertNotIn("PRIVATE", report)
+        self.assertNotIn("private-author", report)
+        self.assertNotIn("private-reviewer", report)
+        self.assertIsNone(panel.result_observation)
+        self.assertIsNone(panel.acceptance_preview)
+        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in (current, other)})
+        self.assertEqual(sorted(p.name for p in self.first.iterdir()), ["comparison.json", "current.json"])
+        self.assertEqual(self.store.conversations(self.view.project.id).items, ())
+        self.window.clipboard_append.assert_not_called()
+        self.review_action("Скрыть сравнение")
+        self.assertIsNone(panel.plan_comparison)
+        self.assertNotIn("Сравнение сохранённых планов", panel.review_text.content)
+        # Separate, byte-identical copies are valid to compare, but prove no lineage.
+        other.write_bytes(current.read_bytes())
+        self.review_action("Сравнить с сохранённым планом…")
+        self.assertIn("Задача A · указанные поля не изменились", panel.review_text.content)
+        self.assertIn("Хронология и происхождение снимков не установлены", panel.review_text.content)
+
+    def test_compare_saved_plans_distinguishes_changed_artifact_from_unchanged_review(self):
+        def changed(other, current):
+            current["tasks"][0]["review"] = deepcopy(other["tasks"][0]["review"])
+            current["tasks"][0]["result"]["artifact_sha256"] = "c" * 64
+
+        panel, _, _ = self.select_comparison_fixture(changed)
+        self.review_action("Сравнить с сохранённым планом…")
+        report = panel.review_text.content.split("Задача A", 1)[1].split("Задача B", 1)[0]
+        self.assertIn("Результат: запись изменена", report)
+        self.assertIn("a" * 64, report)
+        self.assertIn("c" * 64, report)
+        self.assertIn("Ревью: без изменений", report)
+        self.assertIn("Ревью не совпадает с заявленным результатом", report)
+        self.assertIn("Стадия по плану: проверено → результат заявлен", report)
+
+    def test_compare_saved_plans_shows_one_sided_tasks_and_changed_assignment_revision(self):
+        def changed(other, current):
+            current["tasks"][0]["assignment_id"] = "job-A-next"
+            current["tasks"][1] = changes.task("C")
+
+        panel, _, _ = self.select_comparison_fixture(changed)
+        self.review_action("Сравнить с сохранённым планом…")
+        report = panel.review_text.content
+        self.assertIn("Ревизия входа: изменена", report)
+        self.assertIn("Назначение: job-A → job-A-next", report)
+        self.assertIn("Результат устарел относительно плана", report)
+        self.assertIn("Задача B · только в выбранном для сравнения", report)
+        self.assertIn("Задача C · только в текущем", report)
+        self.assertLess(report.index("Задача A"), report.index("Задача B"))
+        self.assertLess(report.index("Задача B"), report.index("Задача C"))
+
+    @staticmethod
+    def unknown_comparison_inputs(other, current):
+        for plan in (other, current):
+            a = plan["tasks"][0]
+            a.pop("result")
+            a.pop("review")
+            a["inputs"] = {"pending": None, "contract": "PRIVATE-contract-v1"}
+
+    @staticmethod
+    def comparison_task_a(panel):
+        return panel.review_text.content.split("Задача A", 1)[1].split("Задача B", 1)[0]
+
+    def test_compare_saved_plans_equal_unknown_revision_is_not_revision_equality(self):
+        panel, _, _ = self.select_comparison_fixture(self.unknown_comparison_inputs)
+        self.review_action("Сравнить с сохранённым планом…")
+        self.assertIsNotNone(panel.plan_comparison)
+        report = self.comparison_task_a(panel)
+        self.assertIn("заявленные поля совпадают", report)
+        self.assertIn("Заявленные входные данные: записи совпадают", report)
+        self.assertIn("Ревизия входа: не установлена в обоих снимках", report)
+        self.assertIn("Ревизия определения: не установлена в обоих снимках", report)
+        self.assertNotIn("указанные поля не изменились", report)
+        self.assertNotIn("Ревизия входа: без изменений", report)
+        self.assertNotIn("PRIVATE-contract-v1", report)
+
+    def test_compare_saved_plans_changed_declared_fields_when_computed_revisions_unknown(self):
+        for field in ("inputs", "goal"):
+            with self.subTest(field=field):
+                def changed(other, current, field=field):
+                    self.unknown_comparison_inputs(other, current)
+                    if field == "inputs":
+                        current["tasks"][0]["inputs"]["contract"] = "PRIVATE-contract-v2"
+                    else:
+                        current["tasks"][0]["goal"] = "PRIVATE-changed-goal"
+
+                panel, _, _ = self.select_comparison_fixture(changed)
+                self.review_action("Сравнить с сохранённым планом…")
+                self.assertIsNotNone(panel.plan_comparison)
+                report = self.comparison_task_a(panel)
+                label = "входные данные" if field == "inputs" else "цель"
+                self.assertIn(f"Изменённые поля определения: {label}", report)
+                self.assertIn("Заявленные входные данные: " +
+                              ("изменены" if field == "inputs" else "записи совпадают"), report)
+                self.assertIn("Ревизия входа: не установлена в обоих снимках", report)
+                self.assertIn("Ревизия определения: не установлена в обоих снимках", report)
+                self.assertNotIn("указанные поля не изменились", report)
+                self.assertNotIn("Ревизия входа: без изменений", report)
+                self.assertNotIn("PRIVATE-contract-v1", report)
+                self.assertNotIn("PRIVATE-contract-v2", report)
+                self.assertNotIn("PRIVATE-changed-goal", report)
+
+    def test_compare_saved_plans_preserves_dependency_identity_with_equal_issue_codes(self):
+        def changed(other, current):
+            self.unknown_comparison_inputs(other, current)
+            for plan, dependency in ((other, "B"), (current, "C")):
+                plan["tasks"][0]["depends_on"] = [dependency]
+                plan["tasks"][1:] = [changes.task("B"), changes.task("C")]
+
+        panel, _, _ = self.select_comparison_fixture(changed)
+        self.review_action("Сравнить с сохранённым планом…")
+        self.assertIsNotNone(panel.plan_comparison)
+        report = self.comparison_task_a(panel)
+        self.assertIn("Изменённые поля определения: зависимости", report)
+        self.assertIn("Ревизия входа: не установлена в обоих снимках", report)
+        self.assertIn("Ожидает принятия зависимостей по плану: B", report)
+        self.assertIn("Ожидает принятия зависимостей по плану: C", report)
+        self.assertIn(" → ", report)
+        self.assertNotIn("Ревизия входа: без изменений", report)
+        self.assertNotIn("PRIVATE-contract-v1", report)
+
+    def test_compare_saved_plans_rejects_other_logical_project_external_same_file_and_stale_current(self):
+        panel, current, other = self.select_comparison_fixture()
+        self.review_action("Сравнить с сохранённым планом…")
+        self.assertIsNotNone(panel.plan_comparison)
+        outside = self.second / "outside.json"
+        outside.write_bytes(other.read_bytes())
+        wrong = self.first / "wrong.json"
+        doc = json.loads(other.read_bytes())
+        doc["project"] = "different-project"
+        wrong.write_bytes(raw(doc))
+        for path in (wrong, outside, current):
+            with self.subTest(path=path.name):
+                self.task_file.side_effect = lambda kind, _, path=path: str(path)
+                self.review_action("Сравнить с сохранённым планом…")
+                self.assertIsNone(panel.plan_comparison)
+                self.assertIn("Сравнение не подтверждено", panel.review_text.content)
+                self.assertNotIn("Сравнение сохранённых планов", panel.review_text.content)
+        link = self.first / "linked.json"
+        os.link(other, link)
+        try:
+            self.task_file.side_effect = lambda kind, _: str(link)
+            self.review_action("Сравнить с сохранённым планом…")
+            self.assertIsNone(panel.plan_comparison)
+            self.assertIn("Сравнение не подтверждено", panel.review_text.content)
+        finally:
+            link.unlink()
+        self.task_file.side_effect = lambda kind, _: str(other)
+        replacement = self.first / "replacement.json"
+        replacement.write_bytes(current.read_bytes())
+        replacement.replace(current)
+        self.review_action("Сравнить с сохранённым планом…")
+        self.assertIsNone(panel.plan_comparison)
+        self.assertIn("Сравнение не подтверждено", panel.review_text.content)
+        self.assertNotIn("Сравнение сохранённых планов", panel.review_text.content)
+        panel.refresh_plan()
+        self.drain()
+        self.assertIsNotNone(panel.observation)
+        moved = self.root / "moved-project"
+        self.first.rename(moved)
+        try:
+            self.first.mkdir()
+            for path in (current, other):
+                path.write_bytes((moved / path.name).read_bytes())
+            self.review_action("Сравнить с сохранённым планом…")
+            self.assertIsNone(panel.plan_comparison)
+            self.assertIn("Сравнение не подтверждено", panel.review_text.content)
+        finally:
+            for path in (current, other):
+                path.unlink()
+            self.first.rmdir()
+            moved.rename(self.first)
+
+    def test_compare_saved_plans_rechecks_both_observed_files_before_result(self):
+        from project_controller import project_plan_compare
+
+        panel, current, other = self.select_comparison_fixture()
+        original = project_plan_compare.read_observed_plan
+        for path in (current, other):
+            with self.subTest(path=path.name):
+                # Replace a file after its first successful read, even with identical bytes.
+                changed = False
+
+                def read(project, observation, path=path):
+                    nonlocal changed
+                    data = original(project, observation)
+                    if observation.relative_path == path.name and not changed:
+                        replacement = self.first / "replacement.json"
+                        replacement.write_bytes(data)
+                        replacement.replace(path)
+                        changed = True
+                    return data
+
+                with patch.object(project_plan_compare, "read_observed_plan", side_effect=read):
+                    self.review_action("Сравнить с сохранённым планом…")
+                self.assertTrue(changed)
+                self.assertIsNone(panel.plan_comparison)
+                self.assertIn("Сравнение не подтверждено", panel.review_text.content)
+                self.task_file.side_effect = lambda kind, _: str(current if kind == "plan" else other)
+                panel.refresh_plan()
+                self.drain()
+
+    def test_compare_saved_plans_cancellation_and_late_project_response_do_not_change_selection(self):
+        panel, _, other = self.select_comparison_fixture()
+        self.review_action("Сравнить с сохранённым планом…")
+        saved = panel.plan_comparison
+        self.task_file.side_effect = lambda kind, _: ""
+        self.review_action("Сравнить с сохранённым планом…")
+        self.assertIs(panel.plan_comparison, saved)
+        second = self.store.add_project(str(self.second))
+        self.task_file.side_effect = lambda kind, _: str(other)
+        panel.compare_saved_plan()
+        self.assertTrue(self.view._busy)
+        panel.bind_project(second)
+        self.drain()
+        self.assertIsNone(panel.plan_comparison)
+        self.assertNotIn("Сравнение сохранённых планов", panel.review_text.content)
+
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_review_panel_keeps_real_multi_file_findings_and_independent_readiness(self):
         fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
@@ -959,6 +1232,16 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertEqual(fixture.repo.git("rev-parse", "HEAD"), fixture.result)
         self.assertEqual(fixture.repo.git("status", "--porcelain"), git_before)
         self.assertIsNone(panel.acceptance_preview)
+        accepted, bundle, readiness = panel.observation, panel.review_bundle, panel.result_observation
+        self.review_files["comparison"] = str(source)
+        self.review_action("Сравнить с сохранённым планом…")
+        self.assertIs(panel.observation, accepted)
+        self.assertIs(panel.review_bundle, bundle)
+        self.assertIs(panel.result_observation, readiness)
+        self.assertIn("Стадия по плану: проверено → приёмка заявлена", panel.review_text.content)
+        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}, before)
+        self.assertEqual(json.loads(output.read_bytes()), expected)
         panel.tree.selection_set("B")
         panel.task_selected()
         panel.prepare_draft()
