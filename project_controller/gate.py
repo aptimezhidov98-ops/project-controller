@@ -70,6 +70,15 @@ def _dependent_tasks(plan, task_id):
     return sorted(found - {task_id})
 
 
+def scoped_review_verdict(rule_verdict: str, review: str) -> str:
+    """Fold an independently observed scoped rule verdict and matching review."""
+    if rule_verdict == "rejected" or review == "changes_requested":
+        return "blocked"
+    if rule_verdict == "clear" and review == "accepted":
+        return "verified_for_scope"
+    return "unverified"
+
+
 def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
                        evidence: FileGateEvidence) -> tuple[QualityReport, str, str]:
     """Evaluate one scoped file against a task from the same inspected snapshot."""
@@ -80,13 +89,7 @@ def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
         raise QualityError("File evidence does not match the inspected task.")
     quality = _check_files(evidence, *_quality_pins(task))
     review = _review_status(task, row, evidence)
-    if quality["verdict"] == "rejected" or review == "changes_requested":
-        verdict = "blocked"
-    elif quality["verdict"] == "clear" and review == "accepted":
-        verdict = "verified_for_scope"
-    else:
-        verdict = "unverified"
-    return quality, review, verdict
+    return quality, review, scoped_review_verdict(quality["verdict"], review)
 
 
 def _gate_report(args, previous: PreviousRepair | None = None):

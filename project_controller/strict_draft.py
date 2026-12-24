@@ -3,9 +3,8 @@
 from collections.abc import Callable
 from typing import Any
 
-from .admission import Admission, Assessment, recheck
+from .admission import Admission, Assessment, DeferredRule, recheck
 from .manual_draft import DRAFT_MAX_BYTES, compact_json, prepare_manual_draft
-from .quality import PreparationRule
 
 
 def strict_manual_draft(document: dict, report: dict, task_id: str, expected_revision: str | None,
@@ -24,7 +23,7 @@ def unconfirmed_strict_draft(task_id: str, *, before_dispatch: bool) -> dict[str
     return _finish(draft, recheck(task_id, "reviewed_plan_unconfirmed"), None, before_dispatch=before_dispatch)
 
 
-def _finish(draft: dict[str, Any], admission: Admission, deferred: PreparationRule | None,
+def _finish(draft: dict[str, Any], admission: Admission, deferred: DeferredRule | None,
             *, before_dispatch: bool) -> dict[str, Any]:
     if admission["status"] != "no_local_veto":
         if draft.get("status") != "not_prepared":

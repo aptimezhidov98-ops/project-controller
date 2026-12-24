@@ -55,6 +55,10 @@ def _plan_parser(argv: list[str]) -> _PlanParser:
     parser.add_argument("--file", metavar="PATH", required=True, action="append")
     # Keep the existing help and error usage unchanged for ordinary plan calls.
     parser.add_argument("--coordination", action="count", default=0, help=argparse.SUPPRESS)
+    if any(arg.partition("=")[0] == "--change-repository" for arg in argv):
+        parser.add_argument("--change-repository", action="append")
+    if any(arg.partition("=")[0] == "--assess-result" for arg in argv):
+        parser.add_argument("--assess-result", action="append")
     draft_flags = ("--draft-task", "--input-revision")
     if any(arg.partition("=")[0] in draft_flags for arg in argv):
         parser.add_argument("--draft-task", metavar="ID", action="append",
@@ -83,16 +87,53 @@ def plan_command(argv: list[str]) -> int:
         parser.error("ambiguous plan path")
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
+    change_repository = _change_request(args, parser)
+    if getattr(args, "assess_result", None) is not None:
+        return _assess_result_command(args, parser, change_repository)
     if getattr(args, "readiness_report", 0):
-        return _readiness_command(args, parser)
+        return _readiness_command(args, parser, change_repository=change_repository)
     draft_request = _draft_request(args, parser)
     strict_request = _strict_request(args, parser, enabled=draft_request is not None)
     before_dispatch = _preparation_requested(args, parser, has_strict_request=strict_request is not None)
     preview = preview_request(args, parser, before_dispatch=before_dispatch)
     ci_proof = _ci_request(args, parser, strict=strict_request is not None)
+    if change_repository is not None and (strict_request is None or preview is not None):
+        parser.error("change repository requires strict inputs without context preview")
     if strict_request is not None and draft_request is not None:
-        return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch, ci_proof=ci_proof, preview=preview)
+        return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch,
+                             ci_proof=ci_proof, preview=preview, change_repository=change_repository)
     return _ordinary_plan(args.file[0], draft_request, coordination=bool(args.coordination))
+
+
+def _change_request(args: argparse.Namespace, parser: _PlanParser) -> str | None:
+    paths = getattr(args, "change_repository", None)
+    if paths is None:
+        return None
+    if len(paths) != 1:
+        parser.error("select one change repository")
+    return paths[0]
+
+
+def _assess_result_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
+    from .change_set_report import assess_result
+
+    tasks, revisions = args.assess_result, getattr(args, "input_revision", None)
+    exclusive = ("draft_task", "coordination", "before_dispatch", "readiness_report", "preview_context_file", "context_repository")
+    if (change_repository is None or len(tasks) != 1 or not is_task_id(tasks[0]) or revisions is None
+            or len(revisions) != 1 or not is_input_revision(revisions[0])
+            or any(getattr(args, name, None) for name in exclusive)):
+        parser.error("assess-result requires one task revision and change repository, without other modes")
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("assess-result requires reviewed inputs")
+    ci = _ci_request(args, parser, strict=True)
+    try:
+        report, code = assess_result(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(report))
+    return code
 
 
 def _ordinary_plan(path: str, draft_request: tuple[str, str] | None, *, coordination: bool) -> int:
@@ -154,7 +195,8 @@ def _strict_request(args: argparse.Namespace, parser: _PlanParser,
 
 def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str,
                   manifest_pin: str, plan_pin: str, *, before_dispatch: bool = False,
-                  ci_proof: "CIProof | None" = None, preview: PreviewRequest | None = None) -> int:
+                  ci_proof: "CIProof | None" = None, preview: PreviewRequest | None = None,
+                  change_repository: str | None = None) -> int:
     from .admission import evaluate_strict_inputs
     from .strict_draft import strict_manual_draft, unconfirmed_strict_draft
 
@@ -163,7 +205,7 @@ def _strict_draft(path: str, task_id: str, expected_revision: str, manifest: str
         document = read_snapshot(path, expected_sha256=plan_pin)
         report = inspect_plan(document)
         assess = partial(evaluate_strict_inputs, document, report, task_id, manifest, manifest_pin,
-                         before_dispatch=before_dispatch, ci_proof=ci_proof)
+                         before_dispatch=before_dispatch, ci_proof=ci_proof, change_repository=change_repository)
         draft = strict_manual_draft(document, report, task_id, expected_revision, assess, before_dispatch=before_dispatch)
     except (OSError, ValueError):
         draft = unconfirmed_strict_draft(task_id, before_dispatch=before_dispatch)
@@ -192,7 +234,7 @@ def _print_draft(draft: dict[str, Any], document: dict | None, task_id: str, pre
     return code
 
 
-def _readiness_command(args: argparse.Namespace, parser: _PlanParser) -> int:
+def _readiness_command(args: argparse.Namespace, parser: _PlanParser, *, change_repository: str | None = None) -> int:
     from .plan_readiness import observe_plan_readiness
 
     exclusive = ("draft_task", "input_revision", "coordination", "before_dispatch", "preview_context_file", "context_repository")
@@ -203,7 +245,7 @@ def _readiness_command(args: argparse.Namespace, parser: _PlanParser) -> int:
         parser.error("readiness report requires reviewed inputs")
     ci = _ci_request(args, parser, strict=True)
     try:
-        result = observe_plan_readiness(args.file[0], *pins, ci_proof=ci)
+        result = observe_plan_readiness(args.file[0], *pins, ci_proof=ci, change_repository=change_repository)
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130

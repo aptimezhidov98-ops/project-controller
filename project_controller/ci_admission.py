@@ -3,14 +3,17 @@
 import hashlib
 import json
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 from typing import Literal, TypedDict
 
+from .change_set_result import ChangeSetIdentity
 from .git_change_inventory import LocalGit
 from .github import GitHubError, is_literal_branch_ref, validate_repository
 from .json_input import decode_local_json
-from .local_file import LocalFileError, read_local_bytes
+from .local_file import LocalFileError, read_local_bytes, validate_local_path
 from .quality import MAX_SOURCE_BYTES
 from .task_plan import (
     MAX_BYTES,
@@ -58,13 +61,30 @@ class ReviewedCI:
         return LocalGit(self.repository_path)
 
     def evaluate(self, task: dict, row: dict, label: str | None) -> tuple[CIStatus, str]:
+        return self._evaluate(task, row, lambda proof: self._verify_tree(proof, task, label))
+
+    def evaluate_change_set(self, task: dict, row: dict, identity: ChangeSetIdentity) -> tuple[CIStatus, str]:
+        def verify(proof: CIEvidence) -> None:
+            validate_local_path(self.repository_path)
+            try:
+                root = Path(self.repository_path).resolve(strict=True)
+            except RuntimeError as error:
+                raise ValueError("Unconfirmed CI repository.") from error
+            if (root != identity.repository.root
+                    or proof["commit"] != identity.result or proof["tree"] != identity.tree
+                    or proof["artifact_sha256"] != identity.digest):
+                raise ValueError("CI proof differs from the observed aggregate.")
+        return self._evaluate(task, row, verify)
+
+    def _evaluate(self, task: dict, row: dict,
+                  verify: Callable[[CIEvidence], None]) -> tuple[CIStatus, str]:
         proof = self.tasks.get(task["id"])
         if proof is None:
             return "recheck", "mandatory_ci_unconfirmed"
         try:
             evidence = _parse_record(proof)
             _bind_record(evidence, task, row)
-            self._verify_tree(evidence, task, label)
+            verify(evidence)
         except (OSError, ValueError, GitHubError, subprocess.SubprocessError):
             return "recheck", "mandatory_ci_unconfirmed"
         statuses = evidence["checks"].values()

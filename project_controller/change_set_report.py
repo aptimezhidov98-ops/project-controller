@@ -1,0 +1,61 @@
+"""Project the same fresh change-set observation used by strict preparation."""
+
+from .admission import read_reviewed_checks
+from .ci_admission import CIProof
+from .handoff import looks_sensitive
+from .quality_manifest import CHANGE_SET_MODE
+from .task_plan import inspect_plan, read_snapshot
+
+
+def assess_result(path: str, task_id: str, revision: str, manifest: str, manifest_pin: str,
+                  plan_pin: str, repository: str, ci_proof: CIProof | None) -> tuple[dict[str, object], int]:
+    view: dict[str, object] = {
+        "schema_version": 1, "kind": "local_change_set_result", "task": None, "input_revision": None,
+        "artifact_sha256": None, "base_commit": None, "result_commit": None, "base_tree": None, "tree": None,
+        "files": [], "policy_sha256": None, "rule": None, "findings": [], "verdict": "recheck", "reason": "reviewed_inputs_unconfirmed", "review_status": "unverified",
+        "ci": {"status": "not_evaluated", "reason": "inputs_unconfirmed"},
+        "repair_draft": None, "acceptance": "not_evaluated", "authorization": "not_evaluated",
+    }
+    try:
+        document = read_snapshot(path, expected_sha256=plan_pin)
+        plan = inspect_plan(document)
+        checks = read_reviewed_checks(document, plan, manifest, manifest_pin, ci_proof, change_repository=repository)
+        if (looks_sensitive(task_id) or task_id not in checks.tasks or checks.rows[task_id]["input_revision"] != revision
+                or checks.tasks[task_id]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
+            return view, 4
+        member = checks.member(task_id, prework=False)
+    except (OSError, ValueError):
+        return view, 4
+    view.update(task=task_id, input_revision=revision, reason=member.quality[1])
+    if checks.ci_document_issue is not None:
+        view["ci_document_issue"] = checks.ci_document_issue
+    view["findings"] = member.findings(task_id)
+    if member.ci is not None:
+        view["ci"] = {"status": member.ci[0], "reason": member.ci[1]}
+    else:
+        view["ci"] = {"status": "not_required", "reason": "no_ci_requirement"}
+    observation = member.observation
+    if observation is None:
+        return view, 4
+    view.update(files=list(observation.files), review_status=observation.review, reason=observation.reason,
+                policy_sha256=observation.policy_sha, rule=observation.rule_id)
+    identity = observation.identity
+    if identity is not None:
+        view.update(artifact_sha256=identity.digest, base_commit=identity.base, result_commit=identity.result,
+                    base_tree=identity.base_tree, tree=identity.tree)
+        violations = [{"file": item["file"], "lines": item["lines"], "omitted": item["omitted"]}
+                      for item in observation.files if item["verdict"] == "rejected"]
+        if violations:
+            view["repair_draft"] = {
+                "kind": "change_set_repair_v1", "task": task_id, "input_revision": revision,
+                "reviewed_plan_sha256": plan_pin, "artifact_sha256": identity.digest,
+                "result_commit": identity.result, "tree": identity.tree, "files": violations,
+                "policy_sha256": observation.policy_sha, "rule": observation.rule_id,
+                "recheck": "whole_change_set_requires_fresh_evidence_and_independent_review",
+                "acceptance": "not_evaluated", "authorization": "not_evaluated",
+            }
+    findings = member.findings(task_id)
+    verdict, code = (("blocked", 3) if any(f["status"] == "stop" for f in findings)
+                     else ("recheck", 4) if findings else ("verified_for_scope", 0))
+    view["verdict"] = verdict
+    return view, code

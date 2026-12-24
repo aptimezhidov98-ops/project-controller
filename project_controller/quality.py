@@ -86,6 +86,8 @@ def _trusted_task(plan, task_id, expected_revision, label):
 
 
 def _quality_pins(task):
+    if "quality_mode" in task["inputs"] or "quality_base_commit" in task["inputs"]:
+        raise QualityError("Change-set requirements are not single-file quality inputs.")
     policy = task["inputs"].get("quality_policy")
     original = task["inputs"].get("quality_original")
     if not all(isinstance(pin, str) and is_input_revision(pin) for pin in (policy, original)):
@@ -222,6 +224,16 @@ def evaluate_quality_file(plan: dict[str, object], *, task_id: str, input_revisi
     rule = _decode_rule(policy)
     _verify_bytes(original, MAX_SOURCE_BYTES, original_sha)
     return _report(rule, evidence, policy_sha, original_sha, original, candidate)
+
+
+def evaluate_observed_import_change(rule: Rule, *, task_id: str, input_revision: str, label: str,
+                                    policy_sha: str, original: bytes, candidate: bytes) -> QualityReport:
+    """Apply the existing rule to actual bounded bytes already bound by a change-set observer."""
+    _verify_bytes(original, MAX_SOURCE_BYTES)
+    _verify_bytes(candidate, MAX_SOURCE_BYTES)
+    evidence = _ObservedFile(task_id, input_revision, label, hashlib.sha256(candidate).hexdigest())
+    _validate_file_args(evidence)
+    return _report(rule, evidence, policy_sha, hashlib.sha256(original).hexdigest(), original, candidate)
 
 
 def _property_test_command(argv: list[str]) -> int:
