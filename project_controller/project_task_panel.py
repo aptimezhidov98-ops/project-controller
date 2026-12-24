@@ -39,6 +39,16 @@ from .project_plan_view import (
     load_plan,
     prepare_observed_draft,
 )
+from .project_repair_view import (
+    RepairedPlanOutcome,
+    RepairHandoff,
+    RepairPreview,
+    confirm_selected_repair,
+    preview_selected_repair,
+    repair_preview_text,
+    repair_status,
+    selected_repair_handoff,
+)
 from .project_result_receipt import (
     ReceiptPreview,
     ReceivedPlanOutcome,
@@ -185,6 +195,8 @@ class ProjectTaskPanel:
         self._assignment_generation = -1
         self._receipt_preview: ReceiptPreview | None = None
         self._receipt_generation = -1
+        self._repair_preview: RepairPreview | None = None
+        self._repair_generation = -1
         self._review_receipt_preview: ReviewReceiptPreview | None = None
         self._review_receipt_generation = -1
         self.acceptance_preview: AcceptancePreview | None = None
@@ -310,6 +322,11 @@ class ProjectTaskPanel:
         self.assignment_confirm = ttk.Button(controls, text="Записать и открыть назначение", command=self.confirm_assignment)
         self.receipt_prepare = ttk.Button(controls, text="Подготовить запись результата…", command=self.prepare_receipt)
         self.receipt_confirm = ttk.Button(controls, text="Записать и открыть копию результата", command=self.confirm_receipt)
+        self.repair_prepare = ttk.Button(controls, text="Подготовить исправление…", command=self.prepare_repair)
+        self.repair_confirm = ttk.Button(controls, text="Записать и открыть попытку исправления", command=self.confirm_repair)
+        self.repair_copy = ttk.Button(controls, text="Копировать пакет исправления", command=self.copy_repair_handoff)
+        self.repaired_receipt_prepare = ttk.Button(controls, text="Подготовить запись исправленного результата…",
+                                                  command=partial(self.prepare_receipt, repaired=True))
         self.review_card_copy = ttk.Button(controls, text="Копировать карточку проверки", command=self.copy_review_card)
         self.review_receipt_prepare = ttk.Button(controls, text="Подготовить запись ревью…", command=self.prepare_review_receipt)
         self.review_receipt_confirm = ttk.Button(controls, text="Записать и открыть ревью", command=self.confirm_review_receipt)
@@ -335,7 +352,8 @@ class ProjectTaskPanel:
     def _layout_review_controls(self, *, wide: bool) -> None:
         pairs = ((self.review_choose, self.review_check), (self.review_reset, self.review_details),
                  (self.manifest_prepare, self.manifest_save), (self.assignment_prepare, self.assignment_confirm),
-                 (self.receipt_prepare, self.receipt_confirm),
+                 (self.receipt_prepare, self.receipt_confirm), (self.repair_prepare, self.repair_confirm),
+                 (self.repair_copy, self.repaired_receipt_prepare),
                  (self.review_card_copy,), (self.review_receipt_prepare, self.review_receipt_confirm),
                  (self.acceptance_prepare, self.acceptance_confirm),
                  (self.compare_button, self.clear_comparison_button))
@@ -350,6 +368,8 @@ class ProjectTaskPanel:
                     self.manifest_prepare.winfo_reqwidth() + self.manifest_save.winfo_reqwidth(),
                     self.assignment_prepare.winfo_reqwidth() + self.assignment_confirm.winfo_reqwidth(),
                     self.receipt_prepare.winfo_reqwidth() + self.receipt_confirm.winfo_reqwidth(),
+                    self.repair_prepare.winfo_reqwidth() + self.repair_confirm.winfo_reqwidth(),
+                    self.repair_copy.winfo_reqwidth() + self.repaired_receipt_prepare.winfo_reqwidth(),
                     self.review_card_copy.winfo_reqwidth(),
                     self.review_receipt_prepare.winfo_reqwidth() + self.review_receipt_confirm.winfo_reqwidth(),
                     self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth(),
@@ -801,15 +821,16 @@ class ProjectTaskPanel:
             return None
         return preview
 
-    def _can_prepare_receipt(self) -> bool:
+    def _can_prepare_receipt(self, *, repaired: bool = False) -> bool:
         bundle, task = self.review_bundle, self._selected()
         return (self._ready and not self._acceptance_dialog_open and bundle is not None and task is not None
                 and self._same_review(self._generation, bundle, task.id) and task.change_set
-                and task.input_revision is not None and task.receipt_assignment is not None)
+                and task.input_revision is not None
+                and (task.repair_assignment if repaired else task.receipt_assignment) is not None)
 
-    def prepare_receipt(self) -> None:
+    def prepare_receipt(self, *, repaired: bool = False) -> None:
         bundle, task = self.review_bundle, self._selected()
-        if bundle is None or task is None or not self._can_prepare_receipt():
+        if bundle is None or task is None or not self._can_prepare_receipt(repaired=repaired):
             return
         self._generation += 1
         token = self._generation
@@ -833,7 +854,7 @@ class ProjectTaskPanel:
         if not author or not output or not self._ready or not self._same_review(token, bundle, task.id):
             return
         self.status.set("Сверяю назначение и точный локальный результат; пока без записи…")
-        self.start(partial(preview_selected_receipt, bundle, task.id, author, output),
+        self.start(partial(preview_selected_receipt, bundle, task.id, author, output, repaired=repaired),
                    partial(self._receipt_prepared, token), failure=partial(self._receipt_failed, token))
 
     def _receipt_prepared(self, token: int, preview: ReceiptPreview) -> None:
@@ -848,7 +869,8 @@ class ProjectTaskPanel:
 
     def _can_confirm_receipt(self) -> bool:
         preview = self.receipt_preview
-        return self._can_prepare_receipt() and preview is not None and preview.confirmation is not None
+        return (preview is not None and self._can_prepare_receipt(repaired=preview.request.repaired)
+                and preview.confirmation is not None)
 
     def confirm_receipt(self) -> None:
         preview = self.receipt_preview
@@ -903,6 +925,171 @@ class ProjectTaskPanel:
                             "не повторяйте сохранение наугад.")
             self._render()
         self.changed()
+
+    @property
+    def repair_preview(self) -> RepairPreview | None:
+        preview = self._repair_preview
+        if preview is None or not self._same_review(self._repair_generation, preview.bundle, preview.task_id):
+            return None
+        return preview
+
+    def _can_prepare_repair(self, *, resume: bool = False) -> bool:
+        bundle, task = self.review_bundle, self._selected()
+        return (self._ready and not self._acceptance_dialog_open and bundle is not None and task is not None
+                and self._same_review(self._generation, bundle, task.id)
+                and (task.repair_assignment is not None if resume else task.repair_candidate))
+
+    def choose_repair_output(self, bundle: ReviewBundle) -> str:
+        from tkinter import filedialog
+
+        source = Path(bundle.project.path) / bundle.plan.relative_path
+        value = filedialog.asksaveasfilename(parent=self.root, initialdir=str(source.parent),
+                                            initialfile=source.stem + "-repair.json", defaultextension=".json",
+                                            filetypes=(("JSON", "*.json"),),
+                                            title="Выберите новую копию плана для исправления")
+        return value if isinstance(value, str) else ""
+
+    def confirm_repair_choice(self, preview: RepairPreview) -> bool:
+        from tkinter import messagebox
+
+        return messagebox.askyesno("Записать новую попытку исправления",
+                                   repair_preview_text(preview, detailed=True) +
+                                   "\nСоздать и открыть новую копию без перезаписи? Ничего не запускается.",
+                                   parent=self.root)
+
+    def prepare_repair(self) -> None:
+        bundle, task = self.review_bundle, self._selected()
+        if bundle is None or task is None or not self._can_prepare_repair():
+            return
+        self._generation += 1
+        token = self._generation
+        self._repair_preview = None
+        self.acceptance_preview = self.result_observation = self.draft = None
+        self.strict_draft = None
+        self.status.set("Предпросмотр исправления сброшен; файл не записан.")
+        self._acceptance_dialog_open = True
+        self._render()
+        output = ""
+        try:
+            output = self.choose_repair_output(bundle)
+        except Exception:  # noqa: BLE001 - picker failure never supplies confirmation.
+            if self._same_review(token, bundle, task.id):
+                self.status.set("Не удалось выбрать новое имя; файл не записан.")
+        finally:
+            self._acceptance_dialog_open = False
+            self._render()
+        if not output or not self._ready or not self._same_review(token, bundle, task.id):
+            return
+        self.status.set("Сверяю прежний отказ и условия новой попытки; пока без записи…")
+        self.start(partial(preview_selected_repair, bundle, task.id, output),
+                   partial(self._repair_prepared, token), failure=partial(self._repair_failed, token))
+
+    def _repair_prepared(self, token: int, preview: RepairPreview) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            self._repair_preview = preview
+            self._repair_generation = token
+            self.status.set("Предпросмотр исправления готов; файл ещё не записан." if preview.confirmation else
+                            "RECHECK: Попытка исправления не подтверждена.")
+            self._render()
+            self.review_text.see("end")
+        self.changed()
+
+    def _can_confirm_repair(self) -> bool:
+        preview = self.repair_preview
+        return self._can_prepare_repair() and preview is not None and preview.confirmation is not None
+
+    def confirm_repair(self) -> None:
+        preview = self.repair_preview
+        if preview is None or not self._can_confirm_repair():
+            return
+        token = self._generation
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            confirmed = self.confirm_repair_choice(preview)
+        except Exception:  # noqa: BLE001 - no dialog failure can confirm a write.
+            confirmed = False
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if not self._same_review(token, preview.bundle, preview.task_id) or self.repair_preview is not preview:
+            return
+        self._generation += 1
+        token = self._generation
+        self._repair_preview = None
+        if confirmed is not True or not self._ready:
+            self.status.set("Запись попытки исправления отменена. Новый файл не записан.")
+            self._render()
+            return
+        self.status.set("Повторно сверяю условия исправления перед записью…")
+        self._render()
+        self.start(partial(confirm_selected_repair, preview), partial(self._repair_confirmed, token, preview),
+                   failure=partial(self._repair_failed, token))
+
+    def _repair_confirmed(self, token: int, preview: RepairPreview, outcome: RepairedPlanOutcome) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            bundle = outcome.new_bundle
+            if outcome.code == 0 and bundle is not None:
+                self._clear_observation()
+                self.plan_path = preview.request.output
+                self._populate_plan(bundle.plan, preview.task_id)
+                self.review_bundle = bundle
+                self.result_observation = outcome.new_review
+                self.status.set("Попытка исправления записана и открыта. Старый результат и ревью устарели. "
+                                "Пакет можно явно скопировать после проверки; запуск не выполнялся.")
+            elif repair_status(outcome.report) == "publication_unconfirmed":
+                self.status.set("RECHECK: Копия могла быть создана. Проверьте выбранное имя, не повторяйте запись наугад.")
+            else:
+                self.status.set("RECHECK: Попытка исправления не подтверждена. Исходный снимок остался выбранным.")
+            self._render()
+        self.changed()
+
+    def _repair_failed(self, token: int, _message: str) -> None:
+        if token == self._generation:
+            self._repair_preview = None
+            self.status.set("RECHECK: Попытка или пакет исправления не подтверждены. Проверьте прежний результат, "
+                            "его комплект и новое имя; не повторяйте запись наугад.")
+            self._render()
+        self.changed()
+
+    def copy_repair_handoff(self) -> None:
+        bundle, task = self.review_bundle, self._selected()
+        if bundle is None or task is None or not self._can_prepare_repair(resume=True):
+            return
+        self._generation += 1
+        token = self._generation
+        self.status.set("Восстанавливаю точное поручение по прежним подтверждениям…")
+        self._render()
+        self.start(partial(selected_repair_handoff, bundle, task.id), partial(self._repair_copied, token),
+                   failure=partial(self._repair_failed, token))
+
+    def _repair_copied(self, token: int, value: RepairHandoff) -> None:
+        if self._same_review(token, value.bundle, value.task_id):
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(value.text)
+            except Exception:  # noqa: BLE001 - no successful clipboard claim.
+                self.status.set("Не удалось скопировать пакет исправления.")
+            else:
+                self.status.set("Пакет новой ревизии скопирован для ручной проверки. Ничего не отправлено.")
+            self._render()
+        self.changed()
+
+    def _repair_text(self) -> str:
+        task = self._selected()
+        if task is None:
+            return ""
+        if task.repair_assignment is not None:
+            return ("\n\nЗаявлена попытка исправления. Для повторной сверки и копирования поручения "
+                    "используйте прежний закреплённый комплект результата. Для записи исправленного результата "
+                    "выберите новый закреплённый комплект; дерево должно отличаться от прежнего.")
+        if task.repair_candidate:
+            preview = self.repair_preview
+            if preview is not None:
+                return "\n\n" + repair_preview_text(preview, detailed=self._review_detailed)
+            return ("\n\nПри подтверждённом отказе можно подготовить новую попытку исправления. "
+                    "Для повторного CI той же версии обновите подтверждения без новой попытки.")
+        return ""
 
     @property
     def review_receipt_preview(self) -> ReviewReceiptPreview | None:
@@ -1295,6 +1482,9 @@ class ProjectTaskPanel:
         task = self._selected()
         if task is None or not task.change_set:
             return ""
+        if task.repair_assignment is not None:
+            receipt = self.receipt_preview
+            return "\n\n" + receipt_preview_text(receipt, detailed=self._review_detailed) if receipt is not None else ""
         if task.receipt_assignment is None:
             return ("\n\nЗапись результата требует уже назначенной текущей задачи без результата и ревью. "
                     "Редактор определений не создаёт назначения.")
@@ -1321,7 +1511,7 @@ class ProjectTaskPanel:
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
                     "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик». "
                     "Сравнить два сохранённых плана можно отдельно, без комплекта подтверждений.")
-        text += self._assignment_text() + self._receipt_text() + self._review_receipt_text()
+        text += self._assignment_text() + self._receipt_text() + self._review_receipt_text() + self._repair_text()
         if self.manifest_preview is not None:
             text += "\n\n" + manifest_preview_text(self.manifest_preview)
         if self.acceptance_preview is not None:
@@ -1382,6 +1572,7 @@ class ProjectTaskPanel:
         self._render()
 
     def _clear_observation(self) -> None:
+        self._repair_preview = None
         self._review_receipt_preview = None
         self._assignment_preview = self._assignment_handoff = None
         self._receipt_preview = None
@@ -1409,6 +1600,7 @@ class ProjectTaskPanel:
         return path
 
     def _open_editor(self, project: Project, draft: PlanDraft, source: PlanObservation | None) -> None:
+        self._repair_preview = None
         self._review_receipt_preview = None
         self._assignment_preview = self._assignment_handoff = None
         self._receipt_preview = None
@@ -1786,6 +1978,10 @@ class ProjectTaskPanel:
         self.assignment_confirm.configure(state="normal" if self._can_confirm_assignment() else "disabled")
         self.receipt_prepare.configure(state="normal" if self._can_prepare_receipt() else "disabled")
         self.receipt_confirm.configure(state="normal" if self._can_confirm_receipt() else "disabled")
+        self.repair_prepare.configure(state="normal" if self._can_prepare_repair() else "disabled")
+        self.repair_confirm.configure(state="normal" if self._can_confirm_repair() else "disabled")
+        self.repair_copy.configure(state="normal" if self._can_prepare_repair(resume=True) else "disabled")
+        self.repaired_receipt_prepare.configure(state="normal" if self._can_prepare_receipt(repaired=True) else "disabled")
         self.review_card_copy.configure(state="normal" if self._can_prepare_review_receipt() else "disabled")
         self.review_receipt_prepare.configure(state="normal" if self._can_prepare_review_receipt() else "disabled")
         self.review_receipt_confirm.configure(state="normal" if self._can_confirm_review_receipt() else "disabled")

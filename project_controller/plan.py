@@ -55,12 +55,13 @@ def _add_result_arguments(parser: _PlanParser, argv: list[str]) -> None:
     for flag in ("--change-repository", "--assess-result", "--accept-result"):
         if flag in present:
             parser.add_argument(flag, action="append")
-    for flag in ("--acceptance-preview", "--result-preview", "--assignment-preview", "--review-preview", "--attest-review-source"):
+    for flag in ("--acceptance-preview", "--result-preview", "--assignment-preview", "--review-preview", "--attest-review-source", "--repair-preview"):
         if flag in present:
             parser.add_argument(flag, action="count")
     for flag in ("--record-result", "--result-author", "--confirm-result", "--confirm-acceptance", "--output-plan",
                  "--declare-assignment", "--assignment-id", "--confirm-assignment",
-                 "--review-card", "--record-review", "--review-response", "--confirm-review"):
+                 "--review-card", "--record-review", "--review-response", "--confirm-review",
+                 "--declare-repair", "--confirm-repair", "--repair-handoff", "--record-repaired-result"):
         if flag in present:
             parser.add_argument(flag, action="append")
 
@@ -123,10 +124,11 @@ def plan_command(argv: list[str]) -> int:
 
 def _transition_command(args: argparse.Namespace, parser: _PlanParser, repository: str | None) -> int | None:
     modes = (
+        (("declare_repair", "confirm_repair", "repair_preview", "repair_handoff"), _manual_repair_command),
         (("review_card", "record_review", "review_response", "review_preview", "confirm_review", "attest_review_source"),
          _manual_review_command),
         (("declare_assignment", "assignment_preview", "confirm_assignment", "assignment_id"), _manual_assignment_command),
-        (("record_result", "result_preview", "confirm_result", "result_author"), _manual_result_command),
+        (("record_result", "record_repaired_result", "result_preview", "confirm_result", "result_author"), _manual_result_command),
         (("accept_result", "acceptance_preview", "confirm_acceptance", "output_plan"), _manual_acceptance_command),
     )
     for names, command in modes:
@@ -166,6 +168,56 @@ def _assess_result_command(args: argparse.Namespace, parser: _PlanParser, change
     return code
 
 
+def _manual_repair_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
+    from .manual_repair import (
+        RepairRequest,
+        RepairTarget,
+        execute_repair,
+        observe_repair_handoff,
+        preview_repair,
+    )
+
+    declarations, resumes = getattr(args, "declare_repair", None), getattr(args, "repair_handoff", None)
+    tasks = resumes if resumes is not None else declarations
+    revisions, outputs = getattr(args, "input_revision", None), getattr(args, "output_plan", None)
+    preview, confirmations = getattr(args, "repair_preview", None), getattr(args, "confirm_repair", None)
+    exclusive = ("assess_result", "accept_result", "acceptance_preview", "confirm_acceptance",
+                 "record_result", "record_repaired_result", "result_preview", "confirm_result", "result_author",
+                 "declare_assignment", "assignment_preview", "confirm_assignment", "assignment_id",
+                 "review_card", "record_review", "review_response", "review_preview", "confirm_review", "attest_review_source",
+                 "draft_task", "coordination", "before_dispatch", "readiness_report", "preview_context_file", "context_repository")
+    if (change_repository is None or tasks is None or len(tasks) != 1 or not is_task_id(tasks[0])
+            or revisions is None or len(revisions) != 1 or not is_input_revision(revisions[0])
+            or any(getattr(args, name, None) for name in exclusive)):
+        parser.error("repair requires one task revision and repository")
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("repair requires pinned inputs")
+    ci = _ci_request(args, parser, strict=True)
+    target = RepairTarget(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci)
+    try:
+        if resumes is not None:
+            if declarations is not None or any(value is not None for value in (outputs, preview, confirmations)):
+                parser.error("repair handoff is read-only")
+            report, code = observe_repair_handoff(target)
+        else:
+            if outputs is None or len(outputs) != 1:
+                parser.error("repair declaration requires one destination")
+            request = RepairRequest(target, outputs[0])
+            if preview == 1 and confirmations is None:
+                report, code = preview_repair(request)
+            else:
+                if preview is not None or confirmations is None or len(confirmations) != 1 or not is_input_revision(confirmations[0]):
+                    parser.error("repair requires one exact confirmation")
+                outcome = execute_repair(request, confirmations[0])
+                report, code = outcome.report, outcome.code
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(report))
+    return code
+
+
 def _manual_review_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
     from .manual_review import ReviewTarget, review_card
 
@@ -176,7 +228,7 @@ def _manual_review_command(args: argparse.Namespace, parser: _PlanParser, change
     preview, confirmations = getattr(args, "review_preview", None), getattr(args, "confirm_review", None)
     attested = getattr(args, "attest_review_source", None)
     exclusive = ("assess_result", "accept_result", "acceptance_preview", "confirm_acceptance",
-                 "record_result", "result_preview", "confirm_result", "result_author",
+                 "record_result", "record_repaired_result", "result_preview", "confirm_result", "result_author",
                  "declare_assignment", "assignment_preview", "confirm_assignment", "assignment_id",
                  "draft_task", "coordination", "before_dispatch", "readiness_report",
                  "preview_context_file", "context_repository")
@@ -231,7 +283,7 @@ def _manual_assignment_command(args: argparse.Namespace, parser: _PlanParser, ch
     preview, confirmations = getattr(args, "assignment_preview", None), getattr(args, "confirm_assignment", None)
     revisions, outputs = getattr(args, "input_revision", None), getattr(args, "output_plan", None)
     exclusive = ("assess_result", "accept_result", "acceptance_preview", "confirm_acceptance",
-                 "record_result", "result_preview", "confirm_result", "result_author",
+                 "record_result", "record_repaired_result", "result_preview", "confirm_result", "result_author",
                  "draft_task", "coordination", "before_dispatch", "readiness_report",
                  "preview_context_file", "context_repository")
     if (change_repository is None or tasks is None or len(tasks) != 1 or not is_task_id(tasks[0])
@@ -268,7 +320,10 @@ def _manual_assignment_command(args: argparse.Namespace, parser: _PlanParser, ch
 def _manual_result_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
     from .manual_result import ResultRequest, execute_result, preview_result
 
-    tasks, authors = getattr(args, "record_result", None), getattr(args, "result_author", None)
+    ordinary, repaired = getattr(args, "record_result", None), getattr(args, "record_repaired_result", None)
+    if ordinary is not None and repaired is not None:
+        parser.error("select one result receipt mode")
+    tasks, authors = repaired if repaired is not None else ordinary, getattr(args, "result_author", None)
     preview, confirmations = getattr(args, "result_preview", None), getattr(args, "confirm_result", None)
     revisions, outputs = getattr(args, "input_revision", None), getattr(args, "output_plan", None)
     exclusive = ("assess_result", "accept_result", "acceptance_preview", "confirm_acceptance",
@@ -291,7 +346,8 @@ def _manual_result_command(args: argparse.Namespace, parser: _PlanParser, change
     pins = _strict_request(args, parser, enabled=True)
     if pins is None:
         parser.error("record-result requires pinned inputs")
-    request = ResultRequest(args.file[0], tasks[0], revisions[0], *pins, change_repository, authors[0], outputs[0])
+    request = ResultRequest(args.file[0], tasks[0], revisions[0], *pins, change_repository, authors[0], outputs[0],
+                            repaired=repaired is not None)
     try:
         if confirmation is None:
             report, code = preview_result(request)

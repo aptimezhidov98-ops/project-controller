@@ -49,10 +49,10 @@ class ReceivedPlanOutcome:
     new_review: ResultPanelObservation | None = None
 
 
-def _request(bundle: ReviewBundle, task_id: str, author: str, output: str) -> ResultRequest:
+def _request(bundle: ReviewBundle, task_id: str, author: str, output: str, *, repaired: bool = False) -> ResultRequest:
     selected = next((task for task in bundle.plan.tasks if task.id == task_id), None)
     if (selected is None or not selected.change_set or selected.input_revision is None
-            or selected.receipt_assignment is None or looks_sensitive(task_id)):
+            or (selected.repair_assignment if repaired else selected.receipt_assignment) is None or looks_sensitive(task_id)):
         raise PlanViewError("Нужна текущая назначенная многофайловая задача без результата и ревью.")
     if not is_task_id(author) or looks_sensitive(author):
         raise PlanViewError("Укажите допустимый заявленный ID автора.")
@@ -63,7 +63,7 @@ def _request(bundle: ReviewBundle, task_id: str, author: str, output: str) -> Re
         raise PlanViewError("Выберите отдельное новое имя .json рядом с исходным планом.")
     return ResultRequest(str(Path(bundle.project.path) / source), task_id, selected.input_revision,
                          bundle.manifest, bundle.manifest_pin, bundle.plan_pin, bundle.project.path,
-                         author, str(Path(bundle.project.path) / relative))
+                         author, str(Path(bundle.project.path) / relative), repaired=repaired)
 
 
 def _manual_fields(report: dict[str, object]) -> dict:
@@ -76,8 +76,9 @@ def receipt_status(report: dict[str, object]) -> str:
     return status if isinstance(status, str) else "incomplete"
 
 
-def preview_selected_receipt(bundle: ReviewBundle, task_id: str, author: str, output: str) -> ReceiptPreview:
-    request = _request(bundle, task_id, author, output)
+def preview_selected_receipt(bundle: ReviewBundle, task_id: str, author: str, output: str, *,
+                             repaired: bool = False) -> ReceiptPreview:
+    request = _request(bundle, task_id, author, output, repaired=repaired)
     with project_root_access(bundle.project):
         read_observed_plan(bundle.project, bundle.plan)
         report, code = preview_result(request, io=ResultIO(bundle.project, bundle.plan.stamp))
@@ -119,7 +120,7 @@ def _open_received(preview: ReceiptPreview, execution: ResultExecution) -> Recei
 
 def confirm_selected_receipt(preview: ReceiptPreview) -> ReceivedPlanOutcome:
     bundle = preview.bundle
-    request = _request(bundle, preview.task_id, preview.author, preview.output)
+    request = _request(bundle, preview.task_id, preview.author, preview.output, repaired=preview.request.repaired)
     if (preview.code != 0 or preview.confirmation is None or request != preview.request
             or not is_input_revision(preview.confirmation)):
         raise PlanViewError("Заново подготовьте запись результата.")
@@ -145,7 +146,7 @@ def receipt_preview_text(preview: ReceiptPreview, *, detailed: bool = False) -> 
         lines = ["Запись полученного результата не подтверждена. Файл не создан."]
     else:
         selected = next(task for task in preview.bundle.plan.tasks if task.id == preview.task_id)
-        assignment = selected.receipt_assignment
+        assignment = selected.repair_assignment if preview.request.repaired else selected.receipt_assignment
         lines = ["Предпросмотр записи результата · задача " + preview.task_id,
                  "Заявленный автор: " + preview.author,
                  "Назначение: " + (assignment if assignment and not looks_sensitive(assignment) else "скрытый ID"),
@@ -157,6 +158,9 @@ def receipt_preview_text(preview: ReceiptPreview, *, detailed: bool = False) -> 
                           "SHA-256 агрегата: " + str(report["artifact_sha256"]),
                           "Дерево результата: " + str(report["tree"]),
                           "SHA-256 ожидаемых байтов новой копии: " + str(_manual_fields(report)["prospective_sha256"])))
+    if preview.request.repaired:
+        lines.append("Запись исправленного результата требует отличающегося дерева. В новой копии "
+                     "устаревший результат будет заменён, старое ревью не переносится.")
     if report.get("task") is not None:
         lines.extend(result_observation_lines(report, detailed=detailed))
     lines.append("Нарушения и непроверенные файлы не становятся принятыми. CI и исполнители не запускаются.")

@@ -27,6 +27,7 @@ from .project_plan_view import (
     selected_project_path,
 )
 from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
+from .repair_state import reconstruct_repair
 from .source_paths import permitted_manifest_path
 from .task_plan import (
     MAX_BYTES,
@@ -49,6 +50,7 @@ class ResultRequest:
     repository: str
     author: str
     output: str
+    repaired: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,8 @@ def _prospective(document: dict, checks: ReviewedChecks, request: ResultRequest,
     if reference is not None:
         result["reference"] = reference
     selected["result"] = result
+    if request.repaired:
+        selected.pop("review", None)
     after = next(item for item in inspect_plan(updated)["tasks"] if item["id"] == request.task)
     if after["stage"] != "produced" or after["result_status"] != "applicable" or after["input_revision"] != request.revision:
         raise ValueError("Prospective receipt is unconfirmed.")
@@ -125,7 +129,7 @@ def _token(request: ResultRequest, paths: PlanCopyPaths, source: BoundPlanBytes,
            reader: PinnedEvidenceReader, repository: DirectoryBinding, identity: ChangeSetIdentity,
            data: bytes) -> str:
     # Not a signature or evidence of authorship: only bind the exact observation.
-    values = ["manual-change-result-v1", asdict(paths), asdict(source.stamp), source.digest,
+    values = ["manual-repaired-result-v1" if request.repaired else "manual-change-result-v1", asdict(paths), asdict(source.stamp), source.digest,
               request.manifest_pin, request.plan_pin, [asdict(item) for item in reader.snapshot()],
               asdict(repository), request.task, request.revision, request.author,
               identity.base, identity.result, identity.base_tree, identity.tree, identity.digest, _sha(data)]
@@ -170,7 +174,14 @@ def _prepare(request: ResultRequest, *, absent: bool,
         checks = read_reviewed_checks(document, plan, request.manifest, request.manifest_pin,
                                       change_repository=repository.path, reader=reader,
                                       root_check=partial(require_project_available, io.project if io is not None else repository))
-        if not _selected(checks, request):
+        previous = None
+        if request.repaired:
+            context = reconstruct_repair(document, request.task, request.revision)
+            old_task = next(task for task in context.previous["tasks"] if task["id"] == request.task)
+            previous = old_task["result"]
+            if not isinstance(checks.checks.get(request.task), ChangeSetFiles):
+                return report, "repair_result_unconfirmed", None
+        elif not _selected(checks, request):
             return report, "assigned_task_unconfirmed", None
         report, _ = result_view(checks, request.task, request.revision, request.plan_pin)
         # Reuse the same observation, not a second assessment or a submitted verdict.
@@ -178,6 +189,8 @@ def _prepare(request: ResultRequest, *, absent: bool,
         if observation is None or observation.identity is None:
             return report, "result_identity_unconfirmed", None
         identity = observation.identity
+        if previous is not None and (identity.digest == previous["artifact_sha256"] or identity.tree == previous["tree"]):
+            return report, "repair_requires_new_tree", None
         data = _prospective(document, checks, request, identity)
         reader.confirm()
         require_project_available(repository)

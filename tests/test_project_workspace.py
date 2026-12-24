@@ -1326,6 +1326,204 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIn("Копия могла быть создана", panel.status.get())
         self.window.clipboard_append.assert_not_called()
 
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_repair_restart_corrected_receipt_review_acceptance(self):
+        from test_manual_repair import repair_id
+        from test_manual_review import received_response
+
+        fixture, panel, _, old_reviewed = self.review_receipt_fixture()
+        self.review_action("Подготовить запись ревью…")
+        self.review_action("Записать и открыть ревью")
+        previous = json.loads(old_reviewed.read_bytes())
+        self.assertEqual(previous["tasks"][0]["review"]["decision"], "changes_requested")
+        repair = old_reviewed.with_name("repair.json")
+        panel.choose_repair_output = Mock(return_value=str(repair))
+        panel.confirm_repair_choice = Mock(return_value=False)
+        self.review_action("Подготовить исправление…")
+        self.assertIsNotNone(panel.repair_preview.confirmation)
+        self.review_action("Записать и открыть попытку исправления")
+        self.assertFalse(repair.exists())
+        self.assertIsNone(panel.repair_preview)
+        panel.confirm_repair_choice.return_value = True
+        self.review_action("Подготовить исправление…")
+        self.review_action("Записать и открыть попытку исправления")
+        expected = deepcopy(previous)
+        expected["tasks"][0]["assignment_id"] = repair_id(previous, previous["tasks"][0])
+        self.assertEqual(json.loads(repair.read_bytes()), expected)
+        self.assertEqual(json.loads(old_reviewed.read_bytes()), previous)
+        self.assertEqual(panel.plan_path, str(repair))
+        self.assertFalse(panel._can_prepare_receipt())
+        self.window.clipboard_append.assert_not_called()
+        self.review_action("Копировать пакет исправления")
+        draft = json.loads(self.window.clipboard_append.call_args.args[0])
+        self.assertEqual(draft["assignment_id"], expected["tasks"][0]["assignment_id"])
+        self.assertEqual(draft["repair_context"]["assignment_id"], previous["tasks"][0]["assignment_id"])
+        self.assertIn("review_changes_requested", draft["repair_context"]["reasons"])
+
+        # Reopen the durable new plan rather than trusting a cached session handoff.
+        self.review_files["plan"] = str(repair)
+        self.review_pins["plan"] = sha(repair.read_bytes())
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Копировать пакет исправления")
+        self.assertEqual(json.loads(self.window.clipboard_append.call_args.args[0]), draft)
+        corrected = repair.with_name("corrected.json")
+        panel.choose_receipt_author = Mock(return_value="builder")
+        panel.choose_receipt_output = Mock(return_value=str(corrected))
+        panel.confirm_receipt_choice = Mock(return_value=True)
+        self.review_action("Подготовить запись исправленного результата…")
+        self.assertTrue(panel.receipt_preview is None or panel.receipt_preview.confirmation is None)
+        self.review_action("Записать и открыть копию результата")
+        self.assertFalse(corrected.exists())
+
+        # New actual Git tree in the same declared scope, with new independent pins.
+        for label in changes.FILES:
+            fixture.repo.put(label, gate.CLEAR)
+        fixture.repo.git("add", "--", *changes.FILES)
+        fixture.repo.git("commit", "-m", "fresh corrected benign result")
+        fixture.result = fixture.repo.git("rev-parse", "HEAD")
+        fixture.entry["result_commit"] = fixture.result
+        fixture.entry["selected_files"] = changes.FILES[:]
+        fixture.plan = deepcopy(expected)
+        fixture.a = fixture.plan["tasks"][0]
+        fixture.bind()
+        result = deepcopy(fixture.a["result"])
+        fixture.a.pop("review")
+        manifest = fixture.evidence_dir / "corrected-manifest.json"
+        manifest.write_bytes(raw(fixture.manifest))
+        self.review_files["manifest"] = str(manifest)
+        self.review_pins["manifest"] = sha(manifest.read_bytes())
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить запись исправленного результата…")
+        self.assertIsNotNone(panel.receipt_preview.confirmation)
+        self.review_action("Записать и открыть копию результата")
+        self.assertEqual(json.loads(corrected.read_bytes()), fixture.plan)
+        self.assertNotEqual(result["tree"], previous["tasks"][0]["result"]["tree"])
+        self.assertNotEqual(result["input_revision"], previous["tasks"][0]["result"]["input_revision"])
+        self.assertEqual(panel.result_observation.result["ci"]["status"], "recheck")
+        self.assertFalse(panel._can_preview())
+        self.assertEqual(json.loads(repair.read_bytes()), expected)
+
+        # The new response is independently constructed for the new current result;
+        # old review never transfers, even though we are still on the same task.
+        self.review_action("Копировать карточку проверки")
+        response = received_response(fixture, corrected)
+        self.assertEqual(json.loads(self.window.clipboard_append.call_args.args[0])["response_template"],
+                         {**response, "reviewer": None, "decision": None})
+        response_path = fixture.evidence_dir / "corrected-response.json"
+        response_path.write_bytes(raw(response))
+        self.review_files["review-response"] = str(response_path)
+        reviewed = corrected.with_name("corrected-reviewed.json")
+        panel.choose_review_receipt_output = Mock(return_value=str(reviewed))
+        panel.confirm_review_receipt_choice = Mock(return_value=True)
+        self.review_action("Подготовить запись ревью…")
+        self.review_action("Записать и открыть ревью")
+        self.assertEqual(panel.result_observation.eligibility.status, "incomplete")
+        self.assertFalse(panel._can_preview())
+        ci = fixture.evidence_dir / "corrected-ci.json"
+        ci.write_bytes(raw(fixture.ci))
+        self.review_files.update(plan=str(reviewed), ci=str(ci))
+        self.review_pins.update(plan=sha(reviewed.read_bytes()), ci=sha(ci.read_bytes()))
+        self.review_action("Комплект подтверждений…")
+        for task, ready in (("B", False), ("C", False), ("D", True)):
+            panel.tree.selection_set(task)
+            panel.task_selected()
+            self.review_action("Подготовить черновик")
+            self.assertEqual(panel.strict_draft.copyable, ready)
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        self.review_action("Проверить план и результат")
+        self.assertEqual(panel.result_observation.eligibility.status, "eligible")
+        accepted = reviewed.with_name("accepted.json")
+        panel.choose_acceptance_output = Mock(return_value=str(accepted))
+        panel.confirm_acceptance_choice = Mock(return_value=True)
+        self.review_action("Подготовить приёмку…")
+        self.review_action("Подтвердить и открыть копию")
+        self.assertEqual(json.loads(accepted.read_bytes())["tasks"][0]["review"]["decision"], "accepted")
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        self.review_action("Подготовить черновик")
+        self.assertTrue(panel.strict_draft.copyable)
+        self.review_action("Копировать черновик")
+        self.assertEqual(self.window.clipboard_append.call_count, 4)
+        panel.tree.selection_set("C")
+        panel.task_selected()
+        self.review_action("Подготовить черновик")
+        self.assertFalse(panel.strict_draft.copyable)
+        self.assertEqual(json.loads(old_reviewed.read_bytes()), previous)
+
+    def repair_fixture(self):
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2], reviewed=True)
+        self.review_action("Комплект подтверждений…")
+        output = Path(self.review_files["plan"]).with_name("repair.json")
+        panel.choose_repair_output = Mock(return_value=str(output))
+        panel.confirm_repair_choice = Mock(return_value=True)
+        return fixture, panel, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_repair_cancellation_stale_proof_outside_and_no_clobber(self):
+        fixture, panel, output = self.repair_fixture()
+        self.review_action("Подготовить исправление…")
+        self.assertIsNotNone(panel.repair_preview.confirmation)
+        panel.choose_repair_output.return_value = ""
+        self.review_action("Подготовить исправление…")
+        self.assertIsNone(panel.repair_preview)
+        self.review_action("Записать и открыть попытку исправления")
+        panel.confirm_repair_choice.assert_not_called()
+        outside = self.second / "repair.json"
+        panel.choose_repair_output.return_value = str(outside)
+        self.review_action("Подготовить исправление…")
+        self.assertIsNone(panel.repair_preview)
+        self.assertFalse(outside.exists())
+        panel.choose_repair_output.return_value = str(output)
+        self.review_action("Подготовить исправление…")
+        self.assertIsNotNone(panel.repair_preview.confirmation)
+        replacement = fixture.policy.with_name("replacement.json")
+        replacement.write_bytes(fixture.policy.read_bytes())
+        replacement.replace(fixture.policy)
+        self.review_action("Записать и открыть попытку исправления")
+        self.assertFalse(output.exists())
+        self.assertIn("RECHECK", panel.status.get())
+        self.review_action("Подготовить исправление…")
+        output.write_bytes(b"existing")
+        self.review_action("Записать и открыть попытку исправления")
+        self.assertEqual(output.read_bytes(), b"existing")
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_repair_uncertain_reopen_and_late_callback(self):
+        _, panel, output = self.repair_fixture()
+        source = panel.plan_path
+        self.review_action("Подготовить исправление…")
+        self.assertIsNotNone(panel.repair_preview.confirmation)
+        from project_controller import project_repair_view
+
+        load = project_repair_view.load_plan
+
+        def replaced(project, path):
+            if path == str(output):
+                replacement = output.with_name("replacement.json")
+                replacement.write_bytes(output.read_bytes())
+                replacement.replace(output)
+            return load(project, path)
+
+        with patch.object(project_repair_view, "load_plan", side_effect=replaced):
+            self.review_action("Записать и открыть попытку исправления")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, source)
+        self.assertIsNone(panel.repair_preview)
+        self.assertIn("Копия могла быть создана", panel.status.get())
+        other = output.with_name("another.json")
+        panel.choose_repair_output.return_value = str(other)
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        buttons["Подготовить исправление…"]()
+        panel.bind_project(None)
+        self.drain()
+        self.assertIsNone(panel.repair_preview)
+        self.assertFalse(other.exists())
+        self.window.clipboard_append.assert_not_called()
+
     def receipt_fixture(self, *, attach=True):
         fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
         expected = deepcopy(fixture.a.pop("result"))
