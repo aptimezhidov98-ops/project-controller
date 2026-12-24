@@ -62,13 +62,17 @@ def _render_payload(report: dict[str, Any]) -> str | None:
     if (report["status"] != "prepared" or report["admission"]["status"] != "no_local_veto"
             or report["authorization"] != "not_evaluated" or report["draft"] is None):
         return None
+    return render_manual_payload(report["draft"])
+
+
+def render_manual_payload(payload: dict[str, Any]) -> str | None:
     # Preserve the complete canonical payload, including any deferred rule.
     # No truncation, no arbitrary selected input values, no source text.
-    text = json.dumps(report["draft"], ensure_ascii=False, indent=2)
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
     if len(text.encode("utf-8")) <= DRAFT_MAX_BYTES:
         return text
     # Keep every field if pretty whitespace alone would exceed the limit.
-    text = json.dumps(report["draft"], ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return text if len(text.encode("utf-8")) <= DRAFT_MAX_BYTES else None
 
 

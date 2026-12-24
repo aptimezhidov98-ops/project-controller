@@ -18,11 +18,14 @@ from .project_plan_save import (
 )
 from .project_plan_view import (
     BoundPlanBytes,
+    FileStamp,
     PlanViewError,
     read_bound_plan,
     require_project_available,
+    selected_project_path,
 )
 from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
+from .source_paths import permitted_manifest_path
 from .strict_draft import strict_manual_draft
 from .task_plan import (
     MAX_BYTES,
@@ -31,7 +34,7 @@ from .task_plan import (
     is_input_revision,
     is_task_id,
 )
-from .workspace_store import DirectoryBinding, bind_local_directory
+from .workspace_store import DirectoryBinding, Project, bind_local_directory
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,14 @@ class AssignmentRequest:
     ci: CIProof | None
     assignment_id: str
     output: str
+
+
+@dataclass(frozen=True)
+class AssignmentIO:
+    """Optional exact registered workspace and observed source stamp."""
+
+    project: Project
+    source_stamp: FileStamp
 
 
 @dataclass(frozen=True)
@@ -158,24 +169,45 @@ def _repository(request: AssignmentRequest) -> DirectoryBinding:
     return repository
 
 
-def _prepare(request: AssignmentRequest, *, absent: bool) -> tuple[dict[str, object], str, _Pending | None]:
+def _workspace_paths(request: AssignmentRequest, io: AssignmentIO | None) -> None:
+    if io is not None:
+        require_project_available(io.project)
+        if request.repository != io.project.path:
+            raise ValueError("Unconfirmed workspace repository.")
+        for path in (request.path, request.output):
+            relative = selected_project_path(io.project, path)
+            if not permitted_manifest_path(relative.as_posix()):
+                raise ValueError("Unconfirmed workspace plan path.")
+
+
+def _source(request: AssignmentRequest, paths: PlanCopyPaths, io: AssignmentIO | None) -> BoundPlanBytes:
+    source = read_bound_plan(io.project if io is not None else paths.directory, paths.source)
+    if source.digest != request.plan_pin or (io is not None and source.stamp != io.source_stamp):
+        raise ValueError("Source plan observation mismatch.")
+    return source
+
+
+def _prepare(request: AssignmentRequest, *, absent: bool,
+             io: AssignmentIO | None = None) -> tuple[dict[str, object], str, _Pending | None]:
     report = _report(request)
     try:
         if _safe_id(request.task) is None or _safe_id(request.assignment_id) is None or not is_input_revision(request.revision):
             raise ValueError("Invalid assignment declaration.")
+        _workspace_paths(request, io)
         paths = bind_plan_copy(request.path, request.output, absent=absent)
-        source = read_bound_plan(paths.directory, paths.source)
-        if source.digest != request.plan_pin:
-            raise ValueError("Source plan pin mismatch.")
+        source = _source(request, paths, io)
         document = decode_snapshot(source.data)
         plan = inspect_plan(document)
         if not _selected(document, plan, request):
             return report, "ready_task_unconfirmed", None
         repository = _repository(request)
-        reader = PinnedEvidenceReader()
+        if io is not None and (repository.path, repository.device, repository.inode) != (
+                io.project.path, io.project.device, io.project.inode):
+            raise ValueError("Workspace repository changed.")
+        reader = PinnedEvidenceReader(io.project if io is not None else None)
         checks = read_reviewed_checks(document, plan, request.manifest, request.manifest_pin, request.ci,
                                       change_repository=repository.path, reader=reader,
-                                      root_check=partial(require_project_available, repository))
+                                      root_check=partial(require_project_available, io.project if io is not None else repository))
         if not _prework_manifest(checks, request.task):
             return report, "prework_manifest_unconfirmed", None
         strict = strict_manual_draft(document, plan, request.task, request.revision,
@@ -189,7 +221,7 @@ def _prepare(request: AssignmentRequest, *, absent: bool) -> tuple[dict[str, obj
         prospective = _prospective(document, checks, request, deferred)
         reader.confirm()
         require_project_available(repository)
-        if read_bound_plan(paths.directory, paths.source) != source:
+        if _source(request, paths, io) != source:
             raise ValueError("Source plan changed.")
         token = _token(request, paths, source, reader, repository, prospective)
         return report, "fresh_assignment_observation", _Pending(paths, prospective, token)
@@ -217,15 +249,16 @@ def _manual(report: dict[str, object], request: AssignmentRequest, status: str, 
     }
 
 
-def preview_assignment(request: AssignmentRequest) -> tuple[dict[str, object], int]:
-    report, reason, pending = _prepare(request, absent=True)
+def preview_assignment(request: AssignmentRequest, *, io: AssignmentIO | None = None) -> tuple[dict[str, object], int]:
+    report, reason, pending = _prepare(request, absent=True, io=io)
     blocked = _blocked(report)
     _manual(report, request, "declarable" if pending else "blocked" if blocked else "incomplete", reason, pending)
     return report, 0 if pending else 3 if blocked else 4
 
 
-def execute_assignment(request: AssignmentRequest, confirmation: str) -> AssignmentExecution:
-    report, reason, pending = _prepare(request, absent=True)
+def execute_assignment(request: AssignmentRequest, confirmation: str, *,
+                       io: AssignmentIO | None = None) -> AssignmentExecution:
+    report, reason, pending = _prepare(request, absent=True, io=io)
     if pending is None:
         blocked = _blocked(report)
         _manual(report, request, "blocked" if blocked else "incomplete", reason)
@@ -235,13 +268,13 @@ def execute_assignment(request: AssignmentRequest, confirmation: str) -> Assignm
         return AssignmentExecution(report, 4)
 
     def current() -> None:
-        _, _, observed = _prepare(request, absent=False)
+        _, _, observed = _prepare(request, absent=False, io=io)
         if observed != pending:
             raise PlanViewError("Fresh assignment evidence changed.")
 
     def reopen() -> BoundPlanBytes:
         current()
-        return read_bound_plan(pending.paths.directory, pending.paths.output)
+        return read_bound_plan(io.project if io is not None else pending.paths.directory, pending.paths.output)
 
     try:
         published = publish_plan_bytes(pending.paths.directory, pending.paths.output, pending.prospective.data,
@@ -253,8 +286,26 @@ def execute_assignment(request: AssignmentRequest, confirmation: str) -> Assignm
         _manual(report, request, "incomplete", "publication_not_permitted")
         return AssignmentExecution(report, 4)
     _manual(report, request, "published", "new_plan_snapshot", pending, published=published)
-    report["handoff"] = {"kind": "manual_declared_assignment_v1", "status": "manual_review_only",
-                         "authorization": "not_evaluated",
-                         "dispatch": "not_observed", "source_input_revision": request.revision,
-                         "draft": pending.prospective.draft}
+    report["handoff"] = _handoff(request, pending)
     return AssignmentExecution(report, 0, published)
+
+
+def _handoff(request: AssignmentRequest, pending: _Pending) -> dict[str, object]:
+    return {"kind": "manual_declared_assignment_v1", "status": "manual_review_only",
+            "authorization": "not_evaluated", "dispatch": "not_observed",
+            "source_input_revision": request.revision, "draft": pending.prospective.draft}
+
+
+def reconfirm_assignment_handoff(request: AssignmentRequest, confirmation: str, published: BoundPlanBytes,
+                                 *, io: AssignmentIO) -> dict[str, object]:
+    """Re-observe the exact recorded transition for manual copy, without writing or assigning."""
+    _workspace_paths(request, io)
+    before = read_bound_plan(io.project, request.output)
+    if before != published:
+        raise PlanViewError("Записанная копия изменилась.")
+    _, _, pending = _prepare(request, absent=False, io=io)
+    if pending is None or pending.token != confirmation or pending.prospective.data != before.data:
+        raise PlanViewError("Исходный переход или подтверждения изменились.")
+    if read_bound_plan(io.project, request.output) != before:
+        raise PlanViewError("Записанная копия изменилась.")
+    return _handoff(request, pending)

@@ -335,6 +335,14 @@ def _reason(code: str) -> str:
     return _REASONS.get(code, "Состояние требует сверки")
 
 
+def describe_admission(admission: dict) -> list[str]:
+    lines = []
+    if "ci_document_issue" in admission:
+        lines.append("Документ CI: " + _CI_ISSUE[admission["ci_document_issue"]])
+    lines.extend(_id(item["task"]) + ": " + _reason(item["reason"]) for item in admission["findings"])
+    return lines
+
+
 def describe_strict_draft(report: dict, *, rendered: bool, future_ci: bool) -> str:
     if rendered:
         lines = ["Строгий черновик подготовлен по текущим подтверждениям."]
@@ -342,10 +350,7 @@ def describe_strict_draft(report: dict, *, rendered: bool, future_ci: bool) -> s
         lines = ["Черновик превышает предел размера представления. Текст не обрезается."]
     else:
         lines = [_reason(report["reason"])]
-    admission = report["admission"]
-    if "ci_document_issue" in admission:
-        lines.append("Документ CI: " + _CI_ISSUE[admission["ci_document_issue"]])
-    lines.extend(_id(item["task"]) + ": " + _reason(item["reason"]) for item in admission["findings"])
+    lines.extend(describe_admission(report["admission"]))
     if future_ci:
         lines.append("Будущие проверки CI выбранной задачи не оценивались.")
     lines.append("Только локальный черновик для ручного просмотра; разрешение на исполнение не оценено.")
