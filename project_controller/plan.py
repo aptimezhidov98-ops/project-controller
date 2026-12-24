@@ -26,6 +26,7 @@ from .task_plan import (
 
 if TYPE_CHECKING:
     from .ci_admission import CIProof
+    from .manual_review import ReviewTarget
 
 _QUALITY_DRAFT_FLAGS = ("--required-quality", "--required-quality-sha256", "--reviewed-plan-sha256")
 
@@ -50,21 +51,17 @@ def _ci_request(args: argparse.Namespace, parser: _PlanParser, *, strict: bool) 
 
 
 def _add_result_arguments(parser: _PlanParser, argv: list[str]) -> None:
-    if any(arg.partition("=")[0] == "--change-repository" for arg in argv):
-        parser.add_argument("--change-repository", action="append")
-    if any(arg.partition("=")[0] == "--assess-result" for arg in argv):
-        parser.add_argument("--assess-result", action="append")
-    if any(arg.partition("=")[0] == "--accept-result" for arg in argv):
-        parser.add_argument("--accept-result", action="append")
-    if any(arg.partition("=")[0] == "--acceptance-preview" for arg in argv):
-        parser.add_argument("--acceptance-preview", action="count")
-    if any(arg.partition("=")[0] == "--result-preview" for arg in argv):
-        parser.add_argument("--result-preview", action="count")
-    if any(arg.partition("=")[0] == "--assignment-preview" for arg in argv):
-        parser.add_argument("--assignment-preview", action="count")
+    present = {arg.partition("=")[0] for arg in argv}
+    for flag in ("--change-repository", "--assess-result", "--accept-result"):
+        if flag in present:
+            parser.add_argument(flag, action="append")
+    for flag in ("--acceptance-preview", "--result-preview", "--assignment-preview", "--review-preview", "--attest-review-source"):
+        if flag in present:
+            parser.add_argument(flag, action="count")
     for flag in ("--record-result", "--result-author", "--confirm-result", "--confirm-acceptance", "--output-plan",
-                 "--declare-assignment", "--assignment-id", "--confirm-assignment"):
-        if any(arg.partition("=")[0] == flag for arg in argv):
+                 "--declare-assignment", "--assignment-id", "--confirm-assignment",
+                 "--review-card", "--record-review", "--review-response", "--confirm-review"):
+        if flag in present:
             parser.add_argument(flag, action="append")
 
 
@@ -104,15 +101,9 @@ def plan_command(argv: list[str]) -> int:
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
     change_repository = _change_request(args, parser)
-    if any(getattr(args, name, None) is not None
-           for name in ("declare_assignment", "assignment_preview", "confirm_assignment", "assignment_id")):
-        return _manual_assignment_command(args, parser, change_repository)
-    if any(getattr(args, name, None) is not None
-           for name in ("record_result", "result_preview", "confirm_result", "result_author")):
-        return _manual_result_command(args, parser, change_repository)
-    if any(getattr(args, name, None) is not None
-           for name in ("accept_result", "acceptance_preview", "confirm_acceptance", "output_plan")):
-        return _manual_acceptance_command(args, parser, change_repository)
+    transition = _transition_command(args, parser, change_repository)
+    if transition is not None:
+        return transition
     if getattr(args, "assess_result", None) is not None:
         return _assess_result_command(args, parser, change_repository)
     if getattr(args, "readiness_report", 0):
@@ -128,6 +119,20 @@ def plan_command(argv: list[str]) -> int:
         return _strict_draft(args.file[0], *draft_request, *strict_request, before_dispatch=before_dispatch,
                              ci_proof=ci_proof, preview=preview, change_repository=change_repository)
     return _ordinary_plan(args.file[0], draft_request, coordination=bool(args.coordination))
+
+
+def _transition_command(args: argparse.Namespace, parser: _PlanParser, repository: str | None) -> int | None:
+    modes = (
+        (("review_card", "record_review", "review_response", "review_preview", "confirm_review", "attest_review_source"),
+         _manual_review_command),
+        (("declare_assignment", "assignment_preview", "confirm_assignment", "assignment_id"), _manual_assignment_command),
+        (("record_result", "result_preview", "confirm_result", "result_author"), _manual_result_command),
+        (("accept_result", "acceptance_preview", "confirm_acceptance", "output_plan"), _manual_acceptance_command),
+    )
+    for names, command in modes:
+        if any(getattr(args, name, None) is not None for name in names):
+            return command(args, parser, repository)
+    return None
 
 
 def _change_request(args: argparse.Namespace, parser: _PlanParser) -> str | None:
@@ -159,6 +164,60 @@ def _assess_result_command(args: argparse.Namespace, parser: _PlanParser, change
         return 130
     print(_compact_json(report))
     return code
+
+
+def _manual_review_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
+    from .manual_review import ReviewTarget, review_card
+
+    cards, records = getattr(args, "review_card", None), getattr(args, "record_review", None)
+    tasks = cards if cards is not None else records
+    revisions = getattr(args, "input_revision", None)
+    responses, outputs = getattr(args, "review_response", None), getattr(args, "output_plan", None)
+    preview, confirmations = getattr(args, "review_preview", None), getattr(args, "confirm_review", None)
+    attested = getattr(args, "attest_review_source", None)
+    exclusive = ("assess_result", "accept_result", "acceptance_preview", "confirm_acceptance",
+                 "record_result", "result_preview", "confirm_result", "result_author",
+                 "declare_assignment", "assignment_preview", "confirm_assignment", "assignment_id",
+                 "draft_task", "coordination", "before_dispatch", "readiness_report",
+                 "preview_context_file", "context_repository")
+    if (change_repository is None or tasks is None or len(tasks) != 1 or not is_task_id(tasks[0])
+            or revisions is None or len(revisions) != 1 or not is_input_revision(revisions[0])
+            or any(getattr(args, name, None) for name in exclusive)):
+        parser.error("review receipt requires one task revision and repository")
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("review receipt requires pinned inputs")
+    ci = _ci_request(args, parser, strict=True)
+    target = ReviewTarget(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci)
+    try:
+        if cards is not None:
+            if records is not None or any(value is not None for value in (responses, outputs, preview, confirmations, attested)):
+                parser.error("review card is read-only")
+            report, code = review_card(target)
+        else:
+            report, code = _review_receipt(parser, target, responses, outputs, preview, confirmations, attested)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(report))
+    return code
+
+
+def _review_receipt(parser: _PlanParser, target: "ReviewTarget", responses: list[str] | None,
+                    outputs: list[str] | None, preview: int | None, confirmations: list[str] | None,
+                    attested: int | None) -> tuple[dict, int]:
+    from .manual_review import ReviewRequest, execute_review, preview_review
+
+    if responses is None or len(responses) != 1 or outputs is None or len(outputs) != 1:
+        parser.error("review receipt requires one received response and destination")
+    request = ReviewRequest(target, responses[0], outputs[0])
+    if preview == 1 and confirmations is None and attested is None:
+        return preview_review(request)
+    if (preview is not None or confirmations is None or len(confirmations) != 1
+            or not is_input_revision(confirmations[0]) or attested != 1):
+        parser.error("review receipt requires one confirmation and explicit source attestation")
+    outcome = execute_review(request, confirmations[0], attested_source=True)
+    return outcome.report, outcome.code
 
 
 def _manual_assignment_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:

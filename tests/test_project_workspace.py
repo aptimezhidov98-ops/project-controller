@@ -1138,6 +1138,194 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIsNone(panel.assignment_handoff)
         self.window.clipboard_append.assert_not_called()
 
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_received_review_completes_manual_result_cycle(self):
+        from test_manual_review import received_response
+
+        fixture, panel, assigned = self.assignment_fixture(ci=True)
+        source = Path(self.review_files["plan"])
+        before = source.read_bytes()
+        panel.confirm_assignment_choice.return_value = True
+        self.review_action("Подготовить назначение…")
+        self.review_action("Записать и открыть назначение")
+        self.assertIsNotNone(panel.assignment_handoff)
+        fixture.plan = json.loads(assigned.read_bytes())
+        fixture.a = fixture.plan["tasks"][0]
+        for label in changes.FILES:
+            fixture.repo.put(label, gate.CLEAR)
+        fixture.repo.git("add", "--", *changes.FILES)
+        fixture.repo.git("commit", "-m", "received benign reviewed result")
+        fixture.result = fixture.repo.git("rev-parse", "HEAD")
+        fixture.entry["result_commit"] = fixture.result
+        fixture.bind()
+        expected_result = fixture.a.pop("result")
+        fixture.a.pop("review")
+        manifest = fixture.evidence_dir / "result-manifest.json"
+        manifest.write_bytes(raw(fixture.manifest))
+        ci = Path(self.review_files["ci"])
+        ci.write_bytes(raw(fixture.ci))
+        self.review_files["manifest"] = str(manifest)
+        self.review_pins.update(plan=sha(assigned.read_bytes()), manifest=sha(manifest.read_bytes()), ci=sha(ci.read_bytes()))
+        self.review_action("Комплект подтверждений…")
+        received = assigned.with_name("received.json")
+        panel.choose_receipt_author = Mock(return_value="builder")
+        panel.choose_receipt_output = Mock(return_value=str(received))
+        panel.confirm_receipt_choice = Mock(return_value=True)
+        self.review_action("Подготовить запись результата…")
+        self.review_action("Записать и открыть копию результата")
+        fixture.a["result"] = expected_result
+        self.assertEqual(json.loads(received.read_bytes()), fixture.plan)
+        self.assertFalse(panel._can_preview())
+        self.window.clipboard_append.assert_not_called()
+        self.review_action("Копировать карточку проверки")
+        response = received_response(fixture, received)
+        card = json.loads(self.window.clipboard_append.call_args.args[0])
+        self.assertEqual(card["response_template"], {**response, "reviewer": None, "decision": None})
+        self.assertEqual(card["review"], "not_received")
+        self.assertNotIn("review", json.loads(received.read_bytes())["tasks"][0])
+        response_path = fixture.evidence_dir / "received-review.json"
+        response_path.write_bytes(raw(response))
+        self.review_files["review-response"] = str(response_path)
+        reviewed = received.with_name("reviewed.json")
+        panel.choose_review_receipt_output = Mock(return_value=str(reviewed))
+        panel.confirm_review_receipt_choice = Mock(return_value=False)
+        self.review_action("Подготовить запись ревью…")
+        self.assertIsNotNone(panel.review_receipt_preview.confirmation)
+        self.review_action("Записать и открыть ревью")
+        self.assertFalse(reviewed.exists())
+        self.assertIsNone(panel.review_receipt_preview)
+        panel.confirm_review_receipt_choice.return_value = True
+        self.review_action("Подготовить запись ревью…")
+        self.review_action("Записать и открыть ревью")
+        fixture.a["review"] = {key: response[key] for key in
+            ("input_revision", "assignment_id", "artifact_sha256", "tree", "reviewer", "decision")}
+        self.assertEqual(json.loads(reviewed.read_bytes()), fixture.plan)
+        self.assertEqual(panel.plan_path, str(reviewed))
+        self.assertEqual(panel.review_bundle.plan_pin_origin, "locally_generated")
+        self.assertEqual(panel.review_bundle.plan_pin, sha(reviewed.read_bytes()))
+        self.assertEqual(panel.result_observation.eligibility.status, "eligible")
+        self.assertFalse(panel._can_prepare_review_receipt())
+        self.assertEqual(self.window.clipboard_append.call_count, 1)
+        for task, ready in (("B", False), ("C", False), ("D", True)):
+            panel.tree.selection_set(task)
+            panel.task_selected()
+            self.review_action("Подготовить черновик")
+            self.assertEqual(panel.strict_draft.copyable, ready)
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        self.review_action("Проверить план и результат")
+        accepted = reviewed.with_name("accepted.json")
+        panel.choose_acceptance_output = Mock(return_value=str(accepted))
+        panel.confirm_acceptance_choice = Mock(return_value=True)
+        self.review_action("Подготовить приёмку…")
+        self.assertIsNotNone(panel.acceptance_preview.confirmation)
+        self.review_action("Подтвердить и открыть копию")
+        fixture.a["review"]["decision"] = "accepted"
+        self.assertEqual(json.loads(accepted.read_bytes()), fixture.plan)
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        self.review_action("Подготовить черновик")
+        self.assertTrue(panel.strict_draft.copyable)
+        self.review_action("Копировать черновик")
+        self.assertEqual(self.window.clipboard_append.call_count, 2)
+        panel.tree.selection_set("C")
+        panel.task_selected()
+        self.review_action("Подготовить черновик")
+        self.assertFalse(panel.strict_draft.copyable)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertNotIn("review", json.loads(received.read_bytes())["tasks"][0])
+        self.assertEqual(json.loads(reviewed.read_bytes())["tasks"][0]["review"]["decision"], "reviewed")
+
+    def review_receipt_fixture(self):
+        from test_manual_review import received_response
+
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
+        fixture.a.pop("review")
+        source = Path(self.review_files["plan"])
+        source.write_bytes(raw(fixture.plan))
+        self.review_pins["plan"] = sha(source.read_bytes())
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        response = fixture.evidence_dir / "response.json"
+        response.write_bytes(raw(received_response(fixture, source, decision="changes_requested")))
+        self.review_files["review-response"] = str(response)
+        output = source.with_name("reviewed.json")
+        panel.choose_review_receipt_output = Mock(return_value=str(output))
+        panel.confirm_review_receipt_choice = Mock(return_value=True)
+        return fixture, panel, response, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_review_receipt_loss_and_cancellation_remain_unconfirmed(self):
+        fixture, panel, response, output = self.review_receipt_fixture()
+        self.review_action("Подготовить запись ревью…")
+        self.assertIsNotNone(panel.review_receipt_preview.confirmation)
+        self.review_files["review-response"] = ""
+        self.review_action("Подготовить запись ревью…")
+        self.assertIsNone(panel.review_receipt_preview)
+        self.review_action("Записать и открыть ревью")
+        panel.confirm_review_receipt_choice.assert_not_called()
+        self.review_files["review-response"] = str(response)
+        self.review_action("Подготовить запись ревью…")
+        replacement = response.with_name("replacement.json")
+        replacement.write_bytes(response.read_bytes())
+        replacement.replace(response)
+        self.review_action("Записать и открыть ревью")
+        self.assertFalse(output.exists())
+        self.assertIsNone(panel.review_receipt_preview)
+        self.assertIn("RECHECK", panel.status.get())
+        self.review_action("Подготовить запись ревью…")
+        self.review_action("Записать и открыть ревью")
+        self.assertEqual(panel.plan_path, str(output))
+        self.assertEqual(json.loads(output.read_bytes())["tasks"][0]["review"]["decision"], "changes_requested")
+        self.assertEqual(panel.result_observation.result["verdict"], "blocked")
+        self.assertEqual(panel.result_observation.eligibility.status, "blocked")
+        self.assertFalse(panel._can_preview())
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_review_receipt_rejects_outside_and_late_callbacks(self):
+        _, panel, response, output = self.review_receipt_fixture()
+        outside = self.second / "response.json"
+        outside.write_bytes(response.read_bytes())
+        self.review_files["review-response"] = str(outside)
+        self.review_action("Подготовить запись ревью…")
+        self.assertIsNone(panel.review_receipt_preview)
+        self.assertFalse(output.exists())
+        self.review_files["review-response"] = str(response)
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        buttons["Подготовить запись ревью…"]()
+        panel.bind_project(None)
+        self.drain()
+        self.assertIsNone(panel.review_receipt_preview)
+        self.assertFalse(output.exists())
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_review_receipt_uncertain_reopen_keeps_source_selected(self):
+        _, panel, _, output = self.review_receipt_fixture()
+        source = panel.plan_path
+        self.review_action("Подготовить запись ревью…")
+        self.assertIsNotNone(panel.review_receipt_preview.confirmation)
+        from project_controller import project_review_receipt
+
+        load = project_review_receipt.load_plan
+
+        def replaced(project, path):
+            if path == str(output):
+                replacement = output.with_name("replacement.json")
+                replacement.write_bytes(output.read_bytes())
+                replacement.replace(output)
+            return load(project, path)
+
+        with patch.object(project_review_receipt, "load_plan", side_effect=replaced):
+            self.review_action("Записать и открыть ревью")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, source)
+        self.assertIsNone(panel.review_receipt_preview)
+        self.assertIn("Копия могла быть создана", panel.status.get())
+        self.window.clipboard_append.assert_not_called()
+
     def receipt_fixture(self, *, attach=True):
         fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
         expected = deepcopy(fixture.a.pop("result"))
