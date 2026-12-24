@@ -247,7 +247,27 @@ def _property_test_command(argv: list[str]) -> int:
     return code
 
 
+def _local_checks_command(argv: list[str]) -> int:
+    from .local_checks import PROFILE, inspect_local_checks
+
+    parser = _FileEvidenceParser("quality", "Describe the controller suite or inspect a pinned local report.")
+    parser.add_argument("--local-checks", action="count", required=True)
+    parser.add_argument("--profile", action="append", required=True, choices=[PROFILE])
+    parser.add_argument("--report", action="append", default=[])
+    parser.add_argument("--report-sha256", action="append", default=[])
+    args = parser.parse_args(argv)
+    if (args.local_checks != 1 or len(args.profile) != 1 or len(args.report) != len(args.report_sha256)
+            or len(args.report) > 1 or (args.report and not is_input_revision(args.report_sha256[0]))):
+        parser.error("ambiguous or incomplete report selection")
+    path, pin = (args.report[0], args.report_sha256[0]) if args.report else (None, None)
+    report, code = inspect_local_checks(path, pin)
+    print(json.dumps(report, separators=(",", ":"), sort_keys=True))
+    return code
+
+
 def quality_command(argv):
+    if "--local-checks" in argv:
+        return _local_checks_command(argv)
     if "--property-tests" in argv:
         return _property_test_command(argv)
     args = _parse_file_args(argv, "quality", "Check one pinned Python import rule without executing source.",
