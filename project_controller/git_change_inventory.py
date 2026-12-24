@@ -3,7 +3,7 @@
 import hashlib
 import os
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as ReaderTimeout
 from contextlib import contextmanager
@@ -143,7 +143,11 @@ def _repository_location(output: bytes) -> tuple[bytes, Path]:
 class LocalGit:
     """Only fixed read-only plumbing commands, never repository hooks or filters."""
 
-    def __init__(self, path: str, *, identify_root: bool = False) -> None:
+    def __init__(self, path: str, *, identify_root: bool = False,
+                 root_check: Callable[[], None] | None = None) -> None:
+        self._root_check = root_check
+        if root_check is not None:
+            root_check()
         validate_local_path(path)
         try:
             self.root = Path(path).resolve(strict=True)
@@ -263,8 +267,13 @@ class LocalGit:
         now = monotonic()
         if now >= self.deadline:
             raise InventoryError("Local Git comparison deadline exceeded.")
-        return _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS),
-                        input_data=input_data)
+        if self._root_check is not None:
+            self._root_check()
+        output = _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS),
+                          input_data=input_data)
+        if self._root_check is not None:
+            self._root_check()
+        return output
 
 
 @dataclass(frozen=True)

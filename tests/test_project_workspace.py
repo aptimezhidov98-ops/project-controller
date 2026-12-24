@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import test_change_set_result as changes
+import test_gate_local as gate
+from test_quality_python import raw, sha
 from workspace_sqlite_fixture import fixture_connection, require_explicit_sqlite_close
 
 from project_controller.project_workspace import ProjectWorkspace
@@ -424,6 +428,303 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIn("RECHECK", panel.status.get())
         self.assertNotIn("STOP", panel.details.content)
         self.assertEqual(self.view.composer.content, body)
+
+    def select_review_fixture(self, *, verdict, selected, clear=False, reviewed=False):
+        fixture = changes.ChangeSetResultTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.change((gate.CLEAR, gate.CLEAR if clear else gate.FORBIDDEN, gate.CLEAR))
+        fixture.bind(verdict=verdict)
+        if reviewed:
+            fixture.a["review"]["decision"] = "reviewed"
+        fixture.entry["selected_files"] = selected
+        fixture.evidence_dir = fixture.repo.root / "evidence"
+        fixture.evidence_dir.mkdir()
+        fixture.policy = fixture.evidence_dir / "policy.json"
+        fixture.policy.write_bytes(raw(changes.POLICY))
+        fixture.entry["policy"] = str(fixture.policy)
+        self.review_arguments = fixture.args("readiness")
+        self.add(fixture.repo.root)
+        panel = self.view.tasks
+        self.review_files = {kind: str(fixture.evidence_dir / name) for kind, name in
+                             (("plan", "plan.json"), ("manifest", "manifest.json"), ("ci", "ci.json"))}
+        self.review_pins = {key: sha(Path(path).read_bytes()) for key, path in self.review_files.items()}
+        self.task_file.side_effect = lambda kind, _: self.review_files[kind]
+        panel.choose_pin = lambda kind: self.review_pins[kind]
+        panel.choose_ci = lambda: True
+        panel.choose_plan()
+        self.drain()
+        return fixture, panel
+
+    def review_action(self, name):
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        self.assertIn(name, buttons, "The review controls must be reachable through the application")
+        buttons[name]()
+        self.drain()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_panel_keeps_real_multi_file_findings_and_independent_readiness(self):
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
+        before = fixture.repo.git("status", "--porcelain")
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        content = panel.review_text.content
+        self.assertIn("pkg/alpha.py", content)
+        self.assertIn("pkg/beta.py", content)
+        self.assertIn("pkg/gamma.py", content)
+        self.assertIn("строки: 1", content)
+        self.assertIn("не выбран", content)
+        self.assertIn("Обязательное правило нарушено", content)
+        self.assertIn("Обязательная проверка CI завершилась ошибкой", content)
+        self.assertIn("B: остановлено", content)
+        self.assertIn("C: ожидание по плану", content)
+        self.assertIn("D: готовность к ручному черновику", content)
+        self.assertEqual(fixture.repo.git("status", "--porcelain"), before)
+        self.assertEqual(panel.result_observation.result["artifact_sha256"], fixture.a["result"]["artifact_sha256"])
+        self.assertEqual(panel.result_observation.result["authorization"], "not_evaluated")
+        code, output, error = changes.run_cli(*self.review_arguments)
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(panel.result_observation.readiness, json.loads(output))
+        code, output, error = changes.run_cli(*self.review_arguments[:-1], "--assess-result", "A",
+                                               "--input-revision", fixture.a["result"]["input_revision"])
+        self.assertEqual((code, error), (3, ""))
+        self.assertEqual(panel.result_observation.result, json.loads(output))
+        self.review_action("Показать точные отпечатки")
+        self.assertIn(fixture.base, panel.review_text.content)
+        self.assertIn(fixture.result, panel.review_text.content)
+        self.assertIn("Независимо ожидаемый SHA-256 плана", panel.review_text.content)
+        self.assertIsNone(panel.draft)
+        panel.prepare_draft()
+        self.drain()
+        self.assertIsNone(panel.draft)
+        self.window.clipboard_append.assert_not_called()
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        self.assertIsNone(panel.result_observation)
+        self.assertIsNotNone(panel.review_bundle)
+        self.review_action("Проверить план и результат")
+        self.assertIn("B: остановлено", panel.review_text.content)
+        self.assertIn("A: Обязательное правило нарушено", panel.review_text.content)
+        self.assertIn("A: Обязательная проверка CI завершилась ошибкой", panel.review_text.content)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_panel_requires_independent_pins_and_displays_only_confirmed_observation(self):
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True, reviewed=True)
+        self.review_pins["plan"] = "0"*64
+        self.review_action("Комплект подтверждений…")
+        self.assertIsNone(panel.review_bundle)
+        self.assertIn("RECHECK", panel.status.get())
+        self.review_pins["plan"] = sha(Path(self.review_files["plan"]).read_bytes())
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("B: ожидание по плану", panel.review_text.content)
+        self.assertIn("Независимое ревью заявлено", panel.review_text.content)
+        self.assertIn("Ручная приёмка пока не выполнена", panel.review_text.content)
+        self.assertEqual(panel.result_observation.result["verdict"], "recheck")
+        self.assertEqual(panel.result_observation.eligibility.status, "eligible")
+        self.assertIn("Готов к отдельной ручной приёмке", panel.review_text.content)
+        self.assertEqual(fixture.a["review"]["decision"], "reviewed")
+        self.assertEqual(json.loads(Path(self.review_files["plan"]).read_bytes())["tasks"][0]["review"]["decision"], "reviewed")
+        # A failed manifest pin must never be replaced with its freshly calculated fingerprint.
+        Path(self.review_files["manifest"]).write_bytes(raw({"schema_version": 2, "project": "demo", "tasks": {}}))
+        self.review_action("Проверить план и результат")
+        self.assertNotIn("Готов к отдельной ручной приёмке", panel.review_text.content)
+        self.assertIn("Комплект качества не подтверждён", panel.review_text.content)
+        self.assertNotIn("D: готовность к ручному черновику", panel.review_text.content)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_bundle_refuses_external_policy_and_stale_callbacks(self):
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True)
+        outside = self.second / "policy.json"
+        outside.write_bytes(fixture.policy.read_bytes())
+        fixture.entry["policy"] = str(outside)
+        data = raw(fixture.manifest)
+        Path(self.review_files["manifest"]).write_bytes(data)
+        self.review_pins["manifest"] = sha(data)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("B: требуется перепроверка", panel.review_text.content)
+        self.assertNotIn("Готов к отдельной ручной приёмке", panel.review_text.content)
+        self.assertNotIn(str(outside), panel.review_text.content)
+        panel.check_review()
+        panel.bind_project(self.store.add_project(str(self.first)))
+        self.drain()
+        self.assertIsNone(panel.review_bundle)
+        self.assertIsNone(panel.result_observation)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_reader_handles_ordinary_files_and_policy_changes_without_direct_fallback(self):
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True)
+        self.review_action("Комплект подтверждений…")
+        # No core reader may bypass the rooted reader in this UI mode.
+        with (patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("direct rule read")),
+              patch("project_controller.quality_manifest.read_local_bytes", side_effect=AssertionError("direct manifest read")),
+              patch("project_controller.ci_admission.read_local_bytes", side_effect=AssertionError("direct CI read"))):
+            self.review_action("Проверить план и результат")
+        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
+        self.assertIsNotNone(panel.result_observation)
+        from project_controller import project_review_view
+
+        real = project_review_view.readiness_view
+
+        def change_policy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+            return result
+
+        with patch.object(project_review_view, "readiness_view", side_effect=change_policy):
+            self.review_action("Проверить план и результат")
+        self.assertIsNone(panel.result_observation)
+        self.assertIn("RECHECK", panel.status.get())
+        self.assertNotIn("B: готовность к ручному черновику", panel.review_text.content)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_bundle_rejects_nonmember_and_linked_evidence(self):
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True)
+        manifest = Path(self.review_files["manifest"])
+        legitimate = manifest.read_bytes()
+        outside = self.second / "manifest.json"
+        outside.write_bytes(legitimate)
+        for path in (str(outside), "evidence/manifest.json"):
+            with self.subTest(path=path):
+                self.review_files["manifest"] = path
+                self.review_action("Комплект подтверждений…")
+                self.assertIsNone(panel.review_bundle)
+                self.assertIn("RECHECK", panel.status.get())
+        link = fixture.evidence_dir / "linked.json"
+        os.link(manifest, link)
+        self.review_files["manifest"] = str(link)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("Комплект качества не подтверждён", panel.review_text.content)
+        self.assertNotIn("D: готовность к ручному черновику", panel.review_text.content)
+        link.unlink()
+        redirect = fixture.evidence_dir / "redirect"
+        try:
+            redirect.symlink_to(self.second, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            redirect.write_text("not a directory")
+        self.review_files["manifest"] = str(redirect / outside.name)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("Комплект качества не подтверждён", panel.review_text.content)
+        self.review_files["manifest"] = str(manifest)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_bundle_no_ci_does_not_confirm_required_ci_and_cancel_retains_choice(self):
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True)
+        panel.choose_ci = lambda: False
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("B: требуется перепроверка", panel.review_text.content)
+        self.assertIn("D: готовность к ручному черновику", panel.review_text.content)
+        self.assertIn("Обязательная проверка CI не подтверждена", panel.review_text.content)
+        prior, bundle = panel.result_observation, panel.review_bundle
+        panel.choose_pin = lambda kind: None
+        self.review_action("Комплект подтверждений…")
+        self.assertIs(panel.result_observation, prior)
+        self.assertIs(panel.review_bundle, bundle)
+        panel.check_review()
+        panel.check_review()
+        self.assertEqual(len(self.callbacks), 1)
+        self.drain()
+        panel.refresh_plan()
+        self.assertIsNone(panel.review_bundle)
+        self.assertIsNone(panel.result_observation)
+        self.drain()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_legacy_predecessor_uses_rooted_reader_and_current_failure(self):
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True, reviewed=True)
+        peer = gate.GateLocalTests()
+        peer.setUp()
+        self.addCleanup(peer.doCleanups)
+        peer.fixture(gate.FORBIDDEN)
+        ancestor = peer.task
+        ancestor["id"] = "E"
+        fixture.plan["tasks"].append(ancestor)
+        row = next(r for r in changes.inspect_plan(fixture.plan)["tasks"] if r["id"] == "E")
+        ancestor["result"]["definition_revision"] = row["definition_revision"]
+        for binding in (ancestor["result"], ancestor["review"]):
+            binding["input_revision"] = row["input_revision"]
+        fixture.a["depends_on"] = ["E"]
+        fixture.bind()
+        fixture.a["review"]["decision"] = "reviewed"
+        paths = {}
+        for kind in ("policy", "original", "candidate"):
+            target = fixture.evidence_dir / ("legacy-" + peer.paths[kind].name)
+            target.write_bytes(peer.paths[kind].read_bytes())
+            paths[kind] = str(target)
+        fixture.manifest["tasks"]["E"] = {"label": gate.FILE, **paths}
+        for source in (paths["candidate"], str(peer.paths["candidate"])):
+            with self.subTest(candidate_in_project=source == paths["candidate"]):
+                fixture.manifest["tasks"]["E"]["candidate"] = source
+                fixture.args("readiness")
+                self.review_pins = {key: sha(Path(path).read_bytes()) for key, path in self.review_files.items()}
+                panel.refresh_plan()
+                self.drain()
+                self.review_action("Комплект подтверждений…")
+                with patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("direct legacy read")):
+                    self.review_action("Проверить план и результат")
+                status = "blocked" if source == paths["candidate"] else "incomplete"
+                self.assertEqual(panel.result_observation.eligibility.status, status)
+                self.assertIn("E: " + ("Обязательное правило нарушено" if status == "blocked" else
+                                       "Файлы проверки не подтверждены"), panel.review_text.content)
+                self.assertNotIn(str(peer.paths["candidate"]), panel.review_text.content)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_snapshot_discards_changed_plan_manifest_or_ci_and_no_new_git_on_wrong_root(self):
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True)
+        from project_controller import project_review_view
+
+        real = project_review_view.readiness_view
+        for kind in ("plan", "manifest", "ci"):
+            with self.subTest(kind=kind):
+                fixture.args("readiness")
+                panel.refresh_plan()
+                self.drain()
+                self.review_action("Комплект подтверждений…")
+                selected = Path(self.review_files[kind])
+
+                def replace_document(*args, selected=selected, **kwargs):
+                    result = real(*args, **kwargs)
+                    replacement = selected.with_name("replacement.json")
+                    replacement.write_bytes(selected.read_bytes())
+                    replacement.replace(selected)
+                    return result
+
+                with patch.object(project_review_view, "readiness_view", side_effect=replace_document):
+                    self.review_action("Проверить план и результат")
+                self.assertIsNone(panel.result_observation)
+                self.assertIn("RECHECK", panel.status.get())
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        relocated = fixture.repo.root.with_name(fixture.repo.root.name + "-moved")
+        fixture.repo.root.rename(relocated)
+        try:
+            fixture.repo.root.mkdir()
+            with patch("project_controller.admission.LocalGit", side_effect=AssertionError("unconfirmed root")):
+                self.review_action("Проверить план и результат")
+            self.assertIsNone(panel.result_observation)
+            self.assertIn("RECHECK", panel.status.get())
+        finally:
+            fixture.repo.root.rmdir()
+            relocated.rename(fixture.repo.root)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_review_shares_one_member_observation_for_readiness_selected_and_eligibility(self):
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
+        self.review_action("Комплект подтверждений…")
+        from project_controller import admission
+        with patch.object(admission, "observe_change_set", wraps=admission.observe_change_set) as observed:
+            self.review_action("Проверить план и результат")
+        self.assertEqual(observed.call_count, 1)
+        self.assertEqual(panel.result_observation.result["artifact_sha256"], fixture.a["result"]["artifact_sha256"])
+        self.assertEqual(panel.result_observation.eligibility.status, "blocked")
 
     def ordinary_plan(self):
         files = self.make_task_files()

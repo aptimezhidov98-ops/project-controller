@@ -17,6 +17,7 @@ from .git_change_inventory import (
 )
 from .handoff import looks_sensitive
 from .import_rule import Rule
+from .local_file import EvidenceReader
 from .quality import (
     MAX_SOURCE_BYTES,
     evaluate_observed_import_change,
@@ -61,8 +62,8 @@ class ChangeSetRequest:
             raise ValueError("Invalid change-set requirement.")
         return cls(task["id"], revision, tuple(sorted(task["scope"])), base, policy)
 
-    def rule(self, files: ChangeSetFiles) -> Rule:
-        rule = read_quality_rule(files.policy, self.policy_sha)
+    def rule(self, files: ChangeSetFiles, *, reader: EvidenceReader | None = None) -> Rule:
+        rule = read_quality_rule(files.policy, self.policy_sha, reader=reader)
         if looks_sensitive(rule.id) or looks_sensitive(rule.module):
             raise ValueError("Unsupported policy label.")
         return rule
@@ -124,9 +125,10 @@ def _read_blob(repository: LocalGit, oid: str) -> bytes:
     return data
 
 
-def prepare_change_set(task: dict, row: dict, files: ChangeSetFiles, repository: LocalGit) -> ChangeSetRule:
+def prepare_change_set(task: dict, row: dict, files: ChangeSetFiles, repository: LocalGit, *,
+                       reader: EvidenceReader | None = None) -> ChangeSetRule:
     request = ChangeSetRequest.from_task(task, row, files)
-    rule = request.rule(files)
+    rule = request.rule(files, reader=reader)
     tree = repository.tree(request.base)
     for label in request.scope:
         _read_blob(repository, repository.regular_blob_at(tree, label))
@@ -197,10 +199,11 @@ def _files(request: ChangeSetRequest, declared: ChangeSetFiles, rule: Rule,
     return tuple(results), _identity(inventory, request.scope, verified)
 
 
-def observe_change_set(task: dict, row: dict, files: ChangeSetFiles, repository: LocalGit) -> ChangeSetObservation:
+def observe_change_set(task: dict, row: dict, files: ChangeSetFiles, repository: LocalGit, *,
+                       reader: EvidenceReader | None = None) -> ChangeSetObservation:
     try:
         request = ChangeSetRequest.from_task(task, row, files)
-        rule = request.rule(files)
+        rule = request.rule(files, reader=reader)
         if files.result_commit is None:
             return ChangeSetObservation(None, (), "unverified", "result_not_selected", request.policy_sha, rule.id)
         inventory = LocalChangeSet.read(repository, request.base, files.result_commit)

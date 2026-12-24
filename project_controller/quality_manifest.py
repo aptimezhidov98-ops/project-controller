@@ -5,7 +5,7 @@ from typing import TypedDict, TypeGuard
 
 from .git_change_inventory import exact_oid
 from .json_input import decode_local_json
-from .local_file import read_local_bytes
+from .local_file import EvidenceReader, read_local_bytes
 from .quality_report import is_source_label
 from .source_paths import permitted_source_path
 from .task_plan import MAX_BYTES, MAX_DEPTH, MAX_TASKS, is_task_id
@@ -24,9 +24,10 @@ class CheckFiles(TypedDict):
 _CHECK_FIELDS = {"label", "policy", "original", "candidate"}
 
 
-def read_quality_manifest(path: str, expected: str, project: str) -> dict[str, CheckFiles | None]:
+def read_quality_manifest(path: str, expected: str, project: str, *,
+                          reader: EvidenceReader | None = None) -> dict[str, CheckFiles | None]:
     """Read the exact reviewed manifest shared by local quality checks."""
-    raw = read_local_bytes(path, MAX_BYTES, expected_sha256=expected)
+    raw = (reader or read_local_bytes)(path, MAX_BYTES, expected_sha256=expected)
     return decode_quality_manifest(raw, project)
 
 
@@ -87,8 +88,10 @@ def _change_entry(value: object) -> CheckEntry:
     return ChangeSetFiles(value["policy"], value["result_commit"], tuple(sorted(value["selected_files"])))
 
 
-def read_change_manifest(path: str, expected: str, project: str) -> dict[str, CheckEntry]:
-    document = decode_local_json(read_local_bytes(path, MAX_BYTES, expected_sha256=expected), max_depth=MAX_DEPTH)
+def read_change_manifest(path: str, expected: str, project: str, *,
+                         reader: EvidenceReader | None = None) -> dict[str, CheckEntry]:
+    raw = (reader or read_local_bytes)(path, MAX_BYTES, expected_sha256=expected)
+    document = decode_local_json(raw, max_depth=MAX_DEPTH)
     if (not isinstance(document, dict) or set(document) != {"schema_version", "project", "tasks"}
             or type(document["schema_version"]) is not int or document["schema_version"] != 2
             or document["project"] != project or not isinstance(document["tasks"], dict)

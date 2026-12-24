@@ -6,6 +6,7 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 
+from .local_file import EvidenceReader
 from .quality import (
     QualityError,
     _check_files,
@@ -80,14 +81,14 @@ def scoped_review_verdict(rule_verdict: str, review: str) -> str:
 
 
 def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
-                       evidence: FileGateEvidence) -> tuple[QualityReport, str, str]:
+                       evidence: FileGateEvidence, *, reader: EvidenceReader | None = None) -> tuple[QualityReport, str, str]:
     """Evaluate one scoped file against a task from the same inspected snapshot."""
     _validate_file_args(evidence)
     if (task["id"] != evidence.task or evidence.input_revision != row["input_revision"]
             or not isinstance(task["scope"], list) or evidence.label not in task["scope"]
             or not is_tree_sha(evidence.tree)):
         raise QualityError("File evidence does not match the inspected task.")
-    quality = _check_files(evidence, *_quality_pins(task))
+    quality = _check_files(evidence, *_quality_pins(task), reader=reader)
     review = _review_status(task, row, evidence)
     return quality, review, scoped_review_verdict(quality["verdict"], review)
 
