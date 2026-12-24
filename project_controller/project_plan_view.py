@@ -306,9 +306,13 @@ def _read(project: DirectoryRef, relative: Path, limit: int) -> BoundPlanBytes:
     return BoundPlanBytes(data, stamp)
 
 
-def read_bound_plan(directory: DirectoryRef, path: str) -> BoundPlanBytes:
+def read_bound_file(directory: DirectoryRef, path: str, limit: int) -> BoundPlanBytes:
     """Read one bounded, stamp-verified file through the observed directory."""
-    return _read(directory, selected_project_path(directory, path), MAX_BYTES)
+    return _read(directory, selected_project_path(directory, path), limit)
+
+
+def read_bound_plan(directory: DirectoryRef, path: str) -> BoundPlanBytes:
+    return read_bound_file(directory, path, MAX_BYTES)
 
 
 EvidenceStamps = tuple[tuple[Path, FileStamp], ...]

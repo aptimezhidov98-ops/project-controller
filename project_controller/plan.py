@@ -58,7 +58,9 @@ def _add_result_arguments(parser: _PlanParser, argv: list[str]) -> None:
         parser.add_argument("--accept-result", action="append")
     if any(arg.partition("=")[0] == "--acceptance-preview" for arg in argv):
         parser.add_argument("--acceptance-preview", action="count")
-    for flag in ("--confirm-acceptance", "--output-plan"):
+    if any(arg.partition("=")[0] == "--result-preview" for arg in argv):
+        parser.add_argument("--result-preview", action="count")
+    for flag in ("--record-result", "--result-author", "--confirm-result", "--confirm-acceptance", "--output-plan"):
         if any(arg.partition("=")[0] == flag for arg in argv):
             parser.add_argument(flag, action="append")
 
@@ -99,6 +101,9 @@ def plan_command(argv: list[str]) -> int:
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
     change_repository = _change_request(args, parser)
+    if any(getattr(args, name, None) is not None
+           for name in ("record_result", "result_preview", "confirm_result", "result_author")):
+        return _manual_result_command(args, parser, change_repository)
     if any(getattr(args, name, None) is not None
            for name in ("accept_result", "acceptance_preview", "confirm_acceptance", "output_plan")):
         return _manual_acceptance_command(args, parser, change_repository)
@@ -143,6 +148,46 @@ def _assess_result_command(args: argparse.Namespace, parser: _PlanParser, change
     ci = _ci_request(args, parser, strict=True)
     try:
         report, code = assess_result(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(report))
+    return code
+
+
+def _manual_result_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
+    from .manual_result import ResultRequest, execute_result, preview_result
+
+    tasks, authors = getattr(args, "record_result", None), getattr(args, "result_author", None)
+    preview, confirmations = getattr(args, "result_preview", None), getattr(args, "confirm_result", None)
+    revisions, outputs = getattr(args, "input_revision", None), getattr(args, "output_plan", None)
+    exclusive = ("assess_result", "accept_result", "acceptance_preview", "confirm_acceptance",
+                 "draft_task", "coordination", "before_dispatch", "readiness_report",
+                 "preview_context_file", "context_repository", "reviewed_ci", "reviewed_ci_sha256", "ci_repository")
+    if (change_repository is None or tasks is None or len(tasks) != 1 or not is_task_id(tasks[0])
+            or authors is None or len(authors) != 1 or not is_task_id(authors[0])
+            or revisions is None or len(revisions) != 1 or not is_input_revision(revisions[0])
+            or outputs is None or len(outputs) != 1 or any(getattr(args, name, None) for name in exclusive)):
+        parser.error("record-result requires one task revision, author, repository and destination")
+    confirmation = None
+    if preview == 1:
+        if confirmations is not None:
+            parser.error("result preview cannot confirm or publish")
+    else:
+        if (preview is not None or confirmations is None or len(confirmations) != 1
+                or not is_input_revision(confirmations[0])):
+            parser.error("record-result requires one explicit confirmation pin")
+        confirmation = confirmations[0]
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("record-result requires pinned inputs")
+    request = ResultRequest(args.file[0], tasks[0], revisions[0], *pins, change_repository, authors[0], outputs[0])
+    try:
+        if confirmation is None:
+            report, code = preview_result(request)
+        else:
+            outcome = execute_result(request, confirmation)
+            report, code = outcome.report, outcome.code
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
