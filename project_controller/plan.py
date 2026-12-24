@@ -60,7 +60,10 @@ def _add_result_arguments(parser: _PlanParser, argv: list[str]) -> None:
         parser.add_argument("--acceptance-preview", action="count")
     if any(arg.partition("=")[0] == "--result-preview" for arg in argv):
         parser.add_argument("--result-preview", action="count")
-    for flag in ("--record-result", "--result-author", "--confirm-result", "--confirm-acceptance", "--output-plan"):
+    if any(arg.partition("=")[0] == "--assignment-preview" for arg in argv):
+        parser.add_argument("--assignment-preview", action="count")
+    for flag in ("--record-result", "--result-author", "--confirm-result", "--confirm-acceptance", "--output-plan",
+                 "--declare-assignment", "--assignment-id", "--confirm-assignment"):
         if any(arg.partition("=")[0] == flag for arg in argv):
             parser.add_argument(flag, action="append")
 
@@ -101,6 +104,9 @@ def plan_command(argv: list[str]) -> int:
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
     change_repository = _change_request(args, parser)
+    if any(getattr(args, name, None) is not None
+           for name in ("declare_assignment", "assignment_preview", "confirm_assignment", "assignment_id")):
+        return _manual_assignment_command(args, parser, change_repository)
     if any(getattr(args, name, None) is not None
            for name in ("record_result", "result_preview", "confirm_result", "result_author")):
         return _manual_result_command(args, parser, change_repository)
@@ -148,6 +154,51 @@ def _assess_result_command(args: argparse.Namespace, parser: _PlanParser, change
     ci = _ci_request(args, parser, strict=True)
     try:
         report, code = assess_result(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(_compact_json(report))
+    return code
+
+
+def _manual_assignment_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
+    from .manual_assignment import (
+        AssignmentRequest,
+        execute_assignment,
+        preview_assignment,
+    )
+
+    tasks, assignments = getattr(args, "declare_assignment", None), getattr(args, "assignment_id", None)
+    preview, confirmations = getattr(args, "assignment_preview", None), getattr(args, "confirm_assignment", None)
+    revisions, outputs = getattr(args, "input_revision", None), getattr(args, "output_plan", None)
+    exclusive = ("assess_result", "accept_result", "acceptance_preview", "confirm_acceptance",
+                 "record_result", "result_preview", "confirm_result", "result_author",
+                 "draft_task", "coordination", "before_dispatch", "readiness_report",
+                 "preview_context_file", "context_repository")
+    if (change_repository is None or tasks is None or len(tasks) != 1 or not is_task_id(tasks[0])
+            or assignments is None or len(assignments) != 1 or not is_task_id(assignments[0])
+            or revisions is None or len(revisions) != 1 or not is_input_revision(revisions[0])
+            or outputs is None or len(outputs) != 1 or any(getattr(args, name, None) for name in exclusive)):
+        parser.error("declare-assignment requires one task revision, assignment ID, repository and destination")
+    confirmation = None
+    if preview == 1:
+        if confirmations is not None:
+            parser.error("assignment preview cannot confirm or publish")
+    else:
+        if preview is not None or confirmations is None or len(confirmations) != 1 or not is_input_revision(confirmations[0]):
+            parser.error("declare-assignment requires one explicit confirmation pin")
+        confirmation = confirmations[0]
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("declare-assignment requires pinned inputs")
+    ci = _ci_request(args, parser, strict=True)
+    request = AssignmentRequest(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci, assignments[0], outputs[0])
+    try:
+        if confirmation is None:
+            report, code = preview_assignment(request)
+        else:
+            outcome = execute_assignment(request, confirmation)
+            report, code = outcome.report, outcome.code
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130

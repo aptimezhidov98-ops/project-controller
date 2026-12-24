@@ -5,14 +5,13 @@ import json
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from functools import partial
-from pathlib import Path
 
 from .admission import ReviewedChecks, read_reviewed_checks
 from .change_set_report import empty_result_view, result_view
 from .change_set_result import ChangeSetIdentity
 from .github import GitHubError, validate_repository
 from .handoff import looks_sensitive
-from .local_file import validate_local_path
+from .plan_transition_evidence import PinnedEvidenceReader, absolute_local_path
 from .project_plan_save import (
     PlanCopyPaths,
     PublicationUnconfirmed,
@@ -23,7 +22,6 @@ from .project_plan_view import (
     BoundPlanBytes,
     FileStamp,
     PlanViewError,
-    read_bound_file,
     read_bound_plan,
     require_project_available,
     selected_project_path,
@@ -79,61 +77,6 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _absolute(path: str) -> Path:
-    validate_local_path(path)
-    local = Path(path)
-    if ".." in local.parts or (local.drive and not local.is_absolute()):
-        raise ValueError("Invalid selected local path.")
-    return local.absolute()
-
-
-@dataclass(frozen=True)
-class _PinnedFile:
-    directory: DirectoryBinding
-    path: str
-    limit: int
-    pin: str
-    stamp: FileStamp
-
-
-class _ReceiptReader:
-    """Only the explicitly pinned manifest and selected rule are read."""
-
-    def __init__(self, project: Project | None = None) -> None:
-        self.project = project
-        self.files: dict[str, _PinnedFile] = {}
-
-    def __call__(self, path: str, limit: int, *, expected_sha256: str | None = None) -> bytes:
-        if self.project is not None:
-            relative = selected_project_path(self.project, path)
-            if not permitted_manifest_path(relative.as_posix()):
-                raise ValueError("Unconfirmed evidence path.")
-        absolute = _absolute(path)
-        if expected_sha256 is None or not is_input_revision(expected_sha256) or not permitted_manifest_path(absolute.name):
-            raise ValueError("Unconfirmed evidence path or pin.")
-        directory = bind_local_directory(str(absolute.parent))
-        observed = read_bound_file(self.project or directory, str(absolute), limit)
-        if self.project is not None:
-            require_project_available(directory)
-        pin = _PinnedFile(directory, str(absolute), limit, expected_sha256, observed.stamp)
-        if observed.digest != expected_sha256 or self.files.setdefault(pin.path, pin) != pin:
-            raise ValueError("Receipt evidence changed.")
-        return observed.data
-
-    def snapshot(self) -> tuple[_PinnedFile, ...]:
-        return tuple(self.files[key] for key in sorted(self.files))
-
-    def confirm(self) -> None:
-        for record in self.snapshot():
-            if self.project is not None:
-                require_project_available(record.directory)
-            current = read_bound_file(self.project or record.directory, record.path, record.limit)
-            if self.project is not None:
-                require_project_available(record.directory)
-            if current.stamp != record.stamp or current.digest != record.pin:
-                raise ValueError("Receipt evidence changed.")
-
-
 def _selected(checks: ReviewedChecks, request: ResultRequest) -> bool:
     task = checks.tasks.get(request.task)
     row = checks.rows.get(request.task)
@@ -179,7 +122,7 @@ def _prospective(document: dict, checks: ReviewedChecks, request: ResultRequest,
 
 
 def _token(request: ResultRequest, paths: PlanCopyPaths, source: BoundPlanBytes,
-           reader: _ReceiptReader, repository: DirectoryBinding, identity: ChangeSetIdentity,
+           reader: PinnedEvidenceReader, repository: DirectoryBinding, identity: ChangeSetIdentity,
            data: bytes) -> str:
     # Not a signature or evidence of authorship: only bind the exact observation.
     values = ["manual-change-result-v1", asdict(paths), asdict(source.stamp), source.digest,
@@ -219,11 +162,11 @@ def _prepare(request: ResultRequest, *, absent: bool,
         source = _source(request, paths, io)
         document = decode_snapshot(source.data)
         plan = inspect_plan(document)
-        repository = bind_local_directory(str(_absolute(request.repository)))
+        repository = bind_local_directory(str(absolute_local_path(request.repository)))
         if io is not None and (repository.path, repository.device, repository.inode) != (
                 io.project.path, io.project.device, io.project.inode):
             raise ValueError("Workspace repository changed.")
-        reader = _ReceiptReader(io.project if io is not None else None)
+        reader = PinnedEvidenceReader(io.project if io is not None else None)
         checks = read_reviewed_checks(document, plan, request.manifest, request.manifest_pin,
                                       change_repository=repository.path, reader=reader,
                                       root_check=partial(require_project_available, io.project if io is not None else repository))
