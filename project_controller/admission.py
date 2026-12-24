@@ -3,7 +3,13 @@
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
-from .ci_admission import CIProof, ReviewedCI, read_reviewed_ci, requires_ci
+from .ci_admission import (
+    CIDocumentIssue,
+    CIProof,
+    ReviewedCI,
+    read_reviewed_ci,
+    requires_ci,
+)
 from .gate import FileGateEvidence, evaluate_file_gate
 from .json_input import decode_local_json
 from .local_file import read_local_bytes
@@ -19,7 +25,11 @@ class Finding(TypedDict):
     reason: str
 
 
-class Admission(TypedDict):
+class _AdmissionDiagnostics(TypedDict, total=False):
+    ci_document_issue: CIDocumentIssue
+
+
+class Admission(_AdmissionDiagnostics):
     status: Status
     findings: list[Finding]
 
@@ -147,6 +157,7 @@ class ReviewedChecks:
     rows: dict[str, dict]
     checks: dict[str, CheckFiles | None]
     ci: ReviewedCI | None
+    ci_document_issue: CIDocumentIssue | None = None
     _seen: dict[tuple[str, bool], MemberCheck] = field(default_factory=dict, init=False, repr=False)
 
     def _inspect(self, current: str, *, prework: bool) -> MemberCheck:
@@ -184,7 +195,10 @@ class ReviewedChecks:
             summary = "stop"
         elif findings:
             summary = "recheck"
-        return {"status": summary, "findings": findings}, deferred
+        admission: Admission = {"status": summary, "findings": findings}
+        if self.ci_document_issue is not None:
+            admission["ci_document_issue"] = self.ci_document_issue
+        return admission, deferred
 
 
 def read_reviewed_checks(document: dict, plan_report: dict, manifest: str, manifest_pin: str,
@@ -194,7 +208,8 @@ def read_reviewed_checks(document: dict, plan_report: dict, manifest: str, manif
     if checks.keys() - tasks.keys():
         raise ValueError("Unbound quality manifest entries.")
     rows = {row["id"]: row for row in plan_report["tasks"]}
-    return ReviewedChecks(tasks, rows, checks, read_reviewed_ci(ci_proof, document["project"]))
+    ci, issue = read_reviewed_ci(ci_proof, document["project"], set(tasks))
+    return ReviewedChecks(tasks, rows, checks, ci, issue)
 
 
 def evaluate_strict_inputs(document: dict, plan_report: dict, task_id: str, manifest: str, manifest_pin: str,

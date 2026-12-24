@@ -5,7 +5,7 @@ from functools import partial
 from typing import Literal, TypedDict
 
 from .admission import ReviewedChecks, read_reviewed_checks, relevant_tasks
-from .ci_admission import CIProof
+from .ci_admission import CIDocumentIssue, CIProof
 from .handoff import looks_sensitive
 from .strict_draft import strict_manual_draft
 from .task_plan import PlanRow, coordination_advice, inspect_plan, read_snapshot
@@ -27,7 +27,11 @@ class ReadinessRow(TypedDict):
     reason: str
 
 
-class ReadinessReport(TypedDict):
+class _ReadinessDiagnostics(TypedDict, total=False):
+    ci_document_issue: CIDocumentIssue
+
+
+class ReadinessReport(_ReadinessDiagnostics):
     schema_version: int
     kind: str
     status: str
@@ -59,8 +63,7 @@ def _summarize_result(view: ReadinessRow, draft: dict) -> None:
         view["reason"] = draft["reason"]
 
 
-def _observe_rows(document: dict, plan: dict, checks: ReviewedChecks | None,
-                  common_issue: str | None) -> tuple[list[ReadinessRow], int]:
+def _observe_rows(document: dict, plan: dict, checks: ReviewedChecks | None) -> tuple[list[ReadinessRow], int]:
     rows: list[ReadinessRow] = []
     used = 0
     for row in plan["tasks"]:  # inspect_plan already guarantees stable ID order.
@@ -69,9 +72,9 @@ def _observe_rows(document: dict, plan: dict, checks: ReviewedChecks | None,
         rows.append(view)
         if advice["action"] != "prepare":
             continue
-        if checks is None or common_issue is not None:
+        if checks is None:
             view["preparation"] = "not_evaluated"
-            view["reason"] = common_issue or "quality_manifest_unconfirmed"
+            view["reason"] = "quality_manifest_unconfirmed"
             continue
         cost = len(relevant_tasks(row["id"], checks.tasks))
         if used + cost > MAX_MEMBER_VISITS:
@@ -110,8 +113,11 @@ def observe_plan_readiness(path: str, manifest: str, manifest_pin: str, plan_pin
         checks: ReviewedChecks | None = read_reviewed_checks(document, plan, manifest, manifest_pin, ci_proof)
     except (OSError, ValueError):
         checks, issue = None, "quality_manifest_unconfirmed"
-    if ci_proof is not None and checks is not None:
-        if checks.ci is None or checks.ci.tasks.keys() - checks.tasks.keys():
-            issue = "reviewed_ci_unconfirmed"
-    rows, visits = _observe_rows(document, plan, checks, issue)
-    return _report(rows, visits, issue)
+    ci_issue = checks.ci_document_issue if checks is not None else None
+    if ci_issue is not None:
+        issue = "reviewed_ci_unconfirmed"
+    rows, visits = _observe_rows(document, plan, checks)
+    report = _report(rows, visits, issue)
+    if ci_issue is not None:
+        report["ci_document_issue"] = ci_issue
+    return report
