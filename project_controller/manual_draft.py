@@ -53,18 +53,24 @@ def prepare_manual_draft(document: dict[str, Any], plan_report: dict[str, Any], 
     if row["stage"] != "ready" or {"assignment_id", "result", "review"} & task.keys():
         report["reason"] = "plan_state_unverified"
         return report
+    draft, reason = project_manual_payload(document, task, row["input_revision"])
+    report["reason"] = reason
+    if draft is not None:
+        report["status"] = "prepared"
+        report["draft"] = draft
+    return report
+
+
+def project_manual_payload(document: dict[str, Any], task: dict[str, Any],
+                           revision: str | None) -> tuple[ManualDraftPayload | None, str]:
+    """Project bounded text only; the caller must establish the admissible transition."""
     copy_text = (task["goal"], *task["criteria"], *task["scope"], *task["constraints"])
     if not all(text.isprintable() for text in copy_text):
-        report["reason"] = "unsafe_copy_content"
-        return report
+        return None, "unsafe_copy_content"
 
     draft: ManualDraftPayload = {"project": document["project"], "id": task["id"], "role": task["role"],
                                  "goal": task["goal"], "criteria": task["criteria"], "scope": task["scope"],
-                                 "constraints": task["constraints"], "input_revision": row["input_revision"]}
+                                 "constraints": task["constraints"], "input_revision": revision}
     if len(compact_json(draft).encode("utf-8")) > DRAFT_MAX_BYTES:
-        report["reason"] = "draft_too_large"
-        return report
-    report["status"] = "prepared"
-    report["reason"] = "local_plan_for_manual_copy"
-    report["draft"] = draft
-    return report
+        return None, "draft_too_large"
+    return draft, "local_plan_for_manual_copy"

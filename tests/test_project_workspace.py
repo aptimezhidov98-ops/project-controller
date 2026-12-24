@@ -826,12 +826,12 @@ class WorkspaceViewTests(unittest.TestCase):
             manifest.write_bytes(raw(fixture.manifest))
             self.review_pins["manifest"] = sha(manifest.read_bytes())
             self.review_action("Комплект подтверждений…")
-            from project_controller import manual_result
-            read = manual_result.read_bound_file
+            from project_controller import plan_transition_evidence
+            read = plan_transition_evidence.read_bound_file
             def permitted(directory, path, limit, read=read):
                 self.assertNotEqual(path, str(external))
                 return read(directory, path, limit)
-            with patch.object(manual_result, "read_bound_file", side_effect=permitted):
+            with patch.object(plan_transition_evidence, "read_bound_file", side_effect=permitted):
                 self.review_action("Подготовить запись результата…")
             self.assertTrue(panel.receipt_preview is None or panel.receipt_preview.confirmation is None)
             self.assertFalse(output.exists())
