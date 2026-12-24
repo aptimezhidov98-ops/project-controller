@@ -647,6 +647,245 @@ class WorkspaceViewTests(unittest.TestCase):
         buttons[name]()
         self.drain()
 
+    def manifest_fixture(self):
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
+        # A separate required task must remain missing rather than become a null declaration.
+        fixture.plan["tasks"].append(changes.task("E"))
+        fixture.plan["tasks"][-1]["inputs"] = {"quality_policy": sha(raw(changes.POLICY))}
+        source = Path(self.review_files["plan"])
+        source.write_bytes(raw(fixture.plan))
+        self.review_pins["plan"] = sha(source.read_bytes())
+        panel.refresh_plan()
+        self.drain()
+        self.review_files["policy"] = str(fixture.policy)
+        output = fixture.repo.root / "quality-generated.json"
+        panel.choose_manifest_commit = Mock(return_value=fixture.result)
+        panel.choose_manifest_files = Mock(side_effect=lambda files: tuple(files))
+        panel.choose_manifest_output = Mock(return_value=str(output))
+        panel.confirm_manifest_choice = Mock(return_value=False)
+        return fixture, panel, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_preview_save_and_independent_import(self):
+        from project_controller.quality_manifest import (
+            ChangeSetFiles,
+            read_change_manifest,
+        )
+        fixture, panel, output = self.manifest_fixture()
+        original = panel.observation
+        before = {path: path.read_bytes() for path in fixture.evidence_dir.iterdir()}
+        head = fixture.repo.git("rev-parse", "HEAD")
+        panel.choose_manifest_files.side_effect = None
+        panel.choose_manifest_files.return_value = tuple(changes.FILES[:2])
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNotNone(panel.manifest_preview)
+        text = panel.review_text.content
+        for expected in ("A", fixture.base, fixture.result, changes.FILES[2], "E", "не выбран", "не независимый"):
+            self.assertIn(expected, text)
+        self.assertFalse(output.exists())
+        self.review_action("Сохранить комплект качества")
+        self.assertFalse(output.exists())
+        panel.confirm_manifest_choice.return_value = True
+        self.review_action("Сохранить комплект качества")
+        self.assertTrue(output.exists())
+        data = output.read_bytes()
+        manifest = read_change_manifest(str(output), sha(data), fixture.plan["project"])
+        self.assertEqual(manifest, {"A": ChangeSetFiles(str(fixture.policy), fixture.result, tuple(changes.FILES[:2])),
+                                   "B": None, "C": None, "D": None})
+        self.assertIn(sha(data), panel.status.get())
+        self.assertIsNone(panel.review_bundle)
+        self.assertEqual(panel.observation, original)
+        self.assertEqual(before, {path: path.read_bytes() for path in fixture.evidence_dir.iterdir()})
+        self.assertEqual(head, fixture.repo.git("rev-parse", "HEAD"))
+        self.window.clipboard_append.assert_not_called()
+        # Explicitly import using separately supplied fixture pins. Creating bytes is not importing.
+        self.review_files["manifest"] = str(output)
+        self.review_pins["manifest"] = sha(data)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        observed = panel.result_observation
+        self.assertEqual([item["verdict"] for item in observed.result["files"]], ["clear", "rejected", "unverified"])
+        self.assertEqual(observed.result["ci"]["status"], "stop")
+        self.assertEqual(observed.eligibility.status, "blocked")
+        self.assertFalse(panel._can_preview())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_explicit_default_and_prework_selection(self):
+        from project_controller.quality_manifest import (
+            ChangeSetFiles,
+            read_change_manifest,
+        )
+        fixture, panel, output = self.manifest_fixture()
+        panel.choose_manifest_commit.return_value = ""
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNotNone(panel.manifest_preview)
+        self.assertIn("не выбран", panel.review_text.content)
+        panel.confirm_manifest_choice.return_value = True
+        self.review_action("Сохранить комплект качества")
+        manifest = read_change_manifest(str(output), sha(output.read_bytes()), fixture.plan["project"])
+        self.assertEqual(manifest["A"], ChangeSetFiles(str(fixture.policy), None, tuple(changes.FILES)))
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_invalid_selection_and_cancel_never_write(self):
+        fixture, panel, output = self.manifest_fixture()
+        for candidate in (None, "HEAD", fixture.result[:8], "0"*40, fixture.repo.git("rev-parse", "HEAD^{tree}")):
+            with self.subTest(candidate=candidate):
+                panel.choose_manifest_commit.return_value = candidate
+                self.review_action("Подготовить комплект качества…")
+                self.assertIsNone(panel.manifest_preview)
+                self.assertFalse(output.exists())
+        panel.choose_manifest_commit.return_value = fixture.result
+        for files in (None, (changes.FILES[0], changes.FILES[0]), ("other.py",), ("../beta.py",)):
+            with self.subTest(files=files):
+                panel.choose_manifest_files.side_effect = None
+                panel.choose_manifest_files.return_value = files
+                self.review_action("Подготовить комплект качества…")
+                self.assertIsNone(panel.manifest_preview)
+                self.assertFalse(output.exists())
+        panel.choose_manifest_files.return_value = tuple(changes.FILES)
+        panel.choose_manifest_output.return_value = ""
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNone(panel.manifest_preview)
+        panel.choose_manifest_output.return_value = str(output)
+        fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_stale_sources_and_no_clobber(self):
+        from project_controller import project_plan_save
+        fixture, panel, output = self.manifest_fixture()
+        panel.confirm_manifest_choice.return_value = True
+        for selected in (Path(self.review_files["plan"]), fixture.policy):
+            with self.subTest(selected=selected.name):
+                self.review_action("Подготовить комплект качества…")
+                self.assertIsNotNone(panel.manifest_preview)
+                replacement = selected.with_name("replacement.json")
+                replacement.write_bytes(selected.read_bytes())
+                replacement.replace(selected)
+                self.review_action("Сохранить комплект качества")
+                self.assertFalse(output.exists())
+                self.assertIsNone(panel.manifest_preview)
+                panel.refresh_plan()
+                self.drain()
+        self.review_action("Подготовить комплект качества…")
+        output.write_bytes(b"untouched")
+        self.review_action("Сохранить комплект качества")
+        self.assertEqual(output.read_bytes(), b"untouched")
+        output.unlink()
+        self.review_action("Подготовить комплект качества…")
+        write = project_plan_save._write_bytes
+
+        def stage(fd, data):
+            write(fd, data)
+            fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+
+        with patch.object(project_plan_save, "_write_bytes", side_effect=stage):
+            self.review_action("Сохранить комплект качества")
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_stale_picker_and_late_result(self):
+        fixture, panel, output = self.manifest_fixture()
+        project = panel.project
+        panel.choose_manifest_commit.side_effect = lambda: (panel.bind_project(None), fixture.result)[1]
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+        panel.bind_project(project)
+        # Restore the same project and select the source afresh.
+        panel.choose_plan()
+        self.drain()
+        panel.choose_manifest_commit.side_effect = None
+        panel.choose_manifest_commit.return_value = fixture.result
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        buttons["Подготовить комплект качества…"]()
+        panel.bind_project(None)
+        self.drain()
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_rejects_external_policy_unsupported_scope_and_root(self):
+        from dataclasses import replace
+
+        from project_controller.project_manifest_authoring import (
+            prepare_manifest_selection,
+        )
+        fixture, panel, output = self.manifest_fixture()
+        self.review_action("Подготовить комплект качества…")
+        selection = panel.manifest_preview.selection
+        external = self.second / "policy.json"
+        external.write_bytes(fixture.policy.read_bytes())
+        self.review_files["policy"] = str(external)
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNone(panel.manifest_preview)
+        # Repointing the policy path inside the project to the same external bytes must not help.
+        link = fixture.repo.root / "linked-policy.json"
+        try:
+            link.symlink_to(external)
+        except (OSError, NotImplementedError):
+            pass  # Some Windows environments lack symlink privileges; external path tested above.
+        else:
+            self.review_files["policy"] = str(link)
+            self.review_action("Подготовить комплект качества…")
+            self.assertIsNone(panel.manifest_preview)
+        self.review_files["policy"] = str(fixture.policy)
+        panel.choose_manifest_output.return_value = str(self.second / "quality.json")
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse((self.second / "quality.json").exists())
+        registered = self.store.add_project(str(self.second))
+        with self.assertRaises((OSError, ValueError)):
+            prepare_manifest_selection(replace(selection, project=registered, output=str(self.second / "quality.json")))
+        panel.choose_manifest_output.return_value = str(output)
+        fixture.a["scope"] = [changes.FILES[0], "../other.py"]
+        Path(self.review_files["plan"]).write_bytes(raw(fixture.plan))
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_concurrent_publish_and_uncertain_reopen(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from project_controller import project_manifest_authoring
+        from project_controller.project_plan_save import PublicationUnconfirmed
+        fixture, panel, output = self.manifest_fixture()
+        self.review_action("Подготовить комплект качества…")
+        preview = panel.manifest_preview
+        self.assertIsNotNone(preview)
+
+        def publish():
+            try:
+                return project_manifest_authoring.save_manifest_selection(preview).digest
+            except (OSError, ValueError):
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: publish(), range(2)))
+        self.assertCountEqual(outcomes, [preview.digest, None])
+        self.assertEqual(output.read_bytes(), preview.data)
+        output.unlink()
+        self.review_action("Подготовить комплект качества…")
+        preview = panel.manifest_preview
+        read = project_manifest_authoring.read_bound_plan
+
+        def replaced(project, path):
+            replacement = output.with_name("replacement.json")
+            replacement.write_bytes(output.read_bytes())
+            replacement.replace(output)
+            return read(project, path)
+
+        with (patch.object(project_manifest_authoring, "read_bound_plan", side_effect=replaced),
+              self.assertRaises(PublicationUnconfirmed)):
+            project_manifest_authoring.save_manifest_selection(preview)
+        self.assertEqual(output.read_bytes(), preview.data)
+        self.assertIsNone(panel.review_bundle)
+
     def select_comparison_fixture(self, change=None):
         from project_controller.task_plan import inspect_plan
 

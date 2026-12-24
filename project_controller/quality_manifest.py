@@ -91,6 +91,11 @@ def _change_entry(value: object) -> CheckEntry:
 def read_change_manifest(path: str, expected: str, project: str, *,
                          reader: EvidenceReader | None = None) -> dict[str, CheckEntry]:
     raw = (reader or read_local_bytes)(path, MAX_BYTES, expected_sha256=expected)
+    return decode_change_manifest(raw, project)
+
+
+def decode_change_manifest(raw: bytes, project: str) -> dict[str, CheckEntry]:
+    """Validate a previously bounded v2 manifest before publication or use."""
     document = decode_local_json(raw, max_depth=MAX_DEPTH)
     if (not isinstance(document, dict) or set(document) != {"schema_version", "project", "tasks"}
             or type(document["schema_version"]) is not int or document["schema_version"] != 2
