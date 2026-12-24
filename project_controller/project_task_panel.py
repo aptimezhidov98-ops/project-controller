@@ -9,10 +9,18 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from .ci_admission import CIProof
 from .plan_authoring import PlanDraft, copy_plan
+from .project_manifest_authoring import (
+    ManifestPreview,
+    ManifestSelection,
+    manifest_preview_text,
+    prepare_manifest_selection,
+    save_manifest_selection,
+)
 from .project_plan_compare import PlanComparison, compare_saved_plans
 from .project_plan_editor import PlanEditor
 from .project_plan_save import save_plan
 from .project_plan_view import (
+    BoundPlanBytes,
     DraftObservation,
     PlanObservation,
     QualityObservation,
@@ -35,6 +43,7 @@ from .project_review_view import (
     review_text,
 )
 from .project_strict_draft import StrictDraftObservation, prepare_strict_observed_draft
+from .quality_manifest import valid_labels
 from .workspace_store import Project
 
 if TYPE_CHECKING:
@@ -121,6 +130,8 @@ class ProjectTaskPanel:
         self.result_observation: ResultPanelObservation | None = None
         self.plan_comparison: PlanComparison | None = None
         self._comparison_error = ""
+        self._manifest_preview: ManifestPreview | None = None
+        self._manifest_generation = -1
         self.acceptance_preview: AcceptancePreview | None = None
         self._acceptance_dialog_open = False
         self.choose_acceptance_output = self._pick_acceptance_output
@@ -242,6 +253,8 @@ class ProjectTaskPanel:
         self.review_details = ttk.Button(controls, text="Показать точные отпечатки", command=self.toggle_review_details)
         self.acceptance_prepare = ttk.Button(controls, text="Подготовить приёмку…", command=self.prepare_acceptance)
         self.acceptance_confirm = ttk.Button(controls, text="Подтвердить и открыть копию", command=self.confirm_acceptance)
+        self.manifest_prepare = ttk.Button(controls, text="Подготовить комплект качества…", command=self.prepare_manifest)
+        self.manifest_save = ttk.Button(controls, text="Сохранить комплект качества", command=self.save_manifest)
         self.compare_button = ttk.Button(controls, text="Сравнить с сохранённым планом…", command=self.compare_saved_plan)
         self.clear_comparison_button = ttk.Button(controls, text="Скрыть сравнение", command=self.clear_comparison)
         area = ttk.Frame(frame)
@@ -259,7 +272,8 @@ class ProjectTaskPanel:
 
     def _layout_review_controls(self, *, wide: bool) -> None:
         pairs = ((self.review_choose, self.review_check), (self.review_reset, self.review_details),
-                 (self.acceptance_prepare, self.acceptance_confirm), (self.compare_button, self.clear_comparison_button))
+                 (self.manifest_prepare, self.manifest_save), (self.acceptance_prepare, self.acceptance_confirm),
+                 (self.compare_button, self.clear_comparison_button))
         for index, pair in enumerate(pairs):
             for column, button in enumerate(pair):
                 row = index if wide else 2 * index + column
@@ -268,6 +282,7 @@ class ProjectTaskPanel:
     def _resize_review_controls(self, event) -> None:
         width = max(self.review_choose.winfo_reqwidth() + self.review_check.winfo_reqwidth(),
                     self.review_reset.winfo_reqwidth() + self.review_details.winfo_reqwidth(),
+                    self.manifest_prepare.winfo_reqwidth() + self.manifest_save.winfo_reqwidth(),
                     self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth(),
                     self.compare_button.winfo_reqwidth() + self.clear_comparison_button.winfo_reqwidth())
         self._layout_review_controls(wide=event.width >= width + 16)
@@ -487,6 +502,158 @@ class ProjectTaskPanel:
             self._render()
         self.changed()
 
+    def choose_manifest_commit(self) -> str | None:
+        from tkinter import simpledialog
+
+        return simpledialog.askstring("Коммит результата",
+                                      "Вставьте полный 40-символьный Git ID результата. "
+                                      "Пустая строка — результат ещё не выбран. HEAD и имена веток не используются.",
+                                      parent=self.root)
+
+    def choose_manifest_files(self, files: tuple[str, ...]) -> tuple[str, ...] | None:
+        from tkinter import simpledialog
+
+        default = " ".join(str(i) for i in range(1, len(files) + 1))
+        listing = "\n".join(f"{i}. {label}" for i, label in enumerate(files, 1))
+        answer = simpledialog.askstring("Файлы для проверки", listing +
+                                       "\nУкажите номера через пробел (по умолчанию все). "
+                                       "Удалённые номера останутся непроверенными.",
+                                       initialvalue=default, parent=self.root)
+        if answer is None:
+            return None
+        numbers = answer.split()
+        allowed = {str(i): label for i, label in enumerate(files, 1)}
+        if any(number not in allowed for number in numbers):
+            self.status.set("RECHECK: Номера файлов не подтверждены.")
+            return None
+        return tuple(allowed[number] for number in numbers)
+
+    def choose_manifest_output(self) -> str:
+        from tkinter import filedialog
+
+        if self.project is None:
+            return ""
+        value = filedialog.asksaveasfilename(parent=self.root, initialdir=self.project.path,
+                                            initialfile="quality-manifest.json", defaultextension=".json",
+                                            filetypes=(("JSON", "*.json"),),
+                                            title="Выберите новое имя комплекта качества в папке проекта")
+        return value if isinstance(value, str) else ""
+
+    def confirm_manifest_choice(self, preview: ManifestPreview) -> bool:
+        from tkinter import messagebox
+
+        return messagebox.askyesno("Сохранить новый комплект качества",
+                                   manifest_preview_text(preview) + "\nЗаписать новый файл без перезаписи?",
+                                   parent=self.root)
+
+    def _manifest_matches(self, token: int, selection: ManifestSelection) -> bool:
+        return (self._same_comparison(token, selection.project, selection.plan)
+                and self.task_id == selection.task_id)
+
+    @property
+    def manifest_preview(self) -> ManifestPreview | None:
+        preview = self._manifest_preview
+        if preview is None or not self._manifest_matches(self._manifest_generation, preview.selection):
+            return None
+        return preview
+
+    def _can_prepare_manifest(self) -> bool:
+        task = self._selected()
+        return (self._ready and self.editor is None and not self._acceptance_dialog_open and
+                self.project is not None and task is not None and task.change_set and task.input_revision is not None
+                and valid_labels(list(task.scope), minimum=2))
+
+    def _manifest_choice(self, token: int, project: Project, plan: PlanObservation,
+                         task: TaskObservation) -> ManifestSelection | None:
+        policy = self._choose("policy", token, project)
+        if not policy:
+            return None
+        commit = self.choose_manifest_commit()
+        if commit is None or not self._same_comparison(token, project, plan) or not self._ready:
+            return None
+        files = self.choose_manifest_files(tuple(sorted(task.scope)))
+        if files is None or not self._same_comparison(token, project, plan) or not self._ready:
+            return None
+        output = self.choose_manifest_output()
+        if not output:
+            return None
+        return ManifestSelection(project, plan, task.id, policy, commit or None, files, output)
+
+    def prepare_manifest(self) -> None:
+        project, plan, task = self.project, self.observation, self._selected()
+        if project is None or plan is None or task is None or not self._can_prepare_manifest():
+            return
+        self._generation += 1
+        token = self._generation
+        self._manifest_preview = None
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            selection = self._manifest_choice(token, project, plan, task)
+        except Exception:  # noqa: BLE001 - picker failure never supplies a selection.
+            selection = None
+            self.status.set("Не удалось выбрать данные комплекта.")
+        finally:
+            self._acceptance_dialog_open = False
+            self._render()
+        if selection is None or not self._ready or not self._manifest_matches(token, selection):
+            return
+        self.status.set("Проверяю выбранные входы для нового комплекта, без оценки качества…")
+        self.start(partial(prepare_manifest_selection, selection), partial(self._manifest_prepared, token),
+                   failure=partial(self._manifest_failed, token))
+
+    def _manifest_prepared(self, token: int, preview: ManifestPreview) -> None:
+        if self._manifest_matches(token, preview.selection):
+            self._manifest_preview = preview
+            self._manifest_generation = token
+            self.status.set("Предварительный комплект подготовлен; файл ещё не записан.")
+            self._render()
+            self.review_text.see("end")
+        self.changed()
+
+    def save_manifest(self) -> None:
+        preview = self.manifest_preview
+        if preview is None or not self._can_prepare_manifest():
+            return
+        token = self._generation
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            confirmed = self.confirm_manifest_choice(preview)
+        except Exception:  # noqa: BLE001 - dialog failure never supplies a confirmation.
+            confirmed = False
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if (confirmed is not True or not self._ready or preview is not self.manifest_preview
+                or not self._manifest_matches(token, preview.selection)):
+            return
+        self._generation += 1
+        token = self._generation
+        self._manifest_preview = None
+        self.status.set("Повторно сверяю данные и сохраняю новый файл…")
+        self._render()
+        self.start(partial(save_manifest_selection, preview), partial(self._manifest_saved, token, preview),
+                   failure=partial(self._manifest_failed, token))
+
+    def _manifest_saved(self, token: int, preview: ManifestPreview, result: BoundPlanBytes) -> None:
+        if self._manifest_matches(token, preview.selection):
+            if result.digest != preview.digest:
+                self._manifest_failed(token, "")
+                return
+            self.status.set("Новый комплект записан. Наблюдаемый SHA-256 (не независимый пин): " +
+                            result.digest + ". Не подключён.")
+            self._render()
+        self.changed()
+
+    def _manifest_failed(self, token: int, _message: str) -> None:
+        if token == self._generation:
+            self._manifest_preview = None
+            self.status.set("RECHECK: Комплект не подтверждён. Проверьте выбранное имя и исходные данные; "
+                            "при сохранении файл мог быть создан. Не повторяйте запись наугад.")
+            self._render()
+        self.changed()
+
     def _same_comparison(self, token: int, project: Project, plan: PlanObservation) -> bool:
         return (token == self._generation and self.project == project and self.observation == plan
                 and self.editor is None)
@@ -554,6 +721,8 @@ class ProjectTaskPanel:
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
                     "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик». "
                     "Сравнить два сохранённых плана можно отдельно, без комплекта подтверждений.")
+        if self.manifest_preview is not None:
+            text += "\n\n" + manifest_preview_text(self.manifest_preview)
         if self.acceptance_preview is not None:
             text += "\n\n" + acceptance_preview_text(self.acceptance_preview)
         if self.plan_comparison is not None:
@@ -612,6 +781,7 @@ class ProjectTaskPanel:
         self._render()
 
     def _clear_observation(self) -> None:
+        self._manifest_preview = None
         self.observation = self.quality = self.draft = None
         self.strict_draft = None
         self.review_bundle = self.result_observation = None
@@ -635,6 +805,7 @@ class ProjectTaskPanel:
         return path
 
     def _open_editor(self, project: Project, draft: PlanDraft, source: PlanObservation | None) -> None:
+        self._manifest_preview = None
         self.acceptance_preview = None
         self.strict_draft = None
         self._render()
@@ -994,6 +1165,8 @@ class ProjectTaskPanel:
         self.review_choose.configure(state="normal" if enabled and self.observation is not None else "disabled")
         self.review_check.configure(state="normal" if enabled and self.review_bundle is not None and task is not None else "disabled")
         self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
+        self.manifest_prepare.configure(state="normal" if self._can_prepare_manifest() else "disabled")
+        self.manifest_save.configure(state="normal" if self._can_prepare_manifest() and self.manifest_preview is not None else "disabled")
         self.acceptance_prepare.configure(state="normal" if self._can_preview() else "disabled")
         self.acceptance_confirm.configure(state="normal" if self._can_confirm() else "disabled")
         comparison_enabled = enabled and self.observation is not None and not self._acceptance_dialog_open
