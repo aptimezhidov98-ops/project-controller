@@ -101,7 +101,7 @@ def _report(rows: list[ReadinessRow], visits: int, issue: str | None) -> Readine
 
 
 def observe_plan_readiness(path: str, manifest: str, manifest_pin: str, plan_pin: str,
-                           *, ci_proof: CIProof | None = None) -> ReadinessReport:
+                           *, ci_proof: CIProof | None = None, change_repository: str | None = None) -> ReadinessReport:
     """Observe a pinned snapshot, not queue ownership, permission, or a runnable handoff."""
     try:
         document = read_snapshot(path, expected_sha256=plan_pin)
@@ -110,7 +110,7 @@ def observe_plan_readiness(path: str, manifest: str, manifest_pin: str, plan_pin
         return _report([], 0, "reviewed_plan_unconfirmed")
     issue = None
     try:
-        checks: ReviewedChecks | None = read_reviewed_checks(document, plan, manifest, manifest_pin, ci_proof)
+        checks: ReviewedChecks | None = read_reviewed_checks(document, plan, manifest, manifest_pin, ci_proof, change_repository=change_repository)
     except (OSError, ValueError):
         checks, issue = None, "quality_manifest_unconfirmed"
     ci_issue = checks.ci_document_issue if checks is not None else None

@@ -1,0 +1,322 @@
+"""One task owns the exact changed scope, one result and one current review."""
+
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import test_diff_coverage as git_fixture
+import test_gate_local as gate
+from test_plan_local import run_cli, task
+from test_quality_python import POLICY, raw, sha
+
+from project_controller.git_change_inventory import LocalGit
+from project_controller.task_plan import inspect_plan
+
+MODE = "python_regular_change_set_v1"
+FILES = ["pkg/alpha.py", "pkg/beta.py", "pkg/gamma.py"]
+REPO = "example/demo"
+CI_POLICY = sha(raw(["tests"]))
+
+
+@unittest.skipUnless(git_fixture.GIT, "Git is required for exact local change evidence")
+class ChangeSetResultTests(unittest.TestCase):
+    def setUp(self):
+        repo = git_fixture.DiffCoverageTests()
+        repo.setUp()
+        self.addCleanup(repo.doCleanups)
+        self.repo = repo
+        for label in FILES:
+            repo.put(label, gate.ORIGINAL)
+        self.base = repo.commit()
+        evidence = tempfile.TemporaryDirectory()
+        self.addCleanup(evidence.cleanup)
+        self.evidence_dir = Path(evidence.name)
+        self.policy = self.evidence_dir / "policy.json"
+        self.policy.write_bytes(raw(POLICY))
+        self.a = task("A")
+        self.a.update(scope=FILES[:], assignment_id="job-A", inputs={
+            "quality_mode": MODE, "quality_base_commit": self.base, "quality_policy": sha(raw(POLICY)),
+            "ci_repository": REPO, "ci_branch": "main", "ci_policy": CI_POLICY,
+        })
+        self.plan = {"schema_version": 1, "project": "demo", "tasks": [
+            self.a, task("B", "A"), task("C", "B"), task("D")
+        ]}
+        self.entry = {"kind": MODE, "policy": str(self.policy), "result_commit": None, "selected_files": FILES[:]}
+        self.manifest = {"schema_version": 2, "project": "demo", "tasks": {
+            "A": self.entry, "B": None, "C": None, "D": None
+        }}
+        self.ci = None
+        self.result = None
+
+    def change(self, sources):
+        for label, content in zip(FILES, sources):
+            self.repo.put(label, content)
+        self.result = self.repo.commit()
+        self.entry["result_commit"] = self.result
+        return self.result
+
+    def bind(self, *, verdict="success", reviewer="reviewer"):
+        # Independent oracle: reconstruct the canonical tuple from actual Git plumbing.
+        tree = self.repo.git("rev-parse", self.result + "^{tree}")
+        base_tree = self.repo.git("rev-parse", self.base + "^{tree}")
+        entries = [[label, "modified", "100644", "100644",
+                    self.repo.git("rev-parse", self.base + ":" + label),
+                    self.repo.git("rev-parse", self.result + ":" + label)] for label in FILES]
+        digest = hashlib.sha256(json.dumps(["pc-change-set-v1", self.base, self.result, base_tree, tree, entries],
+                                           ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+        row = next(r for r in inspect_plan(self.plan)["tasks"] if r["id"] == "A")
+        bind = {"artifact_sha256": digest, "tree": tree, "input_revision": row["input_revision"],
+                "assignment_id": self.a["assignment_id"]}
+        self.a["result"] = {**bind, "definition_revision": row["definition_revision"], "author": "builder",
+                            "reference": f"https://github.com/{REPO}/commit/{self.result}"}
+        self.a["review"] = {**bind, "reviewer": reviewer, "decision": "accepted"}
+        self.ci = {"schema_version": 1, "project": "demo", "tasks": {"A": {
+            **bind, "repository": REPO, "branch": "main", "commit": self.result,
+            "policy": CI_POLICY, "checks": {"tests": verdict}
+        }}}
+        return digest
+
+    def args(self, mode="assess", name="A", *, legacy=False):
+        root = self.evidence_dir
+        plan = raw(self.plan)
+        manifest = raw(self.manifest)
+        for file, data in (("plan.json", plan), ("manifest.json", manifest)):
+            (root / file).write_bytes(data)
+        flags = ("plan", "--file", root / "plan.json", "--reviewed-plan-sha256", sha(plan),
+                 "--required-quality", root / "manifest.json", "--required-quality-sha256", sha(manifest))
+        if not legacy:
+            flags += ("--change-repository", self.repo.root)
+        if self.ci is not None:
+            data = raw(self.ci)
+            (root / "ci.json").write_bytes(data)
+            flags += ("--reviewed-ci", root / "ci.json", "--reviewed-ci-sha256", sha(data), "--ci-repository", self.repo.root)
+        if mode == "readiness":
+            return (*flags, "--readiness-report")
+        row = next(r for r in inspect_plan(self.plan)["tasks"] if r["id"] == name)
+        selected = ("--assess-result",) if mode == "assess" else ("--draft-task",)
+        return (*flags, *selected, name, "--input-revision", row["input_revision"] or "0"*64,
+                *(("--before-dispatch",) if mode == "draft" else ()))
+
+    def report(self, mode="assess", name="A", *, code=None, legacy=False):
+        rc, out, err = run_cli(*self.args(mode, name, legacy=legacy))
+        self.assertEqual(err, "")
+        if code is not None:
+            self.assertEqual(rc, code)
+        result = json.loads(out)
+        self.assertEqual(result["authorization"], "not_evaluated")
+        self.assertNotIn(str(self.repo.root), out)
+        self.assertNotIn(str(self.evidence_dir), out)
+        return result
+
+    def test_existing_single_file_composition_cannot_assign_three_files_to_one_task(self):
+        result = self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
+        # Explicit old manifest with null is incomplete for the multi-file task.
+        root = self.evidence_dir
+        plan, manifest = raw(self.plan), raw({"schema_version": 1, "project": "demo", "tasks": {"A": None}})
+        (root / "plan.json").write_bytes(plan)
+        (root / "manifest.json").write_bytes(manifest)
+        run = self.repo.call(self.base, result, "--assess-change", "--reviewed-plan", root / "plan.json",
+                             "--reviewed-plan-sha256", sha(plan), "--required-quality", root / "manifest.json",
+                             "--required-quality-sha256", sha(manifest))
+        self.assertEqual((run.returncode, run.stderr), (4, b""))
+        document = json.loads(run.stdout)
+        self.assertEqual(document["assessment"]["status"], "recheck")
+        self.assertEqual([row["reason"] for row in document["changes"]], ["missing_file_evidence"]*3)
+        self.assertIsNone(document["assessment"]["repair_draft"])
+
+    def test_one_complete_identity_retains_a_violation_missing_file_and_ci_failure(self):
+        self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
+        digest = self.bind(verdict="failure")
+        self.entry["selected_files"] = FILES[:2]
+        result = self.report(code=3)
+        self.assertEqual(result["artifact_sha256"], digest)
+        self.assertEqual(result["verdict"], "blocked")
+        self.assertEqual([r["verdict"] for r in result["files"]], ["clear", "rejected", "unverified"])
+        self.assertEqual(result["ci"]["status"], "stop")
+        self.assertEqual(result["review_status"], "accepted")
+        self.assertEqual(result["repair_draft"]["files"], [{"file": FILES[1], "lines": [1], "omitted": 0}])
+        b = self.report("draft", "B", code=4)
+        self.assertEqual(b["admission"]["status"], "stop")
+        self.assertEqual([f["reason"] for f in b["admission"]["findings"]],
+                         ["mandatory_check_blocked", "mandatory_ci_failed"])
+        self.report("draft", "C", code=4)
+        self.report("draft", "D", code=0)
+        rows = {r["id"]: r for r in self.report("readiness", code=0)["tasks"]}
+        self.assertEqual((rows["B"]["preparation"], rows["D"]["preparation"]), ("stopped", "ready_for_manual_draft"))
+
+    def test_a_repaired_subset_and_an_old_review_never_confirm_whole_scope(self):
+        self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
+        old = self.bind()
+        self.change((gate.CLEAR, b"from pkg.domain import second\n", gate.CLEAR))
+        self.entry["selected_files"] = FILES[:2]
+        report = self.report(code=4)
+        self.assertNotEqual(report["artifact_sha256"], old)
+        self.assertEqual([r["verdict"] for r in report["files"]], ["clear", "clear", "unverified"])
+        self.assertEqual(report["review_status"], "unverified")
+        self.assertEqual(report["ci"]["status"], "recheck")
+        self.report("draft", "B", code=4)
+        self.entry["selected_files"] = FILES[:]
+        self.assertEqual(self.report(code=4)["review_status"], "unverified")
+        self.bind()
+        self.assertEqual(self.report(code=0)["verdict"], "verified_for_scope")
+        self.report("draft", "B", code=0)
+        self.report("draft", "C", code=4)
+        self.assertEqual(self.report("draft", "B", legacy=True, code=4)["admission"]["status"], "recheck")
+
+    def test_before_result_does_not_read_future_commit_or_future_file_bytes(self):
+        self.a.pop("assignment_id")
+        # No result commit chosen; pre-work only reads the base tree and pinned policy.
+        with patch.object(LocalGit, "changes", side_effect=AssertionError("future result read")):
+            result = self.report("draft", "A", code=0)
+        self.assertEqual(result["draft"]["quality_after_result"]["files"], FILES)
+        self.assertEqual(result["draft"]["quality_after_result"]["base_commit"], self.base)
+        self.assertIsNone(self.report(code=4)["artifact_sha256"])
+
+
+    def test_exact_commit_and_review_binding_are_not_replaced_by_same_tree_or_old_pins(self):
+        self.change((gate.CLEAR, gate.CLEAR, gate.CLEAR))
+        old = self.bind()
+        tree = self.a["result"]["tree"]
+        alternate = self.repo.git("commit-tree", tree, "-p", self.result, "-m", "different commit")
+        self.assertNotEqual(alternate, self.result)
+        self.entry["result_commit"] = alternate
+        report = self.report(code=4)
+        self.assertNotEqual(report["artifact_sha256"], old)
+        self.assertEqual((report["tree"], report["review_status"], report["ci"]["status"]), (tree, "unverified", "recheck"))
+        self.entry["result_commit"] = self.result
+        for field in ("artifact_sha256", "input_revision", "assignment_id", "tree"):
+            with self.subTest(field=field):
+                previous = dict(self.a["review"])
+                self.a["review"][field] = ("different" if field == "assignment_id" else "0" * len(previous[field]))
+                self.report(code=4)
+                self.a["review"] = previous
+        self.a["review"]["reviewer"] = self.a["result"]["author"]
+        self.report(code=4)
+        self.a["review"]["reviewer"] = "reviewer"
+        self.report(code=0)
+        # Replacing policy bytes cannot substitute a different rule.
+        self.policy.write_bytes(raw({**POLICY, "rule": {**POLICY["rule"], "module": "pkg.other"}}))
+        self.report(code=4)
+
+    def test_bad_scope_manifest_or_unknown_mode_fails_closed_before_git_lookup(self):
+        self.change((gate.CLEAR, gate.CLEAR, gate.CLEAR))
+        self.bind()
+        scope, entry = self.a["scope"][:], dict(self.entry)
+        for changed in ([], [FILES[0]], [FILES[0], FILES[0]], [FILES[0], FILES[0].upper()],
+                        [FILES[0], "../other.py"], [FILES[0], "secrets/test_private.py"],
+                        [f"pkg/file_{n}.py" for n in range(9)]):
+            with self.subTest(scope=changed):
+                self.a["scope"] = changed
+                with patch.object(LocalGit, "changes", side_effect=AssertionError("invalid scope")):
+                    self.assertIsNone(self.report(code=4)["artifact_sha256"])
+        self.a["scope"] = scope
+        for invalid in ({**entry, "selected_files": [FILES[0], FILES[0]]},
+                        {**entry, "selected_files": ["pkg/unselected.py"]},
+                        {**entry, "result_commit": "HEAD"}, {**entry, "kind": "unknown"},
+                        {k: v for k, v in entry.items() if k != "selected_files"}):
+            self.manifest["tasks"]["A"] = invalid
+            with patch.object(LocalGit, "changes", side_effect=AssertionError("invalid manifest")):
+                self.assertIsNone(self.report(code=4)["artifact_sha256"])
+        self.manifest["tasks"]["A"] = entry
+        self.a["inputs"]["quality_original"] = sha(gate.ORIGINAL)
+        with patch.object(LocalGit, "changes", side_effect=AssertionError("legacy conflict")):
+            self.report(code=4)
+
+    def test_inventory_mismatch_and_unsupported_change_never_allow_full_scope(self):
+        self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
+        self.bind()
+        # A separate new path is not a selected member and must never be shown/read.
+        self.repo.put("pkg/PRIVATE_extra.py", b"default = 1\n")
+        self.result = self.repo.commit()
+        self.entry["result_commit"] = self.result
+        checked = LocalGit.regular_blob_at
+        def regular(repo, tree, path, **kwargs):
+            self.assertIn(path, FILES)
+            return checked(repo, tree, path, **kwargs)
+        with patch.object(LocalGit, "regular_blob_at", autospec=True, side_effect=regular):
+            result = self.report(code=3)
+        self.assertIsNone(result["artifact_sha256"])
+        self.assertNotIn("PRIVATE_extra", json.dumps(result))
+        self.assertIsNone(result["repair_draft"])
+        self.assertEqual(result["ci"]["status"], "recheck")
+
+        # A selected file that is deleted or becomes a symlink is not a supported modification.
+        (self.repo.root / FILES[2]).unlink()
+        deleted = self.repo.commit()
+        self.entry["result_commit"] = deleted
+        self.assertEqual(self.report(code=3)["files"][2]["verdict"], "unverified")
+        self.repo.put(FILES[2], b"alpha.py")
+        self.repo.git("add", FILES[2])
+        oid = self.repo.git("hash-object", FILES[2])
+        self.repo.git("update-index", "--cacheinfo", f"120000,{oid},{FILES[2]}")
+        self.repo.git("commit", "--no-gpg-sign", "-qm", "type change")
+        self.entry["result_commit"] = self.repo.git("rev-parse", "HEAD")
+        self.assertEqual(self.report(code=3)["files"][2]["verdict"], "unverified")
+
+    def test_byte_caps_corrupt_blob_and_missing_selection_leave_the_whole_review_unverified(self):
+        self.change((gate.CLEAR, gate.CLEAR, b"#" + b"x"*65536))
+        self.bind()
+        result = self.report(code=4)
+        self.assertEqual(result["files"][2]["verdict"], "unverified")
+        self.assertIsNotNone(result["artifact_sha256"])  # Identity is not proof of readable content.
+        self.entry["selected_files"] = []
+        with patch.object(LocalGit, "blob", side_effect=AssertionError("nothing selected")):
+            report = self.report(code=4)
+        self.assertEqual([x["reason"] for x in report["files"]], ["not_selected"]*3)
+        self.entry["selected_files"] = FILES[:]
+        with patch.object(LocalGit, "blob", return_value=b"other bytes"):
+            self.assertEqual([x["verdict"] for x in self.report(code=4)["files"]], ["unverified"]*3)
+
+    def test_working_tree_and_manifest_order_do_not_substitute_evidence_or_modify_files(self):
+        self.change((gate.CLEAR, gate.CLEAR, gate.CLEAR))
+        self.bind()
+        original = self.report(code=0)
+        self.entry["selected_files"].reverse()
+        self.manifest["tasks"] = dict(reversed(list(self.manifest["tasks"].items())))
+        self.repo.put(FILES[0], gate.FORBIDDEN)
+        before = self.repo.git("status", "--porcelain")
+        actual = self.report(code=0)
+        self.assertEqual(actual, original)
+        self.assertEqual(self.repo.git("status", "--porcelain"), before)
+        options = self.args()
+        state = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.evidence_dir.iterdir()}
+        self.assertEqual(run_cli(*options), run_cli(*options))
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.evidence_dir.iterdir()}, state)
+        for extra in (("--change-repository", self.repo.root), ("--assess-result", "A"),
+                      ("--draft-task", "B"), ("--readiness-report",), ("--before-dispatch",)):
+            with patch.object(LocalGit, "__init__", side_effect=AssertionError("invalid CLI")):
+                self.assertEqual(run_cli(*options, *extra)[0], 2)
+
+    def test_pre_review_observation_and_mixed_manifest_keep_one_shared_observation(self):
+        self.change((gate.CLEAR, gate.CLEAR, gate.CLEAR))
+        observed = self.report(code=4)
+        self.assertIsNotNone(observed["artifact_sha256"])
+        self.assertEqual(observed["review_status"], "unverified")
+        self.bind()
+        # A separate, ordinary legacy check stays in the same manifest without redefining A.
+        legacy = gate.GateLocalTests()
+        legacy.setUp()
+        self.addCleanup(legacy.doCleanups)
+        legacy.fixture(gate.CLEAR)
+        peer = legacy.task
+        peer["id"] = "E"
+        self.plan["tasks"].append(peer)
+        row = next(r for r in inspect_plan(self.plan)["tasks"] if r["id"] == "E")
+        peer["result"]["definition_revision"] = row["definition_revision"]
+        for binding in (peer["result"], peer["review"]):
+            binding["input_revision"] = row["input_revision"]
+        self.manifest["tasks"]["E"] = {"label": gate.FILE, **{key: str(legacy.paths[key])
+                                      for key in ("policy", "original", "candidate")}}
+        self.plan["tasks"][1]["depends_on"].append("E")
+        self.plan["tasks"].append(task("F", "A"))
+        self.manifest["tasks"]["F"] = None
+        from project_controller.git_change_inventory import LocalChangeSet
+        with patch.object(LocalChangeSet, "read", wraps=LocalChangeSet.read) as observe:
+            rows = {r["id"]: r for r in self.report("readiness", code=0)["tasks"]}
+        self.assertEqual(observe.call_count, 1)
+        self.assertEqual((rows["B"]["preparation"], rows["F"]["preparation"]),
+                         ("ready_for_manual_draft", "ready_for_manual_draft"))
+        self.report("draft", "B", code=0)
