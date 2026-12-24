@@ -1055,7 +1055,112 @@ class WorkspaceViewTests(unittest.TestCase):
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_strict_workspace_draft_after_explicit_acceptance_includes_all_deferred_requirements(self):
-        fixture, panel, output = self.acceptance_fixture()
+        # One continuous project, not independent favorable snapshots from
+        # different fixtures. Every revision below is a real local Git commit.
+        fixture, panel, output = self.acceptance_fixture(verdict="failure", selected=changes.FILES[:2], clear=False)
+        guards = []
+        for symbol in ("project_controller.claim._change_claim", "project_controller.budget_ledger.reserve_locally",
+                       "project_controller.dispatch.dispatch_command"):
+            guard = patch(symbol, side_effect=AssertionError("unexpected execution or reservation"))
+            guards.append(guard.start())
+            self.addCleanup(guard.stop)
+
+        def cli_result(task_panel, name, *, draft=False, extra=()):
+            bundle = task_panel.review_bundle
+            revision = next(task.input_revision for task in bundle.plan.tasks if task.id == name)
+            flags = ("plan", "--file", Path(bundle.project.path) / bundle.plan.relative_path,
+                     "--reviewed-plan-sha256", bundle.plan_pin, "--required-quality", bundle.manifest,
+                     "--required-quality-sha256", bundle.manifest_pin, "--change-repository", bundle.project.path,
+                     "--reviewed-ci", bundle.ci.path, "--reviewed-ci-sha256", bundle.ci.pin, "--ci-repository", bundle.project.path,
+                     "--input-revision", revision)
+            mode = ("--draft-task", name, "--before-dispatch") if draft else ("--assess-result", name)
+            code, stdout, stderr = changes.run_cli(*flags, *mode, *extra)
+            self.assertEqual(stderr, "")
+            return code, json.loads(stdout)
+
+        def denied(name):
+            self._select_task_for_draft(panel, name)
+            self.review_action("Подготовить черновик")
+            self.assertIsNone(panel.strict_draft.text)
+            self.review_action("Копировать черновик")
+
+        def evidence_bytes():
+            return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in fixture.evidence_dir.iterdir()
+                    if p.is_file() and p != output}
+
+        initial = panel.result_observation
+        code, result = cli_result(panel, "A")
+        self.assertEqual(code, 3)
+        self.assertEqual(initial.result, result)
+        self.assertEqual([item["verdict"] for item in result["files"]], ["clear", "rejected", "unverified"])
+        self.assertEqual(result["repair_draft"]["files"], [{"file": changes.FILES[1], "lines": [1], "omitted": 0}])
+        self.assertIn("строки: 1", panel.review_text.content)
+        self.assertIn("не выбран", panel.review_text.content)
+        self.assertIn("Обязательное правило нарушено", panel.review_text.content)
+        self.assertIn("Обязательная проверка CI завершилась ошибкой", panel.review_text.content)
+        baseline = evidence_bytes()
+        initial_worktree = fixture.repo.git("status", "--porcelain")
+        self.review_action("Проверить план и результат")
+        self.assertEqual(panel.result_observation, initial)
+        self.assertEqual(evidence_bytes(), baseline)
+        self.assertEqual(fixture.repo.git("status", "--porcelain"), initial_worktree)
+        self.assertFalse(output.exists())
+        denied("B")
+        self.assertIn("A: Обязательное правило нарушено", panel.draft_text.content)
+        self.assertIn("A: Обязательная проверка CI завершилась ошибкой", panel.draft_text.content)
+        denied("C")
+        self._select_task_for_draft(panel, "D")
+        self.review_action("Подготовить черновик")
+        self.assertEqual(json.loads(panel.draft_text.content)["id"], "D")
+        self.window.clipboard_append.assert_not_called()
+
+        # Repair beta. Gamma remains unselected, and the previous reviewed
+        # result and failed CI cannot be borrowed by the new commit.
+        fixture.repo.put(changes.FILES[1], gate.CLEAR)
+        fixture.repo.git("add", changes.FILES[1])
+        fixture.repo.git("commit", "--no-gpg-sign", "-qm", "repair beta")
+        fixture.result = fixture.entry["result_commit"] = fixture.repo.git("rev-parse", "HEAD")
+        self._reload_review_inputs(fixture, panel)
+        code, repaired = cli_result(panel, "A")
+        self.assertEqual((code, repaired["review_status"], repaired["ci"]["status"]), (4, "unverified", "recheck"))
+        self.assertEqual(panel.result_observation.result, repaired)
+        self.assertEqual([item["verdict"] for item in repaired["files"]], ["clear", "clear", "unverified"])
+        self.assertIsNone(panel.result_observation.result["repair_draft"])
+        self.assertEqual(panel.result_observation.eligibility.status, "incomplete")
+        self.review_action("Подготовить приёмку…")
+        self.assertFalse(output.exists())
+        panel.choose_acceptance_output.assert_not_called()
+
+        # The task cannot enlarge its own scope by changing the policy.
+        # First reject changed policy bytes at the pinned local path; then
+        # still reject the extra tracked policy when the trusted bytes return.
+        trusted = fixture.policy.read_bytes()
+        policy = json.loads(trusted)
+        policy["rule"]["module"] = "pkg.other"
+        fixture.policy.write_bytes(raw(policy))
+        relative_policy = fixture.policy.relative_to(fixture.repo.root).as_posix()
+        fixture.repo.git("add", relative_policy)
+        fixture.repo.git("commit", "--no-gpg-sign", "-qm", "extra policy outside scope")
+        fixture.result = fixture.entry["result_commit"] = fixture.repo.git("rev-parse", "HEAD")
+        self._reload_review_inputs(fixture, panel)
+        self.assertEqual(panel.result_observation.result["reason"], "inputs_unconfirmed")
+        self.assertIsNone(panel.result_observation.result["artifact_sha256"])
+        fixture.policy.write_bytes(trusted)
+        self._reload_review_inputs(fixture, panel)
+        self.assertEqual(panel.result_observation.result["reason"], "scope_or_identity_unconfirmed")
+        self.assertIsNone(panel.result_observation.result["artifact_sha256"])
+        self.review_action("Подготовить приёмку…")
+        self.assertFalse(output.exists())
+        fixture.repo.git("rm", "--cached", relative_policy)
+        fixture.repo.git("commit", "--no-gpg-sign", "-qm", "restore exact task scope")
+        fixture.result = fixture.entry["result_commit"] = fixture.repo.git("rev-parse", "HEAD")
+        self.assertEqual(fixture.repo.git("diff", "--name-only", fixture.base, fixture.result).splitlines(), changes.FILES)
+
+        # Fresh independently declared review and CI over the whole current
+        # aggregate. This is still only review, not acceptance.
+        fixture.entry["selected_files"] = changes.FILES[:]
+        fixture.bind()
+        fixture.a["review"]["decision"] = "reviewed"
         b = fixture.plan["tasks"][1]
         b["scope"] = changes.FILES[:2]
         b["criteria"] = ["Проверить все изменения"]
@@ -1066,21 +1171,48 @@ class WorkspaceViewTests(unittest.TestCase):
         fixture.manifest["tasks"]["B"] = {"kind": changes.MODE, "policy": str(fixture.policy),
                                           "result_commit": None, "selected_files": []}
         self._reload_review_inputs(fixture, panel)
-        self._select_task_for_draft(panel, "B")
-        self.review_action("Подготовить черновик")
-        self.assertIsNone(panel.strict_draft.text)
+        self.assertEqual(panel.result_observation.eligibility.status, "eligible")
+        denied("B")
         self.assertIn("Зависимость ещё не принята", panel.draft_text.content)
-        self.review_action("Копировать черновик")
-        self.window.clipboard_append.assert_not_called()
-        self._select_task_for_draft(panel, "D")
-        self.review_action("Подготовить черновик")
-        self.assertEqual(json.loads(panel.draft_text.content)["id"], "D")
         self._select_task_for_draft(panel, "A")
         self.review_action("Проверить план и результат")
         self.review_action("Подготовить приёмку…")
-        panel.confirm_acceptance_choice.return_value = True
+        self.assertIsNotNone(panel.acceptance_preview.confirmation)
+        code, preview = cli_result(panel, "A", extra=("--acceptance-preview", "--output-plan", output))
+        self.assertEqual(code, 0)
+        self.assertEqual(panel.acceptance_preview.report, preview)
+        self.assertFalse(output.exists())
+        self.review_action("Подтвердить и открыть копию")  # explicit No
+        self.assertFalse(output.exists())
+        self.assertIsNotNone(panel.acceptance_preview.confirmation)
+        # Lose a pin's file between preview and confirmation. A previously
+        # eligible preview is not an entitlement to publish.
+        ci = Path(self.review_files["ci"])
+        moved = ci.with_name("temporarily-moved.json")
+        ci.rename(moved)
+        try:
+            panel.confirm_acceptance_choice.return_value = True
+            self.review_action("Подтвердить и открыть копию")
+            self.assertIsNone(panel.acceptance_preview)
+            self.assertFalse(output.exists())
+        finally:
+            moved.rename(ci)
+
+        self._reload_review_inputs(fixture, panel)
+        before = evidence_bytes()
+        self.review_action("Подготовить приёмку…")
         self.review_action("Подтвердить и открыть копию")
         self.assertTrue(output.exists())
+        expected = json.loads(Path(self.review_files["plan"]).read_bytes())
+        expected["tasks"][0]["review"]["decision"] = "accepted"
+        self.assertEqual(json.loads(output.read_bytes()), expected)
+        self.assertEqual(evidence_bytes(), before)
+        self.assertEqual(panel.observation.digest, sha(output.read_bytes()))
+        self.assertEqual(panel.review_bundle.plan_pin_origin, "locally_generated")
+        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
+
+        # User explicitly prepares B and copies only after fresh strict
+        # checks. Verify the entire deferred payload against the CLI.
         self._select_task_for_draft(panel, "B")
         self.review_action("Показать точные отпечатки")
         self.assertIn("SHA-256 локально созданной копии", panel.review_text.content)
@@ -1102,22 +1234,69 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertEqual(payload["quality_after_result"]["files"], b["scope"])
         self.assertEqual(payload["quality_after_result"]["base_commit"], fixture.result)
         self.assertEqual(payload["quality_after_result"]["policy_sha256"], sha(fixture.policy.read_bytes()))
-        bundle = panel.review_bundle
-        code, stdout, stderr = changes.run_cli("plan", "--file", output, "--reviewed-plan-sha256", bundle.plan_pin,
-                                                "--required-quality", bundle.manifest, "--required-quality-sha256", bundle.manifest_pin,
-                                                "--change-repository", bundle.project.path, "--reviewed-ci", bundle.ci.path,
-                                                "--reviewed-ci-sha256", bundle.ci.pin, "--ci-repository", bundle.project.path,
-                                                "--draft-task", "B", "--input-revision", task_revision, "--before-dispatch")
-        self.assertEqual((code, stderr), (0, ""))
-        self.assertEqual(payload, json.loads(stdout)["draft"])
+        code, report = cli_result(panel, "B", draft=True)
+        self.assertEqual((code, payload), (0, report["draft"]))
         self.assertEqual(panel.strict_draft.text_sha256, sha(text.encode("utf-8")))
         self.window.clipboard_append.assert_called_once_with(text)
         self.assertIsNone(panel.draft)
-        self._select_task_for_draft(panel, "C")
-        self.review_action("Подготовить черновик")
-        self.assertIsNone(panel.strict_draft.text)
-        self.review_action("Копировать черновик")
+        denied("C")
         self.window.clipboard_append.assert_called_once_with(text)
+
+        # Restart the application against its actual SQLite store and
+        # explicitly reselect the saved, independently pinned copy.
+        published = output.read_bytes()
+        project_id = self.view.project.id
+        self.review_files["plan"] = str(output)
+        self.review_pins["plan"] = sha(published)
+        self.view, self.widgets, self.window = self.build()
+        self.drain()
+        self.view.project_tree.selection_set(project_id)
+        self.view.project_selected()
+        self.drain()
+        panel = self.view.tasks
+        self.assertIsNone(panel.review_bundle)
+        self.assertIsNone(panel.strict_draft)
+        panel.choose_pin = lambda kind: self.review_pins[kind]
+        panel.choose_ci = lambda: True
+        self.review_action("Выбрать план…")
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "B")
+        self.review_action("Подготовить черновик")
+        self.assertEqual(panel.strict_draft.text, text)
+        self.window.clipboard_append.assert_not_called()
+
+        # An unrelated working-tree edit does not alter the pinned accepted
+        # commit; a new declared result with a recurrent violation must not
+        # reuse the previous review/CI or the prepared/copyable draft.
+        fixture.repo.put(changes.FILES[2], gate.FORBIDDEN)
+        self.review_action("Подготовить черновик")
+        self.assertEqual(panel.strict_draft.text, text)
+        fixture.repo.git("add", changes.FILES[2])
+        fixture.repo.git("commit", "--no-gpg-sign", "-qm", "recurrent import")
+        fixture.entry["result_commit"] = fixture.repo.git("rev-parse", "HEAD")
+        manifest = Path(self.review_files["manifest"])
+        manifest.write_bytes(raw(fixture.manifest))
+        self.review_action("Копировать черновик")
+        self.assertIsNone(panel.strict_draft)
+        self.window.clipboard_append.assert_not_called()
+        self.review_pins["manifest"] = sha(manifest.read_bytes())
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "A")
+        self.review_action("Проверить план и результат")
+        recurrence = panel.result_observation.result
+        self.assertEqual((recurrence["verdict"], recurrence["review_status"], recurrence["ci"]["status"]),
+                         ("blocked", "unverified", "recheck"))
+        self.assertEqual(recurrence["repair_draft"]["files"], [{"file": changes.FILES[2], "lines": [1], "omitted": 0}])
+        denied("B")
+        self.assertIn("A: Обязательное правило нарушено", panel.draft_text.content)
+        self._select_task_for_draft(panel, "D")
+        self.review_action("Подготовить черновик")
+        self.assertEqual(json.loads(panel.strict_draft.text)["id"], "D")
+        self.window.clipboard_append.assert_not_called()
+        self.assertEqual(output.read_bytes(), published)
+        self.assertEqual(self.store.conversations(project_id).items, ())
+        for guard in guards:
+            guard.assert_not_called()
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_strict_workspace_draft_retains_both_mandatory_failures_and_independent_task(self):
