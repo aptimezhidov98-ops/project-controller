@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from .ci_admission import CIProof
 from .plan_authoring import PlanDraft, copy_plan
+from .project_plan_compare import PlanComparison, compare_saved_plans
 from .project_plan_editor import PlanEditor
 from .project_plan_save import save_plan
 from .project_plan_view import (
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 _TITLES = {
     "plan": "Выберите существующий план Project Controller (JSON v1)",
+    "comparison": "Выберите отдельный сохранённый план для сравнения (JSON v1)",
     "policy": "Выберите закреплённый файл политики (JSON v1)",
     "original": "Выберите закреплённый исходный файл Python",
     "candidate": "Выберите проверяемый файл Python из области задачи",
@@ -117,6 +119,8 @@ class ProjectTaskPanel:
         self.choose_ci = self._ask_ci
         self.review_bundle: ReviewBundle | None = None
         self.result_observation: ResultPanelObservation | None = None
+        self.plan_comparison: PlanComparison | None = None
+        self._comparison_error = ""
         self.acceptance_preview: AcceptancePreview | None = None
         self._acceptance_dialog_open = False
         self.choose_acceptance_output = self._pick_acceptance_output
@@ -238,6 +242,8 @@ class ProjectTaskPanel:
         self.review_details = ttk.Button(controls, text="Показать точные отпечатки", command=self.toggle_review_details)
         self.acceptance_prepare = ttk.Button(controls, text="Подготовить приёмку…", command=self.prepare_acceptance)
         self.acceptance_confirm = ttk.Button(controls, text="Подтвердить и открыть копию", command=self.confirm_acceptance)
+        self.compare_button = ttk.Button(controls, text="Сравнить с сохранённым планом…", command=self.compare_saved_plan)
+        self.clear_comparison_button = ttk.Button(controls, text="Скрыть сравнение", command=self.clear_comparison)
         area = ttk.Frame(frame)
         area.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
         area.columnconfigure(0, weight=1)
@@ -253,7 +259,7 @@ class ProjectTaskPanel:
 
     def _layout_review_controls(self, *, wide: bool) -> None:
         pairs = ((self.review_choose, self.review_check), (self.review_reset, self.review_details),
-                 (self.acceptance_prepare, self.acceptance_confirm))
+                 (self.acceptance_prepare, self.acceptance_confirm), (self.compare_button, self.clear_comparison_button))
         for index, pair in enumerate(pairs):
             for column, button in enumerate(pair):
                 row = index if wide else 2 * index + column
@@ -262,7 +268,8 @@ class ProjectTaskPanel:
     def _resize_review_controls(self, event) -> None:
         width = max(self.review_choose.winfo_reqwidth() + self.review_check.winfo_reqwidth(),
                     self.review_reset.winfo_reqwidth() + self.review_details.winfo_reqwidth(),
-                    self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth())
+                    self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth(),
+                    self.compare_button.winfo_reqwidth() + self.clear_comparison_button.winfo_reqwidth())
         self._layout_review_controls(wide=event.width >= width + 16)
 
     def _ask_pin(self, kind: str) -> str | None:
@@ -480,6 +487,51 @@ class ProjectTaskPanel:
             self._render()
         self.changed()
 
+    def _same_comparison(self, token: int, project: Project, plan: PlanObservation) -> bool:
+        return (token == self._generation and self.project == project and self.observation == plan
+                and self.editor is None)
+
+    def compare_saved_plan(self) -> None:
+        project, plan, generation = self.project, self.observation, self._generation
+        if not self._ready or self._acceptance_dialog_open or project is None or plan is None or self.editor is not None:
+            return
+        path = self._choose("comparison", generation, project)
+        if not path or not self._ready or not self._same_comparison(generation, project, plan):
+            return
+        self._generation += 1
+        token = self._generation
+        self.plan_comparison = None
+        self._comparison_error = ""
+        self.status.set("Сравниваю два сохранённых снимка плана…")
+        self._render()
+        self.start(partial(compare_saved_plans, project, plan, path), partial(self._compared, token, project, plan),
+                   failure=partial(self._comparison_failed, token, project, plan))
+
+    def _compared(self, token: int, project: Project, plan: PlanObservation, value: PlanComparison) -> None:
+        if self._same_comparison(token, project, plan) and value.current == plan:
+            self.plan_comparison = value
+            self.status.set("Сравнение снимков завершено. Свежесть подтверждений не оценивалась.")
+            self._render()
+            self.review_text.see("end")
+        self.changed()
+
+    def _comparison_failed(self, token: int, project: Project, plan: PlanObservation, message: str) -> None:
+        if self._same_comparison(token, project, plan):
+            self.plan_comparison = None
+            self._comparison_error = "Сравнение не подтверждено. " + message
+            self.status.set("RECHECK: " + self._comparison_error)
+            self._render()
+            self.review_text.see("end")
+        self.changed()
+
+    def clear_comparison(self) -> None:
+        if not self._ready or self.editor is not None:
+            return
+        self.plan_comparison = None
+        self._comparison_error = ""
+        self.status.set("Сравнение скрыто; выбранный план не изменён.")
+        self._render()
+
     def toggle_review_details(self) -> None:
         self._review_detailed = not self._review_detailed
         self._render_review()
@@ -500,9 +552,14 @@ class ProjectTaskPanel:
             text = ("Выберите текущий план, затем комплект подтверждений внутри папки проекта. "
                     "Ожидаемые SHA-256 получайте независимо от проверяемых файлов. "
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
-                    "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик».")
+                    "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик». "
+                    "Сравнить два сохранённых плана можно отдельно, без комплекта подтверждений.")
         if self.acceptance_preview is not None:
             text += "\n\n" + acceptance_preview_text(self.acceptance_preview)
+        if self.plan_comparison is not None:
+            text += "\n\n" + self.plan_comparison.text
+        elif self._comparison_error:
+            text += "\n\n" + self._comparison_error
         self.review_details.configure(text="Скрыть точные отпечатки" if self._review_detailed else "Показать точные отпечатки")
         self.review_text.configure(state="normal")
         self.review_text.delete("1.0", "end")
@@ -536,7 +593,7 @@ class ProjectTaskPanel:
     def _pick(self, kind: str, folder: str) -> str:
         from tkinter import filedialog
 
-        filters = [("JSON", "*.json")] if kind in ("plan", "policy", "manifest", "ci") else [("Python", "*.py")]
+        filters = [("JSON", "*.json")] if kind in ("plan", "policy", "manifest", "ci", "comparison") else [("Python", "*.py")]
         value = filedialog.askopenfilename(parent=self.root, initialdir=folder, title=_TITLES[kind],
                                            filetypes=(*filters, ("Все файлы", "*")))
         return value if isinstance(value, str) else ""
@@ -559,6 +616,8 @@ class ProjectTaskPanel:
         self.strict_draft = None
         self.review_bundle = self.result_observation = None
         self.acceptance_preview = None
+        self.plan_comparison = None
+        self._comparison_error = ""
         self.task_id = None
         self.label = ""
         self.scope.set("")
@@ -937,6 +996,10 @@ class ProjectTaskPanel:
         self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
         self.acceptance_prepare.configure(state="normal" if self._can_preview() else "disabled")
         self.acceptance_confirm.configure(state="normal" if self._can_confirm() else "disabled")
+        comparison_enabled = enabled and self.observation is not None and not self._acceptance_dialog_open
+        self.compare_button.configure(state="normal" if comparison_enabled else "disabled")
+        self.clear_comparison_button.configure(state="normal" if comparison_enabled and
+                                              (self.plan_comparison is not None or self._comparison_error) else "disabled")
         can_copy = (ordinary and self.draft is not None and self.draft.text is not None
                     and self._draft_matches(self._generation, self.draft))
         self.copy_draft_button.configure(state="normal" if can_copy or self._can_copy_strict() else "disabled")
