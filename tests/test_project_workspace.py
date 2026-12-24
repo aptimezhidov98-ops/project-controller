@@ -647,6 +647,266 @@ class WorkspaceViewTests(unittest.TestCase):
         buttons[name]()
         self.drain()
 
+    def receipt_fixture(self, *, attach=True):
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
+        expected = deepcopy(fixture.a.pop("result"))
+        fixture.a.pop("review")
+        source = Path(self.review_files["plan"])
+        source.write_bytes(raw(fixture.plan))
+        self.review_pins["plan"] = sha(source.read_bytes())
+        panel.refresh_plan()
+        self.drain()
+        if attach:
+            self.review_action("Комплект подтверждений…")
+        output = source.with_name("received.json")
+        panel.choose_receipt_author = Mock(return_value=expected["author"])
+        panel.choose_receipt_output = Mock(return_value=str(output))
+        panel.confirm_receipt_choice = Mock(return_value=False)
+        return fixture, panel, output, expected
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_explicit_confirmation_produces_only_result_and_preserves_blocks(self):
+        fixture, panel, output, expected = self.receipt_fixture()
+        source = panel.observation
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in fixture.evidence_dir.iterdir()}
+        git = fixture.repo.git("status", "--porcelain")
+        self.review_action("Подготовить запись результата…")
+        preview = panel.receipt_preview
+        self.assertIsNotNone(preview.confirmation)
+        self.assertEqual(preview.report["verdict"], "blocked")
+        self.assertIn("не проверено", panel.review_text.content)
+        self.assertIn("нарушено правило", panel.review_text.content)
+        self.assertIn("не приёмка", panel.review_text.content.lower())
+        req = preview.request
+        rc, out, err = run_cli("plan", "--file", req.path, "--record-result", req.task, "--result-preview",
+                               "--input-revision", req.revision, "--required-quality", req.manifest,
+                               "--required-quality-sha256", req.manifest_pin, "--reviewed-plan-sha256", req.plan_pin,
+                               "--change-repository", req.repository, "--result-author", req.author, "--output-plan", req.output)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(json.loads(out), preview.report)
+        self.review_action("Показать точные отпечатки")
+        self.assertIn(expected["artifact_sha256"], panel.review_text.content)
+        self.assertIn(preview.report["manual_result"]["prospective_sha256"], panel.review_text.content)
+        self.assertFalse(output.exists())
+        self.assertEqual(panel.observation, source)
+        self.review_action("Записать и открыть копию результата")
+        self.assertFalse(output.exists())
+        self.assertIsNone(panel.receipt_preview)
+        panel.confirm_receipt_choice.return_value = True
+        self.review_action("Подготовить запись результата…")
+        self.review_action("Записать и открыть копию результата")
+        plan = deepcopy(fixture.plan)
+        plan["tasks"][0]["result"] = expected
+        self.assertEqual(json.loads(output.read_bytes()), plan)
+        self.assertEqual(panel.observation.digest, sha(output.read_bytes()))
+        self.assertEqual(panel.plan_path, str(output))
+        self.assertEqual(panel.review_bundle.plan_pin_origin, "locally_generated")
+        self.assertEqual(panel.review_bundle.manifest_pin, self.review_pins["manifest"])
+        self.assertEqual(panel.result_observation.result["verdict"], "blocked")
+        self.assertIn("не принят", panel.status.get())
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        self.assertEqual(git, fixture.repo.git("status", "--porcelain"))
+        self.assertFalse(panel._can_preview())
+        for name, copyable in (("B", False), ("C", False), ("D", True)):
+            panel.tree.selection_set(name)
+            panel.task_selected()
+            self.review_action("Подготовить черновик")
+            self.assertEqual(panel.strict_draft.copyable, copyable)
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_requires_existing_current_assignment_and_bundle(self):
+        fixture, panel, output, expected = self.receipt_fixture(attach=False)
+        self.review_action("Подготовить запись результата…")
+        panel.choose_receipt_author.assert_not_called()
+        self.review_action("Комплект подтверждений…")
+        fixture.a.pop("assignment_id")
+        source = Path(self.review_files["plan"])
+        source.write_bytes(raw(fixture.plan))
+        self.review_pins["plan"] = sha(source.read_bytes())
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить запись результата…")
+        self.assertIn("назначен", panel.review_text.content)
+        panel.choose_receipt_author.assert_not_called()
+        fixture.a["assignment_id"] = expected["assignment_id"]
+        fixture.a["result"] = {**expected, "assignment_id": "old-job"}
+        source.write_bytes(raw(fixture.plan))
+        self.review_pins["plan"] = sha(source.read_bytes())
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить запись результата…")
+        panel.choose_receipt_author.assert_not_called()
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_restart_cancellation_and_pickers_never_reuse_old_success(self):
+        _, panel, output, _ = self.receipt_fixture()
+        for picker, cancelled in (("choose_receipt_author", None), ("choose_receipt_author", ""),
+                                  ("choose_receipt_output", "")):
+            with self.subTest(picker=picker, cancelled=cancelled):
+                self.review_action("Подготовить запись результата…")
+                self.assertIsNotNone(panel.receipt_preview.confirmation)
+                with patch.object(panel, picker, return_value=cancelled):
+                    self.review_action("Подготовить запись результата…")
+                self.assertIsNone(panel.receipt_preview)
+                self.assertIn("не записан", panel.status.get())
+                self.assertNotIn("Предпросмотр записи результата", panel.review_text.content)
+                panel.receipt_confirm.configure.assert_called_with(state="disabled")
+                self.review_action("Записать и открыть копию результата")
+                self.assertFalse(output.exists())
+        panel.confirm_receipt_choice.assert_not_called()
+        self.review_action("Подготовить запись результата…")
+        panel.choose_receipt_output.side_effect = OSError("picker failed")
+        self.review_action("Подготовить запись результата…")
+        self.assertIsNone(panel.receipt_preview)
+        self.assertIn("Не удалось", panel.status.get())
+        panel.choose_receipt_output.side_effect = None
+        self.review_action("Подготовить запись результата…")
+        panel.confirm_receipt_choice.side_effect = OSError("dialog failed")
+        self.review_action("Записать и открыть копию результата")
+        self.assertIsNone(panel.receipt_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_rechecks_file_identity_and_no_clobber_before_publish(self):
+        from project_controller import project_plan_save
+        fixture, panel, output, _ = self.receipt_fixture()
+        panel.confirm_receipt_choice.return_value = True
+        for path in (Path(self.review_files["plan"]), Path(self.review_files["manifest"]), fixture.policy):
+            with self.subTest(path=path.name):
+                self.review_action("Подготовить запись результата…")
+                self.assertIsNotNone(panel.receipt_preview.confirmation)
+                replacement = path.with_name("replacement.json")
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+                self.review_action("Записать и открыть копию результата")
+                self.assertFalse(output.exists())
+                self.assertIsNone(panel.receipt_preview)
+                self.assertEqual(panel.plan_path, self.review_files["plan"])
+                panel.refresh_plan()
+                self.drain()
+                self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить запись результата…")
+        output.write_bytes(b"untouched")
+        self.review_action("Записать и открыть копию результата")
+        self.assertEqual(output.read_bytes(), b"untouched")
+        output.unlink()
+        self.review_action("Подготовить запись результата…")
+        write = project_plan_save._write_bytes
+
+        def stage(fd, data):
+            write(fd, data)
+            fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+
+        with patch.object(project_plan_save, "_write_bytes", side_effect=stage):
+            self.review_action("Записать и открыть копию результата")
+        self.assertFalse(output.exists())
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_root_boundary_and_explicit_author_change(self):
+        from dataclasses import replace
+
+        from project_controller.project_result_receipt import confirm_selected_receipt
+        fixture, panel, output, _ = self.receipt_fixture()
+        self.review_action("Подготовить запись результата…")
+        preview = panel.receipt_preview
+        with self.assertRaises((OSError, ValueError)):
+            confirm_selected_receipt(replace(preview, author="other-author"))
+        self.assertFalse(output.exists())
+        external = self.second / "policy.json"
+        external.write_bytes(fixture.policy.read_bytes())
+        previous = fixture.entry["policy"]
+        for invalid in (str(external), "evidence/policy.json"):
+            fixture.entry["policy"] = invalid
+            manifest = Path(self.review_files["manifest"])
+            manifest.write_bytes(raw(fixture.manifest))
+            self.review_pins["manifest"] = sha(manifest.read_bytes())
+            self.review_action("Комплект подтверждений…")
+            from project_controller import manual_result
+            read = manual_result.read_bound_file
+            def permitted(directory, path, limit, read=read):
+                self.assertNotEqual(path, str(external))
+                return read(directory, path, limit)
+            with patch.object(manual_result, "read_bound_file", side_effect=permitted):
+                self.review_action("Подготовить запись результата…")
+            self.assertTrue(panel.receipt_preview is None or panel.receipt_preview.confirmation is None)
+            self.assertFalse(output.exists())
+        fixture.entry["policy"] = previous
+        manifest.write_bytes(raw(fixture.manifest))
+        self.review_pins["manifest"] = sha(manifest.read_bytes())
+        self.review_action("Комплект подтверждений…")
+        panel.choose_receipt_output.return_value = str(self.second / "received.json")
+        self.review_action("Подготовить запись результата…")
+        self.assertTrue(panel.receipt_preview is None or panel.receipt_preview.confirmation is None)
+        self.assertFalse((self.second / "received.json").exists())
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_selection_and_late_callback_are_not_confirmations(self):
+        _, panel, output, _ = self.receipt_fixture()
+        self.review_action("Подготовить запись результата…")
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        self.assertIsNone(panel.receipt_preview)
+        self.review_action("Записать и открыть копию результата")
+        panel.confirm_receipt_choice.assert_not_called()
+        panel.tree.selection_set("A")
+        panel.task_selected()
+
+        def move_task():
+            panel.tree.selection_set("B")
+            panel.task_selected()
+            return "builder"
+
+        with patch.object(panel, "choose_receipt_author", side_effect=move_task):
+            panel.choose_receipt_output.reset_mock()
+            self.review_action("Подготовить запись результата…")
+            panel.choose_receipt_output.assert_not_called()
+        self.assertIsNone(panel.receipt_preview)
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        self.review_action("Подготовить запись результата…")
+        self.assertIsNotNone(panel.receipt_preview.confirmation)
+        with patch.object(panel, "confirm_receipt_choice", side_effect=lambda _: bool(move_task())):
+            self.review_action("Записать и открыть копию результата")
+        self.assertFalse(output.exists())
+        self.assertIsNone(panel.receipt_preview)
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        buttons["Подготовить запись результата…"]()
+        panel.bind_project(None)
+        self.drain()
+        self.assertIsNone(panel.receipt_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_uncertain_reopen_does_not_activate_equal_bytes_replacement(self):
+        _, panel, output, _ = self.receipt_fixture()
+        self.review_action("Подготовить запись результата…")
+        panel.confirm_receipt_choice.return_value = True
+        from project_controller import project_result_receipt
+        load = project_result_receipt.load_plan
+
+        def replaced(project, path):
+            if path == str(output):
+                replacement = output.with_name("replacement.json")
+                replacement.write_bytes(output.read_bytes())
+                replacement.replace(output)
+            return load(project, path)
+
+        with patch.object(project_result_receipt, "load_plan", side_effect=replaced):
+            self.review_action("Записать и открыть копию результата")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+        self.assertIsNone(panel.receipt_preview)
+        self.assertIn("Проверьте выбранное имя", panel.status.get())
+        self.window.clipboard_append.assert_not_called()
+
     def manifest_fixture(self):
         fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
         # A separate required task must remain missing rather than become a null declaration.
@@ -664,6 +924,26 @@ class WorkspaceViewTests(unittest.TestCase):
         panel.choose_manifest_output = Mock(return_value=str(output))
         panel.confirm_manifest_choice = Mock(return_value=False)
         return fixture, panel, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_receipt_rejects_replaced_registered_root(self):
+        fixture, panel, output, _ = self.receipt_fixture()
+        self.review_action("Подготовить запись результата…")
+        self.assertIsNotNone(panel.receipt_preview.confirmation)
+        panel.confirm_receipt_choice.return_value = True
+        root = fixture.repo.root
+        moved = root.with_name(root.name + "-moved")
+        root.rename(moved)
+        root.mkdir()
+        try:
+            self.review_action("Записать и открыть копию результата")
+            self.assertFalse(output.exists())
+            self.assertFalse((moved / "evidence" / output.name).exists())
+            self.assertIsNone(panel.receipt_preview)
+            self.assertIn("RECHECK", panel.status.get())
+        finally:
+            root.rmdir()
+            moved.rename(root)
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_manifest_preview_save_and_independent_import(self):

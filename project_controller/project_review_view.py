@@ -361,7 +361,7 @@ def _row_text(row) -> str:
     return f"{_id(row['id'])}: {state} — {_reason(row['reason'])}"
 
 
-def _result_text(result: dict[str, object], *, detailed: bool) -> list[str]:
+def result_observation_lines(result: dict[str, object], *, detailed: bool) -> list[str]:
     verdict = {"blocked": "остановлено", "recheck": "требуется перепроверка", "verified_for_scope": "подтверждено для области"}
     parts = ["", "Выбранный многофайловый результат: " + verdict[str(result["verdict"])], _reason(str(result["reason"])),
              _REVIEW.get(str(result["review_status"]), "Ревью не подтверждено")]
@@ -426,7 +426,7 @@ def review_text(value: ResultPanelObservation, *, detailed: bool = False) -> str
         parts.append("Документ CI: " + _CI_ISSUE[report["ci_document_issue"]])
     parts.extend(_row_text(row) for row in report["tasks"])
     if value.result is not None:
-        parts.extend(_result_text(value.result, detailed=detailed))
+        parts.extend(result_observation_lines(value.result, detailed=detailed))
     if value.eligibility is not None:
         parts.append(_ELIGIBILITY[value.eligibility.status])
     parts.extend(_finding_text(value))

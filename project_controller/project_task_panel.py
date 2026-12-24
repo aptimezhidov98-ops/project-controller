@@ -29,6 +29,14 @@ from .project_plan_view import (
     load_plan,
     prepare_observed_draft,
 )
+from .project_result_receipt import (
+    ReceiptPreview,
+    ReceivedPlanOutcome,
+    confirm_selected_receipt,
+    preview_selected_receipt,
+    receipt_preview_text,
+    receipt_status,
+)
 from .project_review_view import (
     AcceptancePreview,
     AcceptedPlanOutcome,
@@ -132,6 +140,8 @@ class ProjectTaskPanel:
         self._comparison_error = ""
         self._manifest_preview: ManifestPreview | None = None
         self._manifest_generation = -1
+        self._receipt_preview: ReceiptPreview | None = None
+        self._receipt_generation = -1
         self.acceptance_preview: AcceptancePreview | None = None
         self._acceptance_dialog_open = False
         self.choose_acceptance_output = self._pick_acceptance_output
@@ -251,6 +261,8 @@ class ProjectTaskPanel:
         self.review_check = ttk.Button(controls, text="Проверить план и результат", command=self.check_review)
         self.review_reset = ttk.Button(controls, text="Отсоединить комплект", command=self.clear_review_bundle)
         self.review_details = ttk.Button(controls, text="Показать точные отпечатки", command=self.toggle_review_details)
+        self.receipt_prepare = ttk.Button(controls, text="Подготовить запись результата…", command=self.prepare_receipt)
+        self.receipt_confirm = ttk.Button(controls, text="Записать и открыть копию результата", command=self.confirm_receipt)
         self.acceptance_prepare = ttk.Button(controls, text="Подготовить приёмку…", command=self.prepare_acceptance)
         self.acceptance_confirm = ttk.Button(controls, text="Подтвердить и открыть копию", command=self.confirm_acceptance)
         self.manifest_prepare = ttk.Button(controls, text="Подготовить комплект качества…", command=self.prepare_manifest)
@@ -272,7 +284,8 @@ class ProjectTaskPanel:
 
     def _layout_review_controls(self, *, wide: bool) -> None:
         pairs = ((self.review_choose, self.review_check), (self.review_reset, self.review_details),
-                 (self.manifest_prepare, self.manifest_save), (self.acceptance_prepare, self.acceptance_confirm),
+                 (self.manifest_prepare, self.manifest_save), (self.receipt_prepare, self.receipt_confirm),
+                 (self.acceptance_prepare, self.acceptance_confirm),
                  (self.compare_button, self.clear_comparison_button))
         for index, pair in enumerate(pairs):
             for column, button in enumerate(pair):
@@ -283,6 +296,7 @@ class ProjectTaskPanel:
         width = max(self.review_choose.winfo_reqwidth() + self.review_check.winfo_reqwidth(),
                     self.review_reset.winfo_reqwidth() + self.review_details.winfo_reqwidth(),
                     self.manifest_prepare.winfo_reqwidth() + self.manifest_save.winfo_reqwidth(),
+                    self.receipt_prepare.winfo_reqwidth() + self.receipt_confirm.winfo_reqwidth(),
                     self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth(),
                     self.compare_button.winfo_reqwidth() + self.clear_comparison_button.winfo_reqwidth())
         self._layout_review_controls(wide=event.width >= width + 16)
@@ -502,6 +516,141 @@ class ProjectTaskPanel:
             self._render()
         self.changed()
 
+    def choose_receipt_author(self) -> str | None:
+        from tkinter import simpledialog
+
+        return simpledialog.askstring("Автор полученного результата",
+                                      "Укажите заявленный ID автора, например builder. "
+                                      "Личность автора не удостоверяется.", parent=self.root)
+
+    def choose_receipt_output(self, bundle: ReviewBundle) -> str:
+        from tkinter import filedialog
+
+        source = Path(bundle.project.path) / bundle.plan.relative_path
+        value = filedialog.asksaveasfilename(parent=self.root, initialdir=str(source.parent),
+                                            initialfile=source.stem + "-received.json", defaultextension=".json",
+                                            filetypes=(("JSON", "*.json"),),
+                                            title="Выберите новое имя плана с полученным результатом")
+        return value if isinstance(value, str) else ""
+
+    def confirm_receipt_choice(self, preview: ReceiptPreview) -> bool:
+        from tkinter import messagebox
+
+        return messagebox.askyesno("Записать полученный результат",
+                                   receipt_preview_text(preview, detailed=True) +
+                                   "\nЗаписать и открыть новую копию без перезаписи? Это не приёмка.",
+                                   parent=self.root)
+
+    @property
+    def receipt_preview(self) -> ReceiptPreview | None:
+        preview = self._receipt_preview
+        if preview is None or not self._same_review(self._receipt_generation, preview.bundle, preview.task_id):
+            return None
+        return preview
+
+    def _can_prepare_receipt(self) -> bool:
+        bundle, task = self.review_bundle, self._selected()
+        return (self._ready and not self._acceptance_dialog_open and bundle is not None and task is not None
+                and self._same_review(self._generation, bundle, task.id) and task.change_set
+                and task.input_revision is not None and task.receipt_assignment is not None)
+
+    def prepare_receipt(self) -> None:
+        bundle, task = self.review_bundle, self._selected()
+        if bundle is None or task is None or not self._can_prepare_receipt():
+            return
+        self._generation += 1
+        token = self._generation
+        self._receipt_preview = None
+        self.acceptance_preview = self.result_observation = self.draft = None
+        self.strict_draft = None
+        self.status.set("Предпросмотр сброшен; результат не записан.")
+        self._acceptance_dialog_open = True
+        self._render()
+        author, output = None, ""
+        try:
+            author = self.choose_receipt_author()
+            if author and self._ready and self._same_review(token, bundle, task.id):
+                output = self.choose_receipt_output(bundle)
+        except Exception:  # noqa: BLE001 - picker failure never supplies a confirmation.
+            if self._same_review(token, bundle, task.id):
+                self.status.set("Не удалось выбрать данные результата; файл не записан.")
+        finally:
+            self._acceptance_dialog_open = False
+            self._render()
+        if not author or not output or not self._ready or not self._same_review(token, bundle, task.id):
+            return
+        self.status.set("Сверяю назначение и точный локальный результат; пока без записи…")
+        self.start(partial(preview_selected_receipt, bundle, task.id, author, output),
+                   partial(self._receipt_prepared, token), failure=partial(self._receipt_failed, token))
+
+    def _receipt_prepared(self, token: int, preview: ReceiptPreview) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            self._receipt_preview = preview
+            self._receipt_generation = token
+            self.status.set("Предпросмотр записи результата готов; файл ещё не записан." if preview.confirmation else
+                            "RECHECK: Запись результата не подтверждена.")
+            self._render()
+            self.review_text.see("end")
+        self.changed()
+
+    def _can_confirm_receipt(self) -> bool:
+        preview = self.receipt_preview
+        return self._can_prepare_receipt() and preview is not None and preview.confirmation is not None
+
+    def confirm_receipt(self) -> None:
+        preview = self.receipt_preview
+        if preview is None or not self._can_confirm_receipt():
+            return
+        token = self._generation
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            confirmed = self.confirm_receipt_choice(preview)
+        except Exception:  # noqa: BLE001 - dialog failure never supplies a confirmation.
+            confirmed = False
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if not self._same_review(token, preview.bundle, preview.task_id) or self.receipt_preview is not preview:
+            return
+        self._generation += 1
+        token = self._generation
+        self._receipt_preview = None
+        if confirmed is not True or not self._ready:
+            self.status.set("Запись результата отменена. Новый файл не записан.")
+            self._render()
+            return
+        self.status.set("Заново сверяю данные для новой копии результата…")
+        self._render()
+        self.start(partial(confirm_selected_receipt, preview), partial(self._receipt_confirmed, token, preview),
+                   failure=partial(self._receipt_failed, token))
+
+    def _receipt_confirmed(self, token: int, preview: ReceiptPreview, outcome: ReceivedPlanOutcome) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            bundle = outcome.new_bundle
+            if outcome.code == 0 and bundle is not None:
+                self._clear_observation()
+                self.plan_path = preview.output
+                self._populate_plan(bundle.plan, preview.task_id)
+                self.review_bundle = bundle
+                self.result_observation = outcome.new_review
+                note = "" if outcome.new_review is not None else " Готовность нужно проверить заново."
+                self.status.set("Полученный результат записан и открыт, но не принят. Исходный план не изменён." + note)
+            elif receipt_status(outcome.report) == "publication_unconfirmed":
+                self.status.set("RECHECK: Копия могла быть создана. Проверьте выбранное имя, не повторяйте запись наугад.")
+            else:
+                self.status.set("RECHECK: Запись результата не подтверждена. Исходный снимок остался выбранным.")
+            self._render()
+        self.changed()
+
+    def _receipt_failed(self, token: int, _message: str) -> None:
+        if token == self._generation:
+            self._receipt_preview = None
+            self.status.set("RECHECK: Операция не подтверждена. Проверьте выбранное имя и исходные подтверждения; "
+                            "не повторяйте сохранение наугад.")
+            self._render()
+        self.changed()
+
     def choose_manifest_commit(self) -> str | None:
         from tkinter import simpledialog
 
@@ -705,6 +854,18 @@ class ProjectTaskPanel:
         self._review_detailed = not self._review_detailed
         self._render_review()
 
+    def _receipt_text(self) -> str:
+        task = self._selected()
+        if task is None or not task.change_set:
+            return ""
+        if task.receipt_assignment is None:
+            return ("\n\nЗапись результата требует уже назначенной текущей задачи без результата и ревью. "
+                    "Редактор определений не создаёт назначения.")
+        if self.review_bundle is None:
+            return "\n\nДля записи полученного результата назначенной задачи выберите закреплённый комплект."
+        receipt = self.receipt_preview
+        return "\n\n" + receipt_preview_text(receipt, detailed=self._review_detailed) if receipt is not None else ""
+
     def _render_review(self) -> None:
         if self.result_observation is not None:
             text = review_text(self.result_observation, detailed=self._review_detailed)
@@ -723,6 +884,7 @@ class ProjectTaskPanel:
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
                     "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик». "
                     "Сравнить два сохранённых плана можно отдельно, без комплекта подтверждений.")
+        text += self._receipt_text()
         if self.manifest_preview is not None:
             text += "\n\n" + manifest_preview_text(self.manifest_preview)
         if self.acceptance_preview is not None:
@@ -783,6 +945,7 @@ class ProjectTaskPanel:
         self._render()
 
     def _clear_observation(self) -> None:
+        self._receipt_preview = None
         self._manifest_preview = None
         self.observation = self.quality = self.draft = None
         self.strict_draft = None
@@ -807,6 +970,7 @@ class ProjectTaskPanel:
         return path
 
     def _open_editor(self, project: Project, draft: PlanDraft, source: PlanObservation | None) -> None:
+        self._receipt_preview = None
         self._manifest_preview = None
         self.acceptance_preview = None
         self.strict_draft = None
@@ -1169,6 +1333,8 @@ class ProjectTaskPanel:
         self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
         self.manifest_prepare.configure(state="normal" if self._can_prepare_manifest() else "disabled")
         self.manifest_save.configure(state="normal" if self._can_prepare_manifest() and self.manifest_preview is not None else "disabled")
+        self.receipt_prepare.configure(state="normal" if self._can_prepare_receipt() else "disabled")
+        self.receipt_confirm.configure(state="normal" if self._can_confirm_receipt() else "disabled")
         self.acceptance_prepare.configure(state="normal" if self._can_preview() else "disabled")
         self.acceptance_confirm.configure(state="normal" if self._can_confirm() else "disabled")
         comparison_enabled = enabled and self.observation is not None and not self._acceptance_dialog_open
