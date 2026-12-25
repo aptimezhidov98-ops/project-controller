@@ -332,16 +332,124 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertNotIn("reservation_snapshot", panel.observation.report)
         self.assertIn("Журнал не выбран", panel.details.content)
 
+    def test_empty_start_discloses_only_existing_folder_then_stable_project_context(self):
+        view = self.view
+        self.assertIsNone(view.project)
+        view.sections.grid_remove.assert_called()
+        view.welcome.grid.assert_called()
+        buttons = {c.kwargs["text"]: c.kwargs.get("command") for c in self.widgets.Button.call_args_list}
+        labels = [c.kwargs.get("text", "") for c in self.widgets.Label.call_args_list]
+        self.assertTrue(any("Проводнике" in label for label in labels))
+        self.folder.return_value = str(self.first)
+        buttons["Выбрать папку проекта…"]()
+        self.drain()
+        first_id = view.project.id
+        view.welcome.grid_remove.assert_called()
+        view.sections.grid.assert_called()
+        tabs = [c.kwargs["text"] for c in view.sections.add.call_args_list]
+        self.assertEqual(tabs, ["Мои записи", "План задач", "Лимиты (оценка)"])
+        self.assertIn(str(self.first), view.location.get())
+        self.assertIn("доступна", view.location.get())
+        other = self.second / self.first.name
+        other.mkdir()
+        self.add(other)
+        self.assertNotEqual(view.project.id, first_id)
+        self.assertEqual(set(view.project_tree.ids), {first_id, view.project.id})
+        self.assertIn(str(other), view.location.get())
+        other.rmdir()
+        view._load_project(view.project)
+        self.drain()
+        self.assertIn("только для чтения", view.location.get())
+
+    def test_same_name_same_parent_and_replaced_path_are_distinct_before_selection(self):
+        first = self.first / "work" / "demo"
+        second = self.second / "work" / "demo"
+        first.mkdir(parents=True)
+        second.mkdir(parents=True)
+        self.add(first)
+        old = self.view.project
+        self.add(second)
+        other = self.view.project
+        # Retain the old inode so it cannot coincidentally be reused.
+        first.rename(first.with_name("old-demo"))
+        first.mkdir()
+        self.add(first)
+        replacement = self.view.project
+        labels = {c.kwargs["iid"]: c.kwargs["text"] for c in self.view.project_tree.insert.call_args_list}
+        rows = [labels[p.id] for p in (old, other, replacement)]
+        self.assertEqual(len(set(rows)), 3)
+        for row, project in zip(rows, (old, other, replacement)):
+            self.assertTrue(row.startswith(f"№{project.seq} "))
+            self.assertTrue("demo" in row)
+            self.assertTrue(str(self.root) not in row)
+        self.assertIn(f"№{replacement.seq} ", self.view.location.get())
+        self.view.project_tree.selection_set(old.id)
+        self.view.project_selected()
+        self.drain()
+        self.assertIn(f"№{old.seq} ", self.view.location.get())
+        self.assertIn("только для чтения", self.view.location.get())
+        self.assertEqual(self.view.project.id, old.id)
+        # Reopening the stored list preserves the same visible distinguishers.
+        restarted, _, _ = self.build()
+        self.drain()
+        loaded = {c.kwargs["iid"]: c.kwargs["text"] for c in restarted.project_tree.insert.call_args_list}
+        self.assertEqual(labels, loaded)
+
+    def test_return_restores_project_control_not_a_help_control_or_destroyed_widget(self):
+        control = Mock(master=self.view.parent)
+        self.view._remember_focus(SimpleNamespace(widget=control))
+        self.view._remember_focus(SimpleNamespace(widget=SimpleNamespace(master=None)))
+        self.view.focus_workspace()
+        control.focus_set.assert_called_once_with()
+        control.winfo_exists.return_value = False
+        self.view.focus_workspace()
+        self.view.start_button.focus_set.assert_called_once_with()
+
+    def test_resize_preserves_explicit_inspector_visibility(self):
+        view = self.view
+        self.add(self.first)
+        for widget in (view.sidebar, view.inspector_frame, view.save_button, view.copy_button):
+            widget.winfo_reqwidth.return_value = 120
+        self.assertFalse(view._inspector_visible)
+        view._resize(SimpleNamespace(width=300))
+        view._resize(SimpleNamespace(width=1100))
+        self.assertFalse(view._inspector_visible)
+        view.toggle_inspector()
+        view._resize(SimpleNamespace(width=300))
+        self.assertTrue(view._inspector_visible)
+        view._resize(SimpleNamespace(width=1100))
+        self.assertTrue(view._inspector_visible)
+
+    def test_practice_navigation_waits_for_confirmed_save_and_respects_editors(self):
+        self.prepare("  сохранить точно\n")
+        go = Mock()
+        self.view.tasks.editor = Mock()
+        self.view.request_navigation(go)
+        self.decide.assert_not_called()
+        self.view.tasks.editor = None
+        self.decide.return_value = None
+        self.view.request_navigation(go)
+        go.assert_not_called()
+        self.assertEqual(self.view.composer.content, "  сохранить точно\n")
+        self.decide.return_value = True
+        self.view.request_navigation(go)
+        self.view.request_navigation(go)
+        go.assert_not_called()
+        self.drain()
+        go.assert_called_once_with()
+        self.assertEqual(self.store.messages(self.view.project.id, self.view.conversation_id).items[0].body,
+                         "  сохранить точно\n")
+
     def test_folder_picker_cancel_explicit_save_and_restart_history(self):
         self.view.add_folder()
         self.drain()
         self.assertIsNone(self.view.project)
         self.assertEqual(self.store.projects().items, ())
-        body = self.prepare()
+        body = self.prepare("  Строка 1\nСтрока 2\t\n ")
         project = self.view.project
         self.assertEqual(self.store.conversations(project.id).items, ())
         buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
-        buttons["Сохранить поручение"]()
+        buttons["Сохранить локально"]()
         self.drain()
         conv = self.store.conversations(project.id).items[0]
         self.assertEqual(self.store.messages(project.id, conv.id).items[0].body, body)
@@ -349,7 +457,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIn(body, self.view.history.content)
         self.assertIn("Сохранено локально", self.view.status.get())
         self.assertNotIn("Учебный помощник", self.view.history.content)
-        buttons["Копировать поручение"]()
+        buttons["Копировать текст"]()
         self.window.clipboard_append.assert_called_once_with(body)
         self.add(self.second)
         self.view.new_conversation()

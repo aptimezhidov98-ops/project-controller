@@ -15,6 +15,7 @@ from project_controller.beginner_screen import (
     ScreenRequest,
     _about_text,
     _build_window,
+    _PracticeNavigation,
     _ScreenController,
     _show_window,
     bind_paste,
@@ -204,38 +205,112 @@ class BeginnerScreenTests(unittest.TestCase):
         call.kwargs["command"]()
         opener.assert_called_once_with(view.root)
 
-    def test_main_window_selects_workspace_and_preserves_a_separate_github_tab(self):
+    def test_help_requires_explicit_guarded_entry_and_returns_to_same_projects(self):
         tk, ttk, opener = Mock(TclError=RuntimeError), Mock(), Mock()
-        with (patch("project_controller.beginner_screen.practice_launcher", return_value=opener),
+        ttk.Frame.side_effect = lambda *a, **k: Mock()
+        buttons = {}
+
+        def button(parent, **options):
+            widget = Mock()
+            if "command" in options:
+                widget.configure(command=options["command"])
+            buttons[options["text"]] = widget
+            return widget
+
+        def click(text):
+            buttons[text].configure.call_args.kwargs["command"]()
+
+        ttk.Button.side_effect = button
+        with (patch("project_controller.beginner_screen.practice_launcher", return_value=opener) as factory,
               patch("project_controller.beginner_screen.WorkspaceScreen") as workspace,
               patch("project_controller.beginner_screen.ProjectWorkspace") as projects):
             _show_window(tk, ttk)
-        tk.Tk.assert_called_once()
-        notebook = ttk.Notebook.return_value
-        self.assertEqual([call.kwargs["text"] for call in notebook.add.call_args_list],
-                         ["Проекты", "Учебный режим", "GitHub"])
-        first = notebook.add.call_args_list[0].args[0]
-        notebook.select.assert_called_once_with(first)
-        self.assertIs(projects.call_args.args[2], first)
-        workspace.assert_not_called()
-        opener.assert_not_called()
-        # The educational subprocess is not even prepared until its tab is opened.
-        practice_tab = notebook.add.call_args_list[1].args[0]
-        notebook.select.return_value = str(practice_tab)
-        on_tab = next(call.args[1] for call in notebook.bind.call_args_list
-                      if call.args[0] == "<<NotebookTabChanged>>")
-        with (patch("project_controller.beginner_screen.practice_launcher", return_value=opener) as factory,
-              patch("project_controller.beginner_screen.WorkspaceScreen", workspace)):
-            on_tab(None)
-            on_tab(None)
-        factory.assert_called_once()
-        workspace.assert_called_once()
-        self.assertIs(workspace.call_args.args[2], practice_tab)
-        opener.assert_not_called()
-        buttons = {c.kwargs["text"] for c in ttk.Button.call_args_list if "text" in c.kwargs}
-        self.assertIn("Вставить ссылку", buttons)
-        self.assertIn("Проверить сборку", buttons)
-        self.assertNotIn("Учебная проба без Codex", buttons)
+            idle = []
+            tk.Tk.return_value.after_idle.side_effect = idle.append
+            notebook = ttk.Notebook.return_value
+            tabs = notebook.add.call_args_list
+            self.assertEqual([c.kwargs["text"] for c in tabs], ["Проекты", "GitHub"])
+            first = tabs[0].args[0]
+            self.assertIs(projects.call_args.args[2], first)
+            notebook.select.return_value = str(first)
+            notebook.select.assert_called_once_with(first)
+            factory.assert_not_called()
+            click("Помощь")
+            click("Закрыть")
+            workspace.assert_not_called()
+            projects.return_value.request_navigation.assert_not_called()
+            click("Помощь")
+            click("Попробовать на примере")
+            workspace.assert_not_called()
+            factory.assert_not_called()
+            # A blocked navigation has no side effects; permission can also arrive
+            # asynchronously after an explicit local save.
+            approved = projects.return_value.request_navigation.call_args.args[0]
+            approved()
+            workspace.assert_called_once()
+            click("Вернуться к моим проектам")
+            notebook.select.assert_called_with(first)
+            while idle:
+                idle.pop(0)()
+            self.assertTrue(projects.return_value.focus_workspace.called)
+            projects.return_value.request_navigation.side_effect = lambda action: action()
+            click("Помощь")
+            click("Попробовать на примере")
+            workspace.assert_called_once()
+            factory.assert_called_once()
+            opener.assert_not_called()
+            projects.assert_called_once()
+            self.assertIn("Вставить ссылку", buttons)
+            self.assertIn("Проверить сборку", buttons)
+
+    def test_help_cancel_and_async_entry_restore_focus_without_stranding_modal_dialog(self):
+        tk, ttk, opener = Mock(), Mock(), Mock()
+        tk.Toplevel.side_effect = lambda *a, **k: Mock()
+        ttk.Frame.side_effect = lambda *a, **k: Mock()
+        ttk.Button.side_effect = lambda *a, **k: Mock()
+        projects = Mock()
+        view = _build_window(tk, ttk, sign_in_enabled=False)
+        view.notebook.select.return_value = str(view.projects)
+        controller = _ScreenController(view, RuntimeError, None)
+        nav = _PracticeNavigation(tk, ttk, controller, projects)
+        idle = []
+        view.root.after_idle.side_effect = idle.append
+
+        def drain_idle():
+            while idle:
+                idle.pop(0)()
+
+        # The real guard rejects a cancelled request by not invoking its callback.
+        nav.show_help()
+        nav.request_example()
+        projects.focus_workspace.assert_not_called()
+        drain_idle()
+        projects.focus_workspace.assert_called_once_with()
+        view.help_button.focus_set.assert_not_called()
+
+        # A local save can complete while the owner has reopened Help. Only the
+        # original permission may open the example, and no modal may remain.
+        nav.show_help()
+        nav.request_example()
+        pending = projects.request_navigation.call_args.args[0]
+        nav.show_help()
+        second = nav.dialog
+        projects.focus_workspace.reset_mock()
+        with (patch("project_controller.beginner_screen.practice_launcher", return_value=opener),
+              patch("project_controller.beginner_screen.WorkspaceScreen") as workspace):
+            pending()
+            drain_idle()
+            second.destroy.assert_called_once()
+            self.assertIsNone(nav.dialog)
+            workspace.assert_called_once()
+            projects.focus_workspace.assert_not_called()
+            view.help_button.focus_set.assert_not_called()
+            nav.return_to_projects()
+            projects.focus_workspace.assert_not_called()
+            # Tk maps the selected notebook page at idle, not inside grid().
+            drain_idle()
+            projects.focus_workspace.assert_called_once_with()
+            opener.assert_not_called()
 
     def test_cancelled_project_close_does_not_clear_github_or_destroy_window(self):
         tk, ttk = Mock(), Mock()
