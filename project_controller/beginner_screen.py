@@ -135,7 +135,7 @@ class _SignInWidgets:
 class _Window:
     root: tkinter.Tk
     notebook: widgets.Notebook
-    workspace: widgets.Frame
+    help_button: widgets.Button
     projects: widgets.Frame
     link: tkinter.StringVar
     entry: widgets.Entry
@@ -195,10 +195,8 @@ def _build_window(
     notebook = ttk.Notebook(root)
     notebook.grid(row=0, column=0, sticky="nsew")
     projects = ttk.Frame(notebook, padding=16)
-    workspace = ttk.Frame(notebook, padding=16)
     frame = ttk.Frame(notebook, padding=24)
     notebook.add(projects, text="Проекты")
-    notebook.add(workspace, text="Учебный режим")
     notebook.add(frame, text="GitHub")
     notebook.select(projects)
     notebook.enable_traversal()
@@ -244,10 +242,12 @@ def _build_window(
     if codex_opener is not None:
         probe = ttk.Button(frame, text="Проверить связь с Codex", command=partial(codex_opener, root))
         probe.grid(row=10, column=0, sticky="w", pady=(8, 0))
+    help_button = ttk.Button(root, text="Помощь")
+    help_button.grid(row=1, column=0, sticky="w", padx=12, pady=(0, 6))
     ttk.Button(root, text="О программе", takefocus=True, command=partial(_show_about, root)).grid(
         row=1, column=0, sticky="e", padx=12, pady=(0, 6),
     )
-    return _Window(root, notebook, workspace, projects, link, entry, paste_button, button, title, message, details_button, details, sign_in)
+    return _Window(root, notebook, help_button, projects, link, entry, paste_button, button, title, message, details_button, details, sign_in)
 
 
 class _ScreenController:
@@ -369,6 +369,94 @@ class _ScreenController:
         self.view.root.destroy()
 
 
+class _PracticeNavigation:
+    """The example is not a notebook tab. Only a confirmed Help action can show it."""
+
+    def __init__(self, tk, ttk, controller: _ScreenController, projects: ProjectWorkspace) -> None:
+        self.tk, self.ttk = tk, ttk
+        self.controller, self.projects = controller, projects
+        self.view = controller.view
+        self.dialog: tkinter.Toplevel | None = None
+        self.example: widgets.Frame | None = None
+        self.back: widgets.Button | None = None
+        self._showing_example = False
+
+    def show_help(self) -> None:
+        if self._showing_example:
+            return
+        if self.dialog is not None:
+            self.dialog.lift()
+            return
+        dialog = self.dialog = self.tk.Toplevel(self.view.root)
+        dialog.title("Помощь")
+        dialog.transient(self.view.root)
+        body = self.ttk.Frame(dialog, padding=16)
+        body.grid(sticky="nsew")
+        self.ttk.Label(body, text="Познакомьтесь с ручным циклом на учебных данных.",
+                       wraplength=320, justify="left").grid(sticky="w", columnspan=2)
+        enter = self.ttk.Button(body, text="Попробовать на примере", command=self.request_example)
+        enter.grid(row=1, column=0, sticky="w", pady=(12, 0))
+        self.ttk.Button(body, text="Закрыть", command=self.close_help).grid(row=1, column=1, padx=6, pady=(12, 0))
+        dialog.protocol("WM_DELETE_WINDOW", self.close_help)
+        dialog.bind("<Escape>", lambda _event: self.close_help())
+        dialog.grab_set()
+        enter.focus_set()
+
+    def _dismiss_help(self) -> None:
+        if self.dialog is not None:
+            self.dialog.destroy()
+            self.dialog = None
+
+    def _restore_focus(self) -> None:
+        # A save can finish (or Help can reopen) before the deferred Tk callback.
+        if self._showing_example or self.dialog is not None:
+            return
+        if self.view.notebook.select() == str(self.view.projects):
+            self.projects.focus_workspace()
+        else:
+            self.view.help_button.focus_set()
+
+    def close_help(self) -> None:
+        self._dismiss_help()
+        self.view.root.after_idle(self._restore_focus)
+
+    def request_example(self) -> None:
+        self._dismiss_help()
+        self.projects.request_navigation(self.show_example)
+        self.view.root.after_idle(self._restore_focus)
+
+    def show_example(self) -> None:
+        self._showing_example = True
+        # While an async save was being confirmed, the owner may have opened
+        # Help again. Release that dialog and its grab before showing the example.
+        self._dismiss_help()
+        if self.example is None:
+            self.example = self.ttk.Frame(self.view.root, padding=8)
+            self.example.columnconfigure(0, weight=1)
+            self.example.rowconfigure(1, weight=1)
+            self.back = self.ttk.Button(self.example, text="Вернуться к моим проектам", command=self.return_to_projects)
+            self.back.grid(row=0, column=0, sticky="w", pady=(0, 6))
+            area = self.ttk.Frame(self.example)
+            area.grid(row=1, column=0, sticky="nsew")
+            self.controller.workspace = WorkspaceScreen(self.tk, self.ttk, area, practice_launcher())
+        self.view.notebook.grid_remove()
+        self.view.help_button.grid_remove()
+        self.example.grid(row=0, column=0, sticky="nsew")
+        if self.back is not None:
+            self.back.focus_set()
+
+    def return_to_projects(self) -> None:
+        self._showing_example = False
+        if self.example is not None:
+            self.example.grid_remove()
+        self.view.notebook.grid()
+        self.view.notebook.select(self.view.projects)
+        self.view.help_button.grid()
+        # Tk lays out the selected notebook page at idle; only then test
+        # whether its previously focused control is mapped.
+        self.view.root.after_idle(self._restore_focus)
+
+
 def _show_window(tk, ttk, *, client_id: str | None = None) -> None:
     def open_probe(_root: tkinter.Tk) -> None:
         from .codex_probe_dialog import show_codex_probe
@@ -381,11 +469,8 @@ def _show_window(tk, ttk, *, client_id: str | None = None) -> None:
     controller = _ScreenController(view, tk.TclError, client_id)
     controller.projects = ProjectWorkspace(tk, ttk, view.projects, view.root)
 
-    def select_tab(_event=None) -> None:
-        if controller.workspace is None and view.notebook.select() == str(view.workspace):
-            controller.workspace = WorkspaceScreen(tk, ttk, view.workspace, practice_launcher())
-
-    view.notebook.bind("<<NotebookTabChanged>>", select_tab, add="+")
+    navigation = _PracticeNavigation(tk, ttk, controller, controller.projects)
+    view.help_button.configure(command=navigation.show_help)
     controller.bind(windows=windows)
     view.root.mainloop()
 
