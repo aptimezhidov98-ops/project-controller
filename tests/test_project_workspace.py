@@ -4834,13 +4834,176 @@ class WorkspaceViewTests(unittest.TestCase):
         self.review_action("Настроить проверку качества…")
         self.assertIsNotNone(editor.quality_preview)
         self.review_action("Применить требования качества")
+        editor.ci_repository.set("owner/repo")
+        editor.ci_branch.set("main")
+        editor.ci_checks.content = "tests"
+        self.review_action("Предпросмотр требований CI")
+        self.assertIsNotNone(editor.ci_preview)
+        self.review_action("Применить требования CI")
         output = repo.root / "new-plan.json"
         editor.choose_path = Mock(return_value=str(output))
         editor.save()
         self.drain()
-        row["inputs"].update(quality_mode=changes.MODE, quality_policy=sha(policy.read_bytes()), quality_base_commit=head)
+        row["inputs"].update(quality_mode=changes.MODE, quality_policy=sha(policy.read_bytes()), quality_base_commit=head,
+                             ci_repository="owner/repo", ci_branch="main", ci_policy=sha(b'["tests"]'))
         self.assertEqual(json.loads(output.read_bytes()), document)
         self.assertEqual(source.read_bytes(), original)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_declares_ci_for_quality_task_and_keeps_strict_admission(self):
+        repo, head, policy, panel, editor = self.quality_authoring_fixture()
+        self.review_action("Настроить проверку качества…")
+        self.review_action("Применить требования качества")
+        quality_inputs = editor.inputs.content
+        expected_policy = sha(b'["Build","build","workflow / test","\\u0442\\u0435\\u0441\\u0442"]')
+        editor.ci_repository.set("owner/repo")
+        editor.ci_branch.set("release/main")
+        editor.ci_checks.content = "workflow / test\nтест\nbuild\nBuild"
+        with (patch("subprocess.Popen", side_effect=AssertionError("unexpected process")),
+              patch("socket.create_connection", side_effect=AssertionError("unexpected network")),
+              patch("project_controller.github.read_public_github", side_effect=AssertionError("unexpected GitHub read"))):
+            self.review_action("Предпросмотр требований CI")
+            self.assertIsNotNone(editor.ci_preview)
+            self.assertEqual(editor.inputs.content, quality_inputs)
+            for value in ("owner/repo", "release/main", "workflow / test", "тест", "Build", "build", expected_policy,
+                          "не подтверждают"):
+                self.assertIn(value, editor.ci_summary.get())
+            self.review_action("Применить требования CI")
+        self.assertTrue(editor.inputs.content.startswith(quality_inputs))
+        self.assertIn("ci_policy=" + expected_policy, editor.inputs.content)
+        self.assertIsNone(editor.quality_preview)
+        for goal, dependency in (("B", 0), ("C", 1), ("D", None)):
+            self.fill_plan_task(editor, goal)
+            if dependency is not None:
+                editor.dependencies.selection_set(dependency)
+        target = repo.root / "plan-with-ci.json"
+        editor.choose_path = Mock(return_value=str(target))
+        self.review_action("Сохранить новый файл…")
+        self.assertIsNone(panel.editor)
+        self.assertTrue(target.exists())
+        expected_inputs = {"quality_mode": changes.MODE, "quality_policy": sha(raw(changes.POLICY)),
+                           "quality_base_commit": head, "ci_repository": "owner/repo",
+                           "ci_branch": "release/main", "ci_policy": expected_policy}
+        expected_tasks = [
+            {"id": f"T{index}", "goal": goal, "role": "engineer", "criteria": ["Критерий"],
+             "scope": changes.FILES[:2] if index == 1 else [], "constraints": [],
+             "inputs": expected_inputs if index == 1 else {},
+             "depends_on": [f"T{index-1}"] if index in (2, 3) else []}
+            for index, goal in enumerate(("A", "B", "C", "D"), 1)]
+        expected = {"schema_version": 1, "project": panel.project.id, "tasks": expected_tasks}
+        expected_bytes = (json.dumps(expected, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        self.assertEqual(target.read_bytes(), expected_bytes)
+        self.assertEqual(policy.read_bytes(), raw(changes.POLICY))
+        self.assertIsNone(panel.review_bundle)
+        self.assertEqual(repo.git("rev-parse", "HEAD"), head)
+
+        manifest = repo.root / "quality-fixture.json"
+        manifest_bytes = raw({"schema_version": 2, "project": panel.project.id, "tasks": {
+            "T1": {"kind": changes.MODE, "policy": str(policy), "result_commit": None, "selected_files": []},
+            "T2": None, "T3": None, "T4": None}})
+        manifest.write_bytes(manifest_bytes)
+        files = {"plan": str(target), "manifest": str(manifest)}
+        pins = {"plan": sha(expected_bytes), "manifest": sha(manifest_bytes)}
+        self.task_file.side_effect = lambda kind, _: files[kind]
+        panel.choose_pin = lambda kind: pins[kind]
+        panel.choose_ci = lambda: False
+        self.review_action("Выбрать план…")
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "T1")
+        self.review_action("Подготовить черновик")
+        self.assertIsNotNone(panel.strict_draft.text)  # future CI is not evidence yet
+        for task in ("T2", "T3"):
+            self._select_task_for_draft(panel, task)
+            self.review_action("Подготовить черновик")
+            self.assertIsNone(panel.strict_draft.text)
+            self.assertIn({"task": "T1", "status": "recheck", "reason": "mandatory_ci_unconfirmed"},
+                          panel.strict_draft.report["admission"]["findings"])
+        self._select_task_for_draft(panel, "T4")
+        self.review_action("Подготовить черновик")
+        self.assertEqual(json.loads(panel.strict_draft.text)["id"], "T4")
+        self.window.clipboard_append.assert_not_called()
+
+    def test_plan_editor_ci_preview_cancel_conflict_and_stale_selection_never_apply(self):
+        self.add(self.first)
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "A")
+        editor.inputs.content = "original=untouched"
+        editor.ci_repository.set("owner/repo")
+        editor.ci_branch.set("main")
+        editor.ci_checks.content = "test\nTest"
+        self.review_action("Предпросмотр требований CI")
+        self.assertIsNotNone(editor.ci_preview)
+        self.review_action("Отменить настройку CI")
+        self.assertIsNone(editor.ci_preview)
+        self.assertEqual(editor.ci_checks.content, "test\nTest")
+        self.assertEqual(editor.inputs.content, "original=untouched")
+        self.review_action("Применить требования CI")
+        self.assertEqual(editor.inputs.content, "original=untouched")
+        for bad in ("test\ntest", "test\n", " test", "test "):
+            editor.ci_checks.content = bad
+            self.review_action("Предпросмотр требований CI")
+            self.assertIsNone(editor.ci_preview)
+            self.assertIn("RECHECK", editor.status.get())
+            self.assertEqual(editor.ci_checks.content, bad)
+            self.assertEqual(editor.inputs.content, "original=untouched")
+
+        editor.ci_checks.content = "test"
+        editor.inputs.content = "original=untouched\nci_policy — неизвестно"
+        self.review_action("Предпросмотр требований CI")
+        self.assertIsNone(editor.ci_preview)
+        self.assertEqual(editor.inputs.content, "original=untouched\nci_policy — неизвестно")
+        editor.inputs.content = "original=untouched"
+        self.review_action("Предпросмотр требований CI")
+        editor.ci_checks.content = "other"
+        self.review_action("Применить требования CI")
+        self.assertIsNone(editor.ci_preview)
+        self.assertEqual(editor.ci_checks.content, "other")
+        self.assertEqual(editor.inputs.content, "original=untouched")
+        self.review_action("Предпросмотр требований CI")
+        editor.goal.content = "changed"
+        self.review_action("Применить требования CI")
+        self.assertIsNone(editor.ci_preview)
+        self.assertEqual(editor.goal.content, "changed")
+        self.assertEqual(editor.inputs.content, "original=untouched")
+        self.review_action("Предпросмотр требований CI")
+        self.fill_plan_task(editor, "B")
+        self.assertIsNone(editor.ci_preview)
+        self.review_action("Применить требования CI")
+        self.assertEqual(editor.inputs.content, "")
+        editor.tree.selection_set("T1")
+        editor.task_selected()
+        self.review_action("Предпросмотр требований CI")
+        other = self.store.add_project(str(self.second))
+        panel.bind_project(other)
+        self.review_action("Применить требования CI")
+        self.assertIsNone(editor.ci_preview)
+        self.assertEqual(editor.inputs.content, "original=untouched")
+        self.assertIs(panel.editor, editor)
+        self.assertIsNone(panel.observation)
+        self.assertEqual(list(self.first.iterdir()), [])
+        self.assertEqual(list(self.second.iterdir()), [])
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local quality authoring")
+    def test_plan_editor_ci_preview_invalidates_old_quality_preview(self):
+        _, _, _, _, editor = self.quality_authoring_fixture()
+        self.review_action("Настроить проверку качества…")
+        self.assertIsNotNone(editor.quality_preview)
+        editor.ci_repository.set("owner/repo")
+        editor.ci_branch.set("main")
+        editor.ci_checks.content = "tests"
+        self.review_action("Предпросмотр требований CI")
+        self.assertIsNone(editor.quality_preview)
+        self.assertIsNotNone(editor.ci_preview)
+        self.review_action("Применить требования CI")
+        self.assertIn("ci_repository=owner/repo", editor.inputs.content)
+        self.assertNotIn("quality_policy=", editor.inputs.content)
+        self.review_action("Настроить проверку качества…")
+        self.assertIsNotNone(editor.quality_preview)
+        self.review_action("Применить требования качества")
+        self.assertIn("quality_policy=", editor.inputs.content)
+        self.assertIn("ci_repository=owner/repo", editor.inputs.content)
 
     def test_create_plan_from_fields_and_activate_only_after_confirmed_save(self):
         body = self.prepare("conversation stays")

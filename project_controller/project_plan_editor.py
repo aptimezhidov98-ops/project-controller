@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
 from .plan_authoring import (
     PlanDraft,
     TaskDefinition,
+    declare_ci_requirements,
     serialize_plan,
     validate_definition,
 )
@@ -28,10 +30,17 @@ if TYPE_CHECKING:
     import tkinter
 
 _UNKNOWN = " — неизвестно"
-_QualityContext = tuple[int, str, tuple[TaskDefinition, ...], TaskDefinition]
+_FormContext = tuple[int, str, tuple[TaskDefinition, ...], TaskDefinition]
 _COPY = ("Копия для нового планирования: прежние назначения, результаты и ревью не переносятся. "
          "Исходный файл остаётся неизменным. Неизменённые многострочные записи сохраняются "
          "точно; при правке поля каждая строка — отдельная запись.")
+
+
+@dataclass(frozen=True)
+class _CIPreview:
+    context: _FormContext
+    values: tuple[str, str, tuple[str, ...]]
+    amended: TaskDefinition
 
 
 def _get(field: tkinter.Text) -> str:
@@ -122,7 +131,8 @@ class PlanEditor:
         self.saving = False
         self.quality_busy = False
         self.quality_preview: QualityAuthoringPreview | None = None
-        self._quality_selection: _QualityContext | None = None
+        self._quality_selection: _FormContext | None = None
+        self.ci_preview: _CIPreview | None = None
         self._closed = False
         self.window = tk.Toplevel(root)
         self.window.title("Редактировать копию плана" if source else "Создать план проекта")
@@ -131,6 +141,9 @@ class PlanEditor:
         self.logical_project = tk.StringVar(value=draft.logical_project)
         self.role = tk.StringVar(value="engineer")
         self.quality_summary = tk.StringVar(value="")
+        self.ci_repository = tk.StringVar(value="")
+        self.ci_branch = tk.StringVar(value="")
+        self.ci_summary = tk.StringVar(value="")
         self.status = tk.StringVar(value="Добавьте задачу и заполните цель и критерии." if not self.tasks else "Измените определения задач.")
         self._build(tk, ttk)
         width = min(900, max(480, root.winfo_width() - 24))
@@ -247,10 +260,34 @@ class PlanEditor:
         self.quality_prepare.grid(row=17, column=0, sticky="w", pady=(6, 2))
         details = ttk.Label(main, textvariable=self.quality_summary, justify="left", wraplength=300)
         details.grid(row=18, column=0, sticky="ew")
-        main.bind("<Configure>", lambda event: self._wrap(event.width, details), add="+")
         self.quality_apply = ttk.Button(main, text="Применить требования качества", command=self.apply_quality_authoring)
         self.quality_apply.grid(row=19, column=0, sticky="w", pady=(2, 6))
+        ci_details = self._build_ci_fields(tk, ttk, main)
+        main.bind("<Configure>", lambda event: self._wrap(event.width, details, ci_details), add="+")
         self.fields = (self.goal, self.criteria, self.scope, self.constraints, self.inputs, self.role_box, self.dependencies)
+
+    def _build_ci_fields(self, tk, ttk, main):
+        ttk.Label(main, text="Обязательные CI-проверки (только заявленные требования)",
+                  style="ProjectCardTitle.TLabel").grid(row=20, column=0, sticky="w", pady=(8, 2))
+        _field_label(tk, ttk, main, "Репозиторий CI · OWNER/REPO", "Укажите точный репозиторий сами.", 21)
+        repo = ttk.Entry(main, textvariable=self.ci_repository)
+        repo.grid(row=22, column=0, sticky="ew")
+        _field_label(tk, ttk, main, "Ветка CI", "Укажите точное имя ветки, без подстановок.", 23)
+        branch = ttk.Entry(main, textvariable=self.ci_branch)
+        branch.grid(row=24, column=0, sticky="ew")
+        self.ci_checks = _textbox(tk, ttk, main, "Обязательные ID CI · по одному на строку", 25, 4,
+                                  "Получите точные различимые ID от владельца политики. "
+                                  "Не угадывайте их по успешным запускам; разные источники должны различаться.")
+        self.ci_prepare = ttk.Button(main, text="Предпросмотр требований CI", command=self.prepare_ci_authoring)
+        self.ci_prepare.grid(row=27, column=0, sticky="w", pady=(4, 2))
+        details = ttk.Label(main, textvariable=self.ci_summary, justify="left", wraplength=300)
+        details.grid(row=28, column=0, sticky="ew")
+        self.ci_apply = ttk.Button(main, text="Применить требования CI", command=self.apply_ci_authoring)
+        self.ci_apply.grid(row=29, column=0, sticky="w", pady=2)
+        self.ci_cancel = ttk.Button(main, text="Отменить настройку CI", command=self.cancel_ci_authoring)
+        self.ci_cancel.grid(row=30, column=0, sticky="w", pady=(0, 6))
+        self.ci_fields = (repo, branch, self.ci_checks)
+        return details
 
     def _build_dependencies(self, tk, ttk, links) -> None:
         _field_label(tk, ttk, links, "Зависит от задач · выберите нужные (Ctrl/Shift)",
@@ -293,6 +330,7 @@ class PlanEditor:
 
     def _show(self, selected: str | None) -> None:
         self._clear_quality_preview()
+        self._clear_ci_preview()
         self.current = selected
         task = self._selected()
         self.tree.delete(*self.tree.get_children())
@@ -319,7 +357,7 @@ class PlanEditor:
 
     def _states(self) -> None:
         ready = not self.saving and not self.quality_busy
-        for widget in self.fields:
+        for widget in (*self.fields, *self.ci_fields):
             widget.configure(state="normal" if ready and self.current is not None else "disabled")
         self.project_entry.configure(state="normal" if ready else "disabled")
         self.add_button.configure(state="normal" if ready and len(self.tasks) < MAX_TASKS else "disabled")
@@ -328,6 +366,9 @@ class PlanEditor:
         self.cancel_button.configure(state="normal" if ready else "disabled")
         self.quality_prepare.configure(state="normal" if ready and self.current is not None else "disabled")
         self.quality_apply.configure(state="normal" if ready and self.quality_preview is not None else "disabled")
+        self.ci_prepare.configure(state="normal" if ready and self.current is not None else "disabled")
+        self.ci_apply.configure(state="normal" if ready and self.ci_preview is not None else "disabled")
+        self.ci_cancel.configure(state="normal" if ready and self.current is not None else "disabled")
 
     def _commit_or_message(self) -> bool:
         try:
@@ -389,7 +430,7 @@ class PlanEditor:
         self.quality_preview = self._quality_selection = None
         self.quality_summary.set("")
 
-    def _quality_context(self) -> _QualityContext | None:
+    def _form_context(self) -> _FormContext | None:
         token, task = self.context(self), self._selected()
         if self._closed or token is None or task is None:
             return None
@@ -423,7 +464,8 @@ class PlanEditor:
         if self.saving or self.quality_busy or self._closed:
             return
         self._clear_quality_preview()
-        context = self._quality_context()
+        self._clear_ci_preview()
+        context = self._form_context()
         if context is None:
             self._quality_failed("")
             return
@@ -439,7 +481,7 @@ class PlanEditor:
         except Exception:  # noqa: BLE001 - picker failure never supplies a selection.
             self._quality_failed("")
             return
-        if context != self._quality_context():
+        if context != self._form_context():
             self._quality_failed("")
             return
         if not policy:
@@ -450,8 +492,8 @@ class PlanEditor:
         self.start(partial(preview_quality_authoring, self.project, context[-1], policy),
                    partial(self._quality_prepared, context), failure=self._quality_failed)
 
-    def _quality_prepared(self, context: _QualityContext, preview: QualityAuthoringPreview) -> None:
-        if context != self._quality_context() or preview.project != self.project or preview.task != context[-1]:
+    def _quality_prepared(self, context: _FormContext, preview: QualityAuthoringPreview) -> None:
+        if context != self._form_context() or preview.project != self.project or preview.task != context[-1]:
             self._quality_failed("")
             return
         self.quality_preview, self._quality_selection = preview, context
@@ -463,7 +505,7 @@ class PlanEditor:
         if self.saving or self.quality_busy or self._closed or self.quality_preview is None:
             return
         preview, context = self.quality_preview, self._quality_selection
-        if context is None or context != self._quality_context():
+        if context is None or context != self._form_context():
             self._quality_failed("")
             return
         self.quality_busy = True
@@ -472,18 +514,84 @@ class PlanEditor:
         self.start(partial(apply_quality_authoring, preview), partial(self._quality_applied, context, preview),
                    failure=self._quality_failed)
 
-    def _quality_applied(self, context: _QualityContext, preview: QualityAuthoringPreview, updated: TaskDefinition) -> None:
+    def _quality_applied(self, context: _FormContext, preview: QualityAuthoringPreview, updated: TaskDefinition) -> None:
         task = self._selected()
-        if (context != self._quality_context() or self.quality_preview is not preview
+        if (context != self._form_context() or self.quality_preview is not preview
                 or task is None or task.id != updated.id):
             self._quality_failed("")
             return
-        self.tasks[self.tasks.index(task)] = updated
-        self.tree.item(updated.id, text=self._item_text(updated))
-        _set(self.inputs, _input_text(updated.inputs))
+        self._apply_definition(task, updated)
         self._clear_quality_preview()
         self.status.set("Три заявленных входа добавлены в черновик. Качество не проверено; файл ещё не записан.")
         self._quality_done()
+
+    def _apply_definition(self, task: TaskDefinition, updated: TaskDefinition) -> None:
+        # Keep the typed original so a later form read preserves multiline or unknown inputs.
+        self.tasks[self.tasks.index(task)] = updated
+        self.tree.item(updated.id, text=self._item_text(updated))
+        _set(self.inputs, _input_text(updated.inputs))
+
+    def _clear_ci_preview(self) -> None:
+        self.ci_preview = None
+        self.ci_summary.set("")
+
+    def _ci_values(self) -> tuple[str, str, tuple[str, ...]]:
+        return self.ci_repository.get(), self.ci_branch.get(), tuple(_get(self.ci_checks).split("\n"))
+
+    def _ci_failed(self, message: str) -> None:
+        self._clear_ci_preview()
+        self.status.set("RECHECK: " + message + " Черновик не изменён.")
+        self._states()
+
+    def prepare_ci_authoring(self) -> None:
+        if self.saving or self.quality_busy or self._closed:
+            return
+        self._clear_quality_preview()
+        self._clear_ci_preview()
+        context = self._form_context()
+        if context is None:
+            self._ci_failed("Выбор или поля задачи не подтверждены.")
+            return
+        values = self._ci_values()
+        try:
+            amended = declare_ci_requirements(context[-1], *values)
+        except PlanViewError as error:
+            self._ci_failed(str(error))
+            return
+        self.ci_preview = _CIPreview(context, values, amended)
+        repository, branch, checks = values
+        self.ci_summary.set("\n".join((
+            "Предпросмотр CI · задача " + amended.id,
+            "Репозиторий: " + repository,
+            "Ветка: " + branch,
+            "Обязательные ID (" + str(len(checks)) + "):",
+            *sorted(checks),
+            "SHA-256 списка: " + str(dict(amended.inputs)["ci_policy"]),
+            "Названия не подтверждают существование, полноту или прохождение CI. "
+            "Применить можно только три заявленных входа; файл не записывается.",
+        )))
+        self.status.set("Предпросмотр CI готов. Проверьте точные ID и явно примените.")
+        self._states()
+
+    def apply_ci_authoring(self) -> None:
+        preview, task = self.ci_preview, self._selected()
+        if self.saving or self.quality_busy or self._closed or preview is None:
+            return
+        if task is None or preview.context != self._form_context() or preview.values != self._ci_values():
+            self._ci_failed("Выбор задачи или требования CI изменились. Подготовьте предпросмотр заново.")
+            return
+        self._apply_definition(task, preview.amended)
+        self._clear_ci_preview()
+        self._clear_quality_preview()
+        self.status.set("Три заявленных входа CI добавлены в черновик. CI не проверялся; файл не записан.")
+        self._states()
+
+    def cancel_ci_authoring(self) -> None:
+        if self.saving or self.quality_busy or self._closed:
+            return
+        self._clear_ci_preview()
+        self.status.set("Настройка CI отменена. Введённые поля остаются в редакторе; черновик не изменён.")
+        self._states()
 
     def choose_path(self) -> str:
         from tkinter import filedialog

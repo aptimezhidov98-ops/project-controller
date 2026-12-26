@@ -3,7 +3,7 @@
 import hashlib
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -150,10 +150,22 @@ def _decode_ci_tasks(raw: bytes, project: str) -> dict[str, object]:
     return tasks
 
 
+def _valid_check_id(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 128 and value.isprintable() and value == value.strip()
+
+
+def ci_policy_digest(ids: Sequence[str]) -> str:
+    """Canonical digest of exact declared required check IDs; not a CI observation."""
+    if (not isinstance(ids, Sequence) or isinstance(ids, (str, bytes, bytearray)) or not 1 <= len(ids) <= 64
+            or not all(_valid_check_id(key) for key in ids) or len(set(ids)) != len(ids)):
+        raise ValueError("Invalid required CI check IDs.")
+    policy = json.dumps(sorted(ids), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(policy.encode("ascii")).hexdigest()
+
+
 def _valid_checks(value: object) -> bool:
     return (isinstance(value, dict) and 0 < len(value) <= 64
-            and all(isinstance(key, str) and 0 < len(key) <= 128 and key.isprintable()
-                    and key == key.strip() and isinstance(status, str) and status in _CONCLUSIONS
+            and all(_valid_check_id(key) and isinstance(status, str) and status in _CONCLUSIONS
                     for key, status in value.items()))
 
 
@@ -178,8 +190,7 @@ def _bind_record(proof: CIEvidence, task: dict, row: dict) -> None:
     for field in ("repository", "branch", "policy"):
         if proof[field] != inputs.get("ci_" + field):
             raise ValueError("Mismatched CI target or policy.")
-    policy = json.dumps(sorted(proof["checks"]), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-    if hashlib.sha256(policy.encode("ascii")).hexdigest() != proof["policy"]:
+    if ci_policy_digest(tuple(proof["checks"])) != proof["policy"]:
         raise ValueError("CI proof does not cover the expected check set.")
     expected_reference = f'https://github.com/{proof["repository"]}/commit/{proof["commit"]}'
     result = task.get("result")

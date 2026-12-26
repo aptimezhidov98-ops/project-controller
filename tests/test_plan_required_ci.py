@@ -22,6 +22,32 @@ REPO = "example/demo"
 POLICY = sha(raw(["tests"]))
 
 
+class CIPolicyDigestTests(unittest.TestCase):
+    def test_digest_matches_existing_compact_ascii_contract_without_normalizing_ids(self):
+        from project_controller.ci_admission import ci_policy_digest
+
+        ids = ("тест", "é", "workflow / build", "a", "A")
+        canonical = b'["A","a","workflow / build","\\u00e9","\\u0442\\u0435\\u0441\\u0442"]'
+        expected = sha(canonical)
+        self.assertEqual(ci_policy_digest(ids), expected)
+        self.assertEqual(ci_policy_digest(list(reversed(ids))), expected)
+        self.assertEqual(ci_policy_digest(("tests",)), POLICY)
+        self.assertNotEqual(ci_policy_digest(("A",)), ci_policy_digest(("a",)))
+        self.assertNotEqual(ci_policy_digest(("é",)), ci_policy_digest(("e\u0301",)))
+        self.assertEqual(ci_policy_digest(("x"*128,)), sha(raw(["x"*128])))
+        boundary = tuple(f"id-{i:02}" for i in range(64))
+        compact = ("[" + ",".join('"' + key + '"' for key in boundary) + "]").encode("ascii")
+        self.assertEqual(ci_policy_digest(boundary), sha(compact))
+
+    def test_digest_rejects_empty_duplicate_blank_nonprintable_and_oversize_ids(self):
+        from project_controller.ci_admission import ci_policy_digest
+
+        for ids in ((), ("",), (" ",), ("x", "x"), (" x",), ("x ",), ("x\n",), ("x\t",),
+                    ("x"*129,), tuple(str(i) for i in range(65)), ("x", 1), "tests", {"tests": "success"}, None):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                ci_policy_digest(ids)
+
+
 @unittest.skipUnless(git_fixture.GIT, "Git is required for exact CI result binding")
 class RequiredCITests(unittest.TestCase):
     def setUp(self):
@@ -85,6 +111,25 @@ class RequiredCITests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(self.invoke(evidence={**self.evidence, key: "wrong"})[0], 4)
         self.assertEqual(self.invoke(evidence=self.evidence, pin="2" * 64)[0], 4)
+
+    def test_exact_unicode_and_case_sensitive_policy_requires_every_declared_check(self):
+        ids = ("tests", "Build", "build", "тест")
+        expected_policy = sha(b'["Build","build","tests","\\u0442\\u0435\\u0441\\u0442"]')
+        fixture = self.suite.fixture
+        member = fixture.task
+        member["inputs"]["ci_policy"] = expected_policy
+        row = next(row for row in inspect_plan(fixture.plan)["tasks"] if row["id"] == TASK)
+        member["result"]["definition_revision"] = row["definition_revision"]
+        member["result"]["input_revision"] = member["review"]["input_revision"] = row["input_revision"]
+        self.suite.suite.plan_pin = fixture.write_plan()
+        evidence = {**self.evidence, "policy": expected_policy, "input_revision": row["input_revision"],
+                    "checks": dict.fromkeys(ids, "success")}
+        self.assertEqual(self.invoke(evidence=evidence)[0], 0)
+        for checks in ({"tests": "success"}, {**evidence["checks"], "other": "success"},
+                       {"BUILD": "success", **{key: "success" for key in ids if key != "Build"}}):
+            with self.subTest(checks=checks):
+                self.assertEqual(self.invoke(evidence={**evidence, "checks": checks})[0], 4)
+        self.assertEqual(self.invoke("D", evidence={**evidence, "checks": {"tests": "success"}})[0], 0)
 
     def test_failure_is_stop_and_empty_or_pending_is_recheck(self):
         for checks, expected in (({"tests": "failure"}, "stop"), ({}, "recheck"),

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from .ci_admission import ci_policy_digest
+from .github import GitHubError, is_literal_branch_ref, validate_repository
 from .project_plan_view import PlanObservation, PlanViewError, read_observed_plan
 from .task_plan import (
     MAX_BYTES,
@@ -93,6 +95,32 @@ def validate_definition(task: TaskDefinition) -> None:
             or len(set(task.depends_on)) != len(task.depends_on)):
         raise PlanViewError("Зависимости: недопустимые или повторяющиеся ID либо слишком много записей.")
     _validate_inputs(task.inputs)
+
+
+def declare_ci_requirements(task: TaskDefinition, repository: str, branch: str,
+                            check_ids: tuple[str, ...]) -> TaskDefinition:
+    """Only add a declared CI policy to an editable definition, without evidence."""
+    validate_definition(task)
+    if any(key.startswith("ci_") for key, _ in task.inputs) or len(task.inputs) + 3 > MAX_ENTRIES:
+        raise PlanViewError("Уже есть входы CI или недостаточно места для трёх новых входов; прежние ключи не заменяются.")
+    _text(repository, "Репозиторий CI", 128)
+    _text(branch, "Ветка CI", 128)
+    try:
+        validate_repository(repository)
+    except GitHubError as error:
+        raise PlanViewError("Репозиторий CI: нужен точный OWNER/REPO.") from error
+    if not is_literal_branch_ref(branch):
+        raise PlanViewError("Ветка CI: нужно точное имя ветки без сокращений и пробелов.")
+    try:
+        policy = ci_policy_digest(check_ids)
+    except ValueError as error:
+        raise PlanViewError("Нужны 1–64 разных точных ID проверок до 128 печатных символов; "
+                            "пустые строки и внешние пробелы недопустимы.") from error
+    amended = replace(task, inputs=task.inputs + (
+        ("ci_repository", repository), ("ci_branch", branch), ("ci_policy", policy),
+    ))
+    validate_definition(amended)
+    return amended
 
 
 _GRAPH_ERRORS = {
