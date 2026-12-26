@@ -14,6 +14,7 @@ from typing import Literal
 
 from .admission import relevant_tasks, requires_quality
 from .ci_admission import requires_ci
+from .handoff import looks_sensitive
 from .local_file import (
     LocalFileError,
     is_windows_reserved,
@@ -29,7 +30,7 @@ from .quality import (
     evaluate_quality_file,
     is_source_label,
 )
-from .quality_manifest import CHANGE_SET_MODE
+from .quality_manifest import CHANGE_SET_MODE, valid_labels
 from .repair_state import repair_attempt_candidate, repair_source_candidate
 from .source_paths import permitted_manifest_path
 from .task_plan import (
@@ -88,6 +89,7 @@ class TaskObservation:
     review_candidate: bool = False
     repair_candidate: bool = False
     repair_assignment: str | None = None
+    base_binding_candidate: bool = False
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -397,8 +399,31 @@ def _visible(value: str) -> str:
     return value
 
 
+def base_binding_target(task_id: str, tasks: dict[str, dict], rows: dict[str, dict]) -> tuple[str, set[str]] | None:
+    """Structural candidate only, from one inspected plan; acceptance still needs evidence."""
+    task = tasks.get(task_id)
+    if task is None or looks_sensitive(task_id):
+        return None
+    inputs, dependencies = task["inputs"], task["depends_on"]
+    if (len(dependencies) != 1 or inputs.get("quality_mode") != CHANGE_SET_MODE
+            or "quality_base_commit" not in inputs or inputs["quality_base_commit"] is not None
+            or "quality_original" in inputs or not is_input_revision(inputs.get("quality_policy"))
+            or any(value is None for key, value in inputs.items() if key != "quality_base_commit")
+            or not valid_labels(task["scope"], minimum=2)):
+        return None
+    predecessor = dependencies[0]
+    if (looks_sensitive(predecessor) or rows[predecessor]["stage"] != "accepted"
+            or tasks[predecessor]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
+        return None
+    affected = {key for key in tasks if task_id in relevant_tasks(key, tasks)}
+    if any({"assignment_id", "result", "review"} & tasks[key].keys() for key in affected):
+        return None
+    return predecessor, affected
+
+
 def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
     tasks = {item["id"]: item for item in plan["tasks"]}
+    rows = {row["id"]: row for row in report["tasks"]}
     observations = []
     for row in report["tasks"]:
         task = tasks[row["id"]]
@@ -420,6 +445,7 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
             and task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
             repair_source_candidate(task, row),
             task["assignment_id"] if repair_attempt_candidate(plan["project"], task, row) else None,
+            base_binding_target(row["id"], tasks, rows) is not None,
         ))
     return tuple(observations)
 
