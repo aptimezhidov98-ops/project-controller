@@ -1870,7 +1870,8 @@ class ProjectTaskPanel:
         self.strict_draft = None
         self._render()
         self.editor = PlanEditor(self.tk, self.ttk, self.root, project, draft, source=source,
-                                 submit=self._save_editor, closed=self._editor_closed)
+                                 submit=self._save_editor, closed=self._editor_closed, start=self.start,
+                                 context=self._editor_context, changed=self.changed)
         self.status.set("Редактор плана открыт. Файл записывается только при явном сохранении.")
         self.changed()
 
@@ -1894,6 +1895,9 @@ class ProjectTaskPanel:
             self._open_editor(project, draft, source)
         else:
             self.changed()
+
+    def _editor_context(self, editor: PlanEditor) -> int | None:
+        return self._generation if self.editor is editor and self.project == editor.project else None
 
     def _editor_closed(self, editor: PlanEditor, saved: bool) -> None:
         if self.editor is editor:

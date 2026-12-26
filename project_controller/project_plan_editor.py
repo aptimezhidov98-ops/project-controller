@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING
 
 from .plan_authoring import (
@@ -12,6 +13,13 @@ from .plan_authoring import (
     validate_definition,
 )
 from .project_plan_view import PlanObservation, PlanViewError
+from .project_quality_authoring import (
+    QualityAuthoringPreview,
+    apply_quality_authoring,
+    preview_quality_authoring,
+    quality_authoring_text,
+    validate_quality_authoring_target,
+)
 from .task_plan import MAX_TASKS
 from .workspace_presentation import hint_button, scroll_surface
 from .workspace_store import Project
@@ -20,6 +28,7 @@ if TYPE_CHECKING:
     import tkinter
 
 _UNKNOWN = " — неизвестно"
+_QualityContext = tuple[int, str, tuple[TaskDefinition, ...], TaskDefinition]
 _COPY = ("Копия для нового планирования: прежние назначения, результаты и ревью не переносятся. "
          "Исходный файл остаётся неизменным. Неизменённые многострочные записи сохраняются "
          "точно; при правке поля каждая строка — отдельная запись.")
@@ -100,21 +109,28 @@ class PlanEditor:
     def __init__(self, tk, ttk, root: tkinter.Tk, project: Project, draft: PlanDraft, *,
                  source: PlanObservation | None,
                  submit: Callable[[PlanEditor, PlanDraft, str, Callable[[], None] | None], None],
-                 closed: Callable[[PlanEditor, bool], None]) -> None:
+                 closed: Callable[[PlanEditor, bool], None], start: Callable[..., None],
+                 context: Callable[[PlanEditor], int | None], changed: Callable[[], None]) -> None:
         self.project, self.source, self.baseline = project, source, draft
         self.submit, self.closed = submit, closed
+        self.start, self.context, self.changed = start, context, changed
         self.tasks = list(draft.tasks)
         self.current: str | None = None
         self.dependency_ids: tuple[str, ...] = ()
         self._next = 1
         self._used_ids = {task.id for task in self.tasks}
         self.saving = False
+        self.quality_busy = False
+        self.quality_preview: QualityAuthoringPreview | None = None
+        self._quality_selection: _QualityContext | None = None
+        self._closed = False
         self.window = tk.Toplevel(root)
         self.window.title("Редактировать копию плана" if source else "Создать план проекта")
         self.window.transient(root)
         self.window.protocol("WM_DELETE_WINDOW", self.request_close)
         self.logical_project = tk.StringVar(value=draft.logical_project)
         self.role = tk.StringVar(value="engineer")
+        self.quality_summary = tk.StringVar(value="")
         self.status = tk.StringVar(value="Добавьте задачу и заполните цель и критерии." if not self.tasks else "Измените определения задач.")
         self._build(tk, ttk)
         width = min(900, max(480, root.winfo_width() - 24))
@@ -227,6 +243,13 @@ class PlanEditor:
         ttk.Label(main, text="Входы — заявленные версии, не доказательства. Ссылки не открываются. "
                   "Неизменённые многострочные записи копии сохраняются точно; при правке поля каждая строка — отдельная запись.",
                   justify="left", wraplength=300).grid(row=16, column=0, sticky="ew", pady=(4, 0))
+        self.quality_prepare = ttk.Button(main, text="Настроить проверку качества…", command=self.prepare_quality_authoring)
+        self.quality_prepare.grid(row=17, column=0, sticky="w", pady=(6, 2))
+        details = ttk.Label(main, textvariable=self.quality_summary, justify="left", wraplength=300)
+        details.grid(row=18, column=0, sticky="ew")
+        main.bind("<Configure>", lambda event: self._wrap(event.width, details), add="+")
+        self.quality_apply = ttk.Button(main, text="Применить требования качества", command=self.apply_quality_authoring)
+        self.quality_apply.grid(row=19, column=0, sticky="w", pady=(2, 6))
         self.fields = (self.goal, self.criteria, self.scope, self.constraints, self.inputs, self.role_box, self.dependencies)
 
     def _build_dependencies(self, tk, ttk, links) -> None:
@@ -269,6 +292,7 @@ class PlanEditor:
         return f"{task.id} · " + (" ".join(task.goal.split())[:55] or "Новая задача")
 
     def _show(self, selected: str | None) -> None:
+        self._clear_quality_preview()
         self.current = selected
         task = self._selected()
         self.tree.delete(*self.tree.get_children())
@@ -294,7 +318,7 @@ class PlanEditor:
         self._states()
 
     def _states(self) -> None:
-        ready = not self.saving
+        ready = not self.saving and not self.quality_busy
         for widget in self.fields:
             widget.configure(state="normal" if ready and self.current is not None else "disabled")
         self.project_entry.configure(state="normal" if ready else "disabled")
@@ -302,6 +326,8 @@ class PlanEditor:
         self.delete_button.configure(state="normal" if ready and self.current is not None else "disabled")
         self.save_button.configure(state="normal" if ready else "disabled")
         self.cancel_button.configure(state="normal" if ready else "disabled")
+        self.quality_prepare.configure(state="normal" if ready and self.current is not None else "disabled")
+        self.quality_apply.configure(state="normal" if ready and self.quality_preview is not None else "disabled")
 
     def _commit_or_message(self) -> bool:
         try:
@@ -315,14 +341,14 @@ class PlanEditor:
         selected = self.tree.selection()
         if not selected or selected[0] == self.current:
             return
-        if self.saving or not self._commit_or_message():
+        if self.saving or self.quality_busy or not self._commit_or_message():
             self.tree.selection_set(self.current or ())
             return
         self._show(selected[0])
         self.status.set("Поля задачи сохранены в редакторе, но файл ещё не записан.")
 
     def add_task(self) -> None:
-        if self.saving or len(self.tasks) >= MAX_TASKS or not self._commit_or_message():
+        if self.saving or self.quality_busy or len(self.tasks) >= MAX_TASKS or not self._commit_or_message():
             return
         while f"T{self._next}" in self._used_ids:
             self._next += 1
@@ -340,7 +366,7 @@ class PlanEditor:
 
     def delete_task(self) -> None:
         task = self._selected()
-        if self.saving or task is None:
+        if self.saving or self.quality_busy or task is None:
             return
         references = [other.id for other in self.tasks if task.id in other.depends_on]
         if references:
@@ -359,6 +385,106 @@ class PlanEditor:
         except PlanViewError:
             return True
 
+    def _clear_quality_preview(self) -> None:
+        self.quality_preview = self._quality_selection = None
+        self.quality_summary.set("")
+
+    def _quality_context(self) -> _QualityContext | None:
+        token, task = self.context(self), self._selected()
+        if self._closed or token is None or task is None:
+            return None
+        try:
+            return token, self.logical_project.get(), tuple(self.tasks), self._form(task)
+        except PlanViewError:
+            return None
+
+    def choose_quality_policy(self) -> str:
+        from tkinter import filedialog
+
+        value = filedialog.askopenfilename(parent=self.window, initialdir=self.project.path,
+                                           title="Выберите существующую политику качества JSON v1",
+                                           filetypes=(("JSON", "*.json"),))
+        return value if isinstance(value, str) else ""
+
+    def _quality_done(self) -> None:
+        self.quality_busy = False
+        if not self._closed:
+            self._states()
+        self.changed()
+
+    def _quality_failed(self, message: str) -> None:
+        if not self._closed:
+            self._clear_quality_preview()
+            reason = message or "Выбор или поля не подтверждены. Подготовьте настройку заново."
+            self.status.set("RECHECK: " + reason + " Черновик не изменён.")
+        self._quality_done()
+
+    def prepare_quality_authoring(self) -> None:
+        if self.saving or self.quality_busy or self._closed:
+            return
+        self._clear_quality_preview()
+        context = self._quality_context()
+        if context is None:
+            self._quality_failed("")
+            return
+        try:
+            validate_quality_authoring_target(context[-1])
+        except PlanViewError as error:
+            self._quality_failed(str(error))
+            return
+        self.quality_busy = True
+        self._states()
+        try:
+            policy = self.choose_quality_policy()
+        except Exception:  # noqa: BLE001 - picker failure never supplies a selection.
+            self._quality_failed("")
+            return
+        if context != self._quality_context():
+            self._quality_failed("")
+            return
+        if not policy:
+            self.status.set("Выбор политики отменён. Черновик не изменён.")
+            self._quality_done()
+            return
+        self.status.set("Проверяю выбранную политику и область, без изменения черновика…")
+        self.start(partial(preview_quality_authoring, self.project, context[-1], policy),
+                   partial(self._quality_prepared, context), failure=self._quality_failed)
+
+    def _quality_prepared(self, context: _QualityContext, preview: QualityAuthoringPreview) -> None:
+        if context != self._quality_context() or preview.project != self.project or preview.task != context[-1]:
+            self._quality_failed("")
+            return
+        self.quality_preview, self._quality_selection = preview, context
+        self.quality_summary.set(quality_authoring_text(preview))
+        self.status.set("Предпросмотр готов. Проверьте его и явно примените; поля пока не изменены.")
+        self._quality_done()
+
+    def apply_quality_authoring(self) -> None:
+        if self.saving or self.quality_busy or self._closed or self.quality_preview is None:
+            return
+        preview, context = self.quality_preview, self._quality_selection
+        if context is None or context != self._quality_context():
+            self._quality_failed("")
+            return
+        self.quality_busy = True
+        self._states()
+        self.status.set("Повторно сверяю данные для заполнения входов…")
+        self.start(partial(apply_quality_authoring, preview), partial(self._quality_applied, context, preview),
+                   failure=self._quality_failed)
+
+    def _quality_applied(self, context: _QualityContext, preview: QualityAuthoringPreview, updated: TaskDefinition) -> None:
+        task = self._selected()
+        if (context != self._quality_context() or self.quality_preview is not preview
+                or task is None or task.id != updated.id):
+            self._quality_failed("")
+            return
+        self.tasks[self.tasks.index(task)] = updated
+        self.tree.item(updated.id, text=self._item_text(updated))
+        _set(self.inputs, _input_text(updated.inputs))
+        self._clear_quality_preview()
+        self.status.set("Три заявленных входа добавлены в черновик. Качество не проверено; файл ещё не записан.")
+        self._quality_done()
+
     def choose_path(self) -> str:
         from tkinter import filedialog
         value = filedialog.asksaveasfilename(parent=self.window, initialdir=self.project.path,
@@ -368,7 +494,7 @@ class PlanEditor:
         return value if isinstance(value, str) else ""
 
     def save(self, *, after: Callable[[], None] | None = None) -> None:
-        if self.saving or not self._commit_or_message():
+        if self.saving or self.quality_busy or not self._commit_or_message():
             return
         draft = PlanDraft(self.logical_project.get(), tuple(self.tasks))
         try:
@@ -399,8 +525,8 @@ class PlanEditor:
         return messagebox.askyesnocancel("Несохранённый план", "Да — сохранить новый файл. Нет — отбросить черновик. Отмена — остаться в редакторе.", parent=self.window)
 
     def request_close(self, after: Callable[[], None] | None = None) -> None:
-        if self.saving:
-            self.status.set("Дождитесь окончания сохранения перед закрытием.")
+        if self.saving or self.quality_busy:
+            self.status.set("Дождитесь окончания локальной операции перед закрытием.")
             return
         choice = self.decide_close() if self._dirty() else False
         if choice is True:
@@ -409,6 +535,7 @@ class PlanEditor:
             self.finished(after)
 
     def finished(self, after: Callable[[], None] | None = None, *, saved: bool = False) -> None:
+        self._closed = True
         self.window.grab_release()
         self.window.destroy()
         self.closed(self, saved)
