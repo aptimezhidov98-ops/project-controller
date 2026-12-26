@@ -70,6 +70,46 @@ class PlanAuthoringTests(unittest.TestCase):
         self.assertEqual(snapshot.tasks[0].policy_pin, 'a' * 64)
         self.assertEqual(read_snapshot(str(self.target))['tasks'][0]['inputs'], {'input': None, 'quality_policy': 'a' * 64})
 
+    def test_ci_declaration_adds_only_three_inputs_and_preserves_old_quality_and_multiline(self):
+        from project_controller.plan_authoring import declare_ci_requirements
+
+        old = replace(self.a, inputs=(("quality_policy", "a"*64), ("quality_mode", "python_regular_change_set_v1"),
+                                      ("quality_base_commit", None), ("declared", "one=version\ncontinued"), ("unknown", None)))
+        ids = ("workflow / test", "Build", "build", "тест")
+        expected_policy = hashlib.sha256(
+            b'["Build","build","workflow / test","\\u0442\\u0435\\u0441\\u0442"]').hexdigest()
+        with (patch("subprocess.Popen", side_effect=AssertionError("unexpected process")),
+              patch("socket.create_connection", side_effect=AssertionError("unexpected network"))):
+            amended = declare_ci_requirements(old, "owner/repo", "release/main", ids)
+        self.assertEqual(amended, replace(old, inputs=old.inputs + (
+            ("ci_repository", "owner/repo"), ("ci_branch", "release/main"), ("ci_policy", expected_policy))))
+        self.assertEqual(amended.inputs[:len(old.inputs)], old.inputs)
+        self.assertFalse(self.target.exists())
+        self.save(replace(self.draft, tasks=(amended, self.b)))
+        self.assertEqual(read_snapshot(str(self.target))["tasks"], [amended.document(), self.b.document()])
+
+    def test_ci_declaration_refuses_conflicts_limits_and_invalid_target(self):
+        from project_controller.plan_authoring import declare_ci_requirements
+
+        for key in ("ci_repository", "ci_branch", "ci_policy", "ci_future"):
+            old = replace(self.a, inputs=((key, None),))
+            with self.subTest(key=key), self.assertRaises(PlanViewError):
+                declare_ci_requirements(old, "owner/repo", "main", ("tests",))
+            self.assertEqual(old.inputs, ((key, None),))
+        last = replace(self.a, inputs=tuple((f"v{i}", "known") for i in range(29)))
+        self.assertEqual(len(declare_ci_requirements(last, "owner/repo", "main", ("tests",)).inputs), 32)
+        old = replace(self.a, inputs=tuple((f"v{i}", "known") for i in range(30)))
+        with self.assertRaises(PlanViewError):
+            declare_ci_requirements(old, "owner/repo", "main", ("tests",))
+        for repo, branch, ids in (("bad", "main", ("tests",)), (" owner/repo", "main", ("tests",)),
+                                  ("owner/repo", "", ("tests",)), ("owner/repo", "refs/../alias", ("tests",)),
+                                  ("owner/repo", "main ", ("tests",)), ("owner/repo", "x"*129, ("tests",)),
+                                  ("owner/repo", "main", ("tests", "tests")), ("owner/repo", "main", ("",))):
+            with self.subTest(repo=repo, branch=branch, ids=ids), self.assertRaises(PlanViewError):
+                declare_ci_requirements(self.a, repo, branch, ids)
+        self.assertEqual(self.a.inputs, ())
+        self.assertFalse(self.target.exists())
+
     def test_invalid_definitions_rejected_before_temp_or_target_write(self):
         cases = (
             replace(self.draft, tasks=()), replace(self.draft, logical_project='не ASCII'),
