@@ -100,7 +100,7 @@ class TaskObservation:
         if not self.labels:
             return "RECHECK: в области задачи нет поддерживаемого конкретного файла Python."
         if self.change_set:
-            return "Многофайловое изменение проверяется во вкладке «Проверка и приёмка»."
+            return "Многофайловое изменение проверяется в разделе «Проверка и приёмка»."
         if not self.policy_pin or not self.original_pin:
             return "RECHECK: план не закрепляет SHA-256 политики и исходного файла."
         return None

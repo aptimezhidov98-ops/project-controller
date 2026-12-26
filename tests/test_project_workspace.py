@@ -63,19 +63,25 @@ class TreeWidget(Mock):
     def __init__(self):
         super().__init__()
         self.ids = []
+        self.parents = {}
         self.selected = ()
-        self.get_children.side_effect = lambda: tuple(self.ids)
+        self.get_children.side_effect = lambda parent="": tuple(i for i in self.ids if self.parents[i] == parent)
         self.insert.side_effect = self._insert
         self.delete.side_effect = self._delete
         self.selection.side_effect = lambda: self.selected
         self.selection_set.side_effect = self._select
         self.selection_remove.side_effect = lambda *args: self._select(())
 
-    def _insert(self, *args, iid, **kwargs):
+    def _insert(self, parent, _index, *, iid, **kwargs):
         self.ids.append(iid)
+        self.parents[iid] = parent
 
     def _delete(self, *args):
-        self.ids = [i for i in self.ids if i not in args]
+        for iid in args:
+            self._delete(*self.get_children(iid))
+            if iid in self.ids:
+                self.ids.remove(iid)
+                self.parents.pop(iid)
 
     def _select(self, value):
         self.selected = (value,) if isinstance(value, str) else tuple(value)
@@ -120,13 +126,22 @@ class WorkspaceViewTests(unittest.TestCase):
 
     def build(self):
         window = Mock()
+        window.winfo_fpixels.return_value = 240.0
+        window.winfo_width.return_value = 1040
+        window.winfo_height.return_value = 620
+        window.tk.call.return_value = 200
         parent = Mock()
         parent.after.side_effect = lambda _, callback: self.callbacks.append(callback)
         tk = SimpleNamespace(StringVar=Variable, Toplevel=Mock(side_effect=lambda *a, **k: Mock()),
                              Text=Mock(side_effect=lambda *a, **k: TextWidget()),
+                             Canvas=Mock(side_effect=lambda *a, **k: Mock()),
                              Listbox=Mock(side_effect=lambda *a, **k: ListboxWidget()))
         widgets = SimpleNamespace(**{name: Mock(side_effect=lambda *a, **k: Mock()) for name in
-                                     ("Frame", "Label", "Button", "Scrollbar", "Style", "Notebook", "Combobox", "Entry")})
+                                     ("Frame", "Label", "Button", "Scrollbar", "Style", "Notebook", "Combobox", "Entry", "Separator")})
+        style = Mock()
+        style.theme_names.return_value = ("clam",)
+        style.element_names.return_value = ()
+        widgets.Style.side_effect = lambda *a, **k: style
         widgets.Treeview = Mock(side_effect=lambda *a, **k: TreeWidget())
         thread = patch("project_controller.project_workspace.Thread", side_effect=lambda *, target, daemon:
                        SimpleNamespace(start=target))
@@ -346,20 +361,27 @@ class WorkspaceViewTests(unittest.TestCase):
         first_id = view.project.id
         view.welcome.grid_remove.assert_called()
         view.sections.grid.assert_called()
-        tabs = [c.kwargs["text"] for c in view.sections.add.call_args_list]
-        self.assertEqual(tabs, ["Мои записи", "План задач", "Лимиты (оценка)"])
+        routes = [c.kwargs["text"] for c in view.project_tree.insert.call_args_list
+                  if c.args[0] == first_id]
+        self.assertEqual(routes, ["Рабочая область", "Чат с ИИ · не подключён", "Заметки и поручения",
+                                  "План задач", "Проверка и приёмка", "Лимиты (оценка)"])
         self.assertIn(str(self.first), view.location.get())
         self.assertIn("доступна", view.location.get())
         other = self.second / self.first.name
         other.mkdir()
         self.add(other)
         self.assertNotEqual(view.project.id, first_id)
-        self.assertEqual(set(view.project_tree.ids), {first_id, view.project.id})
+        self.assertEqual(set(view.project_tree.get_children()), {first_id, view.project.id})
         self.assertIn(str(other), view.location.get())
         other.rmdir()
         view._load_project(view.project)
         self.drain()
         self.assertIn("только для чтения", view.location.get())
+        view.tasks.create.configure.assert_called_with(state="disabled")
+        view.tasks.choose.configure.assert_called_with(state="disabled")
+        view.tasks.edit.configure.assert_called_with(state="disabled")
+        view.tasks.choose_plan()
+        self.task_file.assert_not_called()
 
     def test_same_name_same_parent_and_replaced_path_are_distinct_before_selection(self):
         first = self.first / "work" / "demo"
@@ -375,13 +397,13 @@ class WorkspaceViewTests(unittest.TestCase):
         first.mkdir()
         self.add(first)
         replacement = self.view.project
-        labels = {c.kwargs["iid"]: c.kwargs["text"] for c in self.view.project_tree.insert.call_args_list}
+        labels = {c.kwargs["iid"]: c.kwargs["text"] for c in self.view.project_tree.insert.call_args_list if c.args[0] == ""}
         rows = [labels[p.id] for p in (old, other, replacement)]
         self.assertEqual(len(set(rows)), 3)
         for row, project in zip(rows, (old, other, replacement)):
             self.assertTrue(row.startswith(f"№{project.seq} "))
             self.assertTrue("demo" in row)
-            self.assertTrue(str(self.root) not in row)
+            self.assertIn(project.path, row)
         self.assertIn(f"№{replacement.seq} ", self.view.location.get())
         self.view.project_tree.selection_set(old.id)
         self.view.project_selected()
@@ -394,6 +416,111 @@ class WorkspaceViewTests(unittest.TestCase):
         self.drain()
         loaded = {c.kwargs["iid"]: c.kwargs["text"] for c in restarted.project_tree.insert.call_args_list}
         self.assertEqual(labels, loaded)
+
+    def test_six_project_routes_keep_one_plan_and_guard_unsaved_notes(self):
+        view = self.view
+        self.prepare("не потерять")
+        tasks, resources = view.tasks, view.resources
+        self.make_task_files()
+        tasks.choose_plan()
+        self.drain()
+        plan = tasks.observation
+        self.assertIsNotNone(plan)
+        self.decide.return_value = None
+        view.project_tree.selection_set("section:review")
+        view.project_selected()
+        self.assertEqual(view.section, "notes")
+        self.assertEqual(view.composer.content, "не потерять")
+        self.assertEqual(view.project_tree.selection(), ("section:notes",))
+        self.decide.return_value = False
+        for section in ("work", "chat", "notes", "plan", "review", "resources"):
+            view.project_tree.selection_set("section:" + section)
+            view.project_selected()
+            self.drain()
+            self.assertEqual(view.section, section)
+            self.assertIs(view.tasks, tasks)
+            self.assertIs(view.resources, resources)
+            self.assertIs(tasks.observation, plan)
+        view.open_section("review")
+        self.assertTrue(tasks._showing_review)
+        tasks.review_page.grid.assert_called()
+        tasks.plan_page.grid_remove.assert_called()
+        tasks.toggle_draft()
+        tasks.draft_page.grid.assert_called()
+        view.open_section("plan")
+        self.assertFalse(tasks._showing_review)
+        tasks.plan_page.grid.assert_called()
+        self.assertIs(tasks.observation, plan)
+        self.assertEqual(len(tasks.review_stages), 4)
+        selected = view.project
+        view.open_index()
+        self.assertEqual(view.project_tree.get_children(selected.id), ())
+        view.project_tree.selection_set(selected.id)
+        view.project_selected()
+        self.assertEqual(view.section, "work")
+        self.assertIs(view.project, selected)
+        self.assertIs(tasks.observation, plan)
+        self.assertIsNone(view.pending)
+        self.assertEqual(self.store.conversations(view.project.id).items, ())
+        self.assertIn("не подключён", view.chat_message.get())
+
+    def test_ux2_routes_show_layout_and_local_status_without_new_domain_state(self):
+        view = self.view
+        self.add(self.first)
+        view.open_section("notes")
+        view.notes_empty.grid.assert_called()
+        view.notes_content.grid_remove.assert_called()
+        first_note = next(c.kwargs["command"] for c in self.widgets.Button.call_args_list
+                          if c.args and c.args[0] is view.notes_empty and c.kwargs["text"] == "Новая группа записей")
+        first_note()
+        view.notes_empty.grid_remove.assert_called()
+        view.notes_content.grid.assert_called()
+        view.composer.content = "локальная запись"
+        view.decide = Mock(return_value=True)
+        view.open_section("chat")
+        self.drain()
+        self.assertIn("Сохранено локально", view.status.get())
+        labels = [c.kwargs for c in self.widgets.Label.call_args_list if c.args and c.args[0] is view.context_header]
+        self.assertTrue(any(label.get("textvariable") is view.status for label in labels))
+        view.chat_composer.configure.assert_called_with(state="disabled")
+        self.assertEqual(len(self.store.conversations(view.project.id).items), 1)
+        self.make_task_files()
+        view.open_section("plan")
+        panel = view.tasks
+        panel.choose_plan()
+        self.drain()
+        panel._layout_plan(wide=True)
+        panel.plan_tasks_card.grid.assert_called_with(row=0, column=0, sticky="nsew", padx=4, pady=4)
+        panel.plan_details_card.grid.assert_called_with(row=0, column=1, sticky="nsew", padx=4, pady=4)
+        view.open_section("review")
+        task = next(item for item in panel.observation.tasks if item.id == "B")
+        panel.review_task.set(f"{task.id} · {task.goal}")
+        panel.review_task_selected()
+        self.assertEqual(panel.task_id, "B")
+        panel._layout_review_controls(wide=False)
+        panel.review_result.grid.assert_called_with(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+        panel.review_stages[0].grid.assert_called_with(row=3, column=0, sticky="nsew", padx=4, pady=4)
+        view.open_section("resources")
+        self.assertIsNotNone(view.resources.conditions_card)
+        self.assertIsNotNone(view.resources.result_card)
+        view.resources.conditions_card.grid.assert_called_with(row=0, column=0, sticky="ew", padx=4, pady=4)
+        view.resources.result_card.grid.assert_called_with(row=1, column=0, sticky="nsew", padx=4, pady=4)
+
+    def test_plan_editor_has_single_form_and_no_tab_switch(self):
+        self.add(self.first)
+        self.view.open_section("plan")
+        before = self.widgets.Notebook.call_count
+        self.view.tasks.create_plan()
+        editor = self.view.tasks.editor
+        self.assertIsNotNone(editor)
+        self.assertEqual(self.widgets.Notebook.call_count, before)
+        self.assertIsNotNone(editor.form_body)
+        self.assertEqual(len(editor.fields), 7)
+        editor.window.geometry.assert_called_with("900x596")
+        editor._layout_form(wide=False)
+        editor.form_fields.grid.assert_called_with(row=4, column=0, sticky="nsew", padx=6, pady=4)
+        editor._layout_form(wide=True)
+        editor.form_fields.grid.assert_called_with(row=3, column=1, sticky="nsew", padx=6, pady=4)
 
     def test_return_restores_project_control_not_a_help_control_or_destroyed_widget(self):
         control = Mock(master=self.view.parent)
@@ -455,6 +582,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertEqual(self.store.messages(project.id, conv.id).items[0].body, body)
         self.assertEqual(self.view.composer.content, "")
         self.assertIn(body, self.view.history.content)
+        self.assertIn("note:" + conv.id, self.view.project_tree.get_children("section:notes"))
         self.assertIn("Сохранено локально", self.view.status.get())
         self.assertNotIn("Учебный помощник", self.view.history.content)
         buttons["Копировать текст"]()
@@ -470,8 +598,8 @@ class WorkspaceViewTests(unittest.TestCase):
         restarted.project_tree.selection_set(project.id)
         restarted.project_selected()
         self.drain()
-        restarted.conversation_tree.selection_set(conv.id)
-        restarted.conversation_selected()
+        restarted.project_tree.selection_set("note:" + conv.id)
+        restarted.project_selected()
         self.drain()
         self.assertIn(body, restarted.history.content)
         self.assertNotIn("Other", restarted.history.content)
@@ -556,15 +684,15 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.view.composer.content = "unsaved"
         self.decide.return_value = None
-        self.view.conversation_tree.selection_set(first)
-        self.view.conversation_selected()
+        self.view.project_tree.selection_set("note:" + first)
+        self.view.project_selected()
         self.drain()
         self.assertEqual(self.view.conversation_id, second)
-        self.assertEqual(self.view.conversation_tree.selection(), (second,))
+        self.assertEqual(self.view.project_tree.selection(), ("note:" + second,))
         self.assertEqual(self.view.composer.content, "unsaved")
         self.decide.return_value = False
-        self.view.conversation_tree.selection_set(first)
-        self.view.conversation_selected()
+        self.view.project_tree.selection_set("note:" + first)
+        self.view.project_selected()
         self.drain()
         self.assertEqual(self.view.conversation_id, first)
         self.assertIn("one", self.view.history.content)

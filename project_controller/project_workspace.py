@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from .project_resources import ProjectResourcePanel
 from .project_task_panel import ProjectTaskPanel
+from .workspace_presentation import hint_button, scroll_surface
 from .workspace_store import (
     Conversation,
     Draft,
@@ -30,25 +31,70 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 _BOUNDARY = ("Записи не отправляются модели и не становятся задачами. "
-             "Проверки — в разделе «План задач», условные остатки — в «Лимиты (оценка)».")
+             "Проверки — в разделе «Проверка и приёмка», условные остатки — в «Лимиты (оценка)».")
 _LOCAL = "Текст сохраняется на этом компьютере. Не вводите пароли и ключи."
 
+_SECTIONS = {
+    "work": "Рабочая область",
+    "chat": "Чат с ИИ",
+    "notes": "Заметки и поручения",
+    "plan": "План задач",
+    "review": "Проверка и приёмка",
+    "resources": "Лимиты (оценка)",
+}
 
-def _configure_styles(ttk, root) -> None:
+
+def _color_button_layout(style) -> None:
+    # Native Windows themes can ignore ttk background colors. Borrow only the
+    # standard Tk clam border for our two named styles, not the global theme.
+    if "clam" not in style.theme_names():
+        return
+    if "ProjectButton.border" not in style.element_names():
+        style.element_create("ProjectButton.border", "from", "clam", "Button.border")
+    layout = [("ProjectButton.border", {"sticky": "nswe", "children": [
+        ("Button.focus", {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [
+                ("Button.label", {"sticky": "nswe"}),
+            ]}),
+        ]}),
+    ]})]
+    for name in ("ProjectPrimary.TButton", "ProjectNav.TButton"):
+        style.layout(name, layout)
+
+
+def configure_workspace_styles(ttk, root) -> None:
     style = ttk.Style(root)
-    style.configure("ProjectShell.TFrame", background="#262b31")
-    style.configure("ProjectShell.TLabel", background="#262b31", foreground="#f2f5f8",
-                    font="TkHeadingFont")
-    style.configure("ProjectPaper.TFrame", background="#fafbfd")
-    style.configure("ProjectPaper.TLabel", background="#fafbfd", foreground="#202934")
-    style.configure("ProjectTitle.TLabel", background="#fafbfd", foreground="#18222e",
-                    font="TkHeadingFont")
-    style.configure("ProjectPrimary.TButton", padding=(14, 8), font="TkHeadingFont")
+    _color_button_layout(style)
+    style.configure("ProjectHeader.TFrame", background="#232930")
+    style.configure("ProjectHeader.TLabel", background="#232930", foreground="#f3f5f7",
+                    font=("Segoe UI", 13, "bold"))
+    style.configure("ProjectBanner.TLabel", background="#353d46", foreground="#dce3eb",
+                    padding=("12p", "7p"))
+    style.configure("ProjectShell.TFrame", background="#2b333d")
+    style.configure("ProjectShell.TLabel", background="#2b333d", foreground="#f3f5f7", font="TkHeadingFont")
+    style.configure("ProjectMuted.TLabel", background="#2b333d", foreground="#cbd4dd")
+    style.configure("ProjectPaper.TFrame", background="#f7f8fa")
+    style.configure("ProjectPaper.TLabel", background="#f7f8fa", foreground="#202936")
+    style.configure("ProjectTitle.TLabel", background="#f7f8fa", foreground="#202936", font=("Segoe UI", 17, "bold"))
+    style.configure("ProjectCard.TFrame", background="#ffffff", borderwidth=1, relief="solid")
+    style.configure("ProjectCard.TLabel", background="#ffffff", foreground="#202936")
+    style.configure("ProjectCardTitle.TLabel", background="#ffffff", foreground="#202936", font=("Segoe UI", 13, "bold"))
+    style.configure("ProjectHero.TLabel", background="#ffffff", foreground="#202936", font=("Segoe UI", 22, "bold"))
+    style.configure("ProjectPrimary.TButton", padding=("11p", "8p"), font="TkHeadingFont",
+                    background="#2b567e", foreground="#ffffff", bordercolor="#2b567e")
+    style.map("ProjectPrimary.TButton", background=[("disabled", "#edf0f3"), ("active", "#1c4062")],
+              foreground=[("disabled", "#526174")])
+    style.configure("ProjectNav.TButton", padding=("8p", "6p"), background="#303944", foreground="#f3f5f7",
+                    bordercolor="#8a98a6")
+    style.configure("ProjectHidden.TNotebook", borderwidth=0, tabmargins=0)
+    style.map("ProjectNav.TButton", background=[("disabled", "#39424c"), ("pressed", "#455463"), ("active", "#3c4651")],
+              foreground=[("disabled", "#b8c2cd")])
     style.configure("ProjectAccent.TFrame", background="#2b567e")
-    style.configure("ProjectList.Treeview", background="#30363e", fieldbackground="#30363e",
-                    foreground="#f2f5f8")
-    style.map("ProjectList.Treeview", background=[("selected", "#245589")],
-              foreground=[("selected", "#ffffff")])
+    style.configure("ProjectList.Treeview", background="#2b333d", fieldbackground="#2b333d",
+                    foreground="#f3f5f7", rowheight="27p")
+    style.map("ProjectList.Treeview", background=[("selected", "#455463")],
+              foreground=[("selected", "#f3f5f7")])
+    style.layout("ProjectHidden.TNotebook.Tab", [])
 
 
 @dataclass(frozen=True)
@@ -157,10 +203,13 @@ class ProjectWorkspace:
         self.status = tk.StringVar(value="Открываю локальное хранилище…")
         self.heading = tk.StringVar(value="Выберите папку проекта")
         self.location = tk.StringVar(value="")
+        self.section = "work"
+        self._index = True
+        self._branch_project: str | None = None
         self._wide, self._inspector_visible = True, False
         self._last_control: tkinter.Misc | None = None
         self.root.bind("<FocusIn>", self._remember_focus, add="+")
-        _configure_styles(ttk, root)
+        configure_workspace_styles(ttk, root)
         self._build(tk, ttk)
         self._render()
         self.open_store()
@@ -168,23 +217,26 @@ class ProjectWorkspace:
     def _build(self, tk, ttk) -> None:
         parent = self.parent
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(2, weight=1)
-        header = ttk.Frame(parent, style="ProjectShell.TFrame", padding=(12, 6))
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="Мои проекты", style="ProjectShell.TLabel").grid(row=0, column=0, sticky="w")
-        self.details_toggle = ttk.Button(header, text="Скрыть сведения", command=self.toggle_inspector)
-        self.details_toggle.grid(row=0, column=1, sticky="e")
-        self.banner = ttk.Label(parent, textvariable=self.location, style="ProjectTitle.TLabel", justify="left", wraplength=480)
-        self.banner.grid(row=1, column=0, sticky="ew", pady=(6, 12))
-        body = ttk.Frame(parent)
-        body.grid(row=2, column=0, sticky="nsew")
-        body.rowconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+        body = ttk.Frame(parent, style="ProjectPaper.TFrame")
+        body.grid(row=0, column=0, sticky="nsew")
+        body.rowconfigure(1, weight=1)
         body.columnconfigure(1, weight=1)
+        self.context_header = ttk.Frame(body, style="ProjectPaper.TFrame", padding=("13p", "8p"))
+        self.context_header.grid(row=0, column=1, sticky="ew")
+        self.context_header.columnconfigure(0, weight=1)
+        self.banner = ttk.Label(self.context_header, textvariable=self.location, style="ProjectTitle.TLabel",
+                                justify="left", wraplength=420)
+        self.banner.grid(row=0, column=0, sticky="ew")
+        self.details_toggle = ttk.Button(self.context_header, text="Скрыть сведения", command=self.toggle_inspector)
+        self.details_toggle.grid(row=0, column=1, sticky="e")
+        self.notice = ttk.Label(self.context_header, textvariable=self.status, style="ProjectPaper.TLabel",
+                                justify="left", wraplength=480)
+        self.notice.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self._build_sidebar(ttk, body)
         self._build_center(tk, ttk, body)
         self.inspector_frame = ttk.Frame(body, padding=(12, 0, 0, 0))
-        self.inspector_frame.grid(row=0, column=2, sticky="nsew")
+        self.inspector_frame.grid(row=1, column=2, sticky="nsew")
         self.inspector_frame.columnconfigure(0, weight=1)
         self.inspector_frame.rowconfigure(1, weight=1)
         ttk.Label(self.inspector_frame, text="Сведения", style="Status.TLabel").grid(row=0, column=0, sticky="w")
@@ -194,106 +246,290 @@ class ProjectWorkspace:
         body.bind("<Configure>", self._resize)
 
     def _build_sidebar(self, ttk, body) -> None:
-        self.sidebar = ttk.Frame(body, style="ProjectShell.TFrame", padding=8)
-        self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar = ttk.Frame(body, style="ProjectShell.TFrame", padding="10p")
+        self.sidebar.grid(row=0, column=0, rowspan=2, sticky="nsew")
         self.sidebar.columnconfigure(0, weight=1)
         self.sidebar.rowconfigure(2, weight=1)
-        self.sidebar.rowconfigure(4, weight=1)
-        self.add = ttk.Button(self.sidebar, text="Выбрать другую папку…", command=self.add_folder)
-        self.add.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        ttk.Label(self.sidebar, text="Проекты", style="ProjectShell.TLabel").grid(row=1, column=0, sticky="w")
-        project_frame = ttk.Frame(self.sidebar)
+        ttk.Label(self.sidebar, text="Мои проекты", style="ProjectShell.TLabel").grid(row=0, column=0, sticky="w")
+        self.add = ttk.Button(self.sidebar, text="＋ Добавить проект из папки", style="ProjectNav.TButton",
+                              command=self.add_folder)
+        self.add.grid(row=1, column=0, sticky="ew", pady=(6, 8))
+        project_frame = ttk.Frame(self.sidebar, width="180p", height="180p")
+        project_frame.grid_propagate(False)
         project_frame.grid(row=2, column=0, sticky="nsew")
         self.project_tree = _tree(ttk, project_frame)
+        self._project_column_width = max(240, round(self.root.winfo_fpixels("180p")))
+        self.project_tree.column("#0", width=self._project_column_width, stretch=False)
+        navigation_scroll = ttk.Scrollbar(project_frame, orient="horizontal", command=self.project_tree.xview)
+        navigation_scroll.grid(row=1, column=0, sticky="ew")
+        self.project_tree.configure(xscrollcommand=navigation_scroll.set)
         self.project_tree.bind("<<TreeviewSelect>>", self.project_selected)
         self.more_projects = ttk.Button(self.sidebar, text="Ещё проекты", command=self.load_more_projects)
-        self.more_projects.grid(row=3, column=0, sticky="ew", pady=(2, 10))
+        self.more_projects.grid(row=3, column=0, sticky="ew", pady=(2, 8))
         self.groups = ttk.Frame(self.sidebar, style="ProjectShell.TFrame")
-        self.groups.grid(row=4, column=0, sticky="nsew")
+        self.groups.grid(row=4, column=0, sticky="ew")
         self.groups.columnconfigure(0, weight=1)
-        self.groups.rowconfigure(2, weight=1)
-        ttk.Label(self.groups, text="Группы записей", style="ProjectShell.TLabel").grid(row=0, column=0, sticky="w")
-        self.new_button = ttk.Button(self.groups, text="Новая группа записей", command=self.new_conversation)
-        self.new_button.grid(row=1, column=0, sticky="ew", pady=(2, 6))
-        conversations = ttk.Frame(self.groups)
-        conversations.grid(row=2, column=0, sticky="nsew")
-        self.conversation_tree = _tree(ttk, conversations)
-        self.conversation_tree.bind("<<TreeviewSelect>>", self.conversation_selected)
+        self.new_button = ttk.Button(self.groups, text="＋ Новая группа записей", command=self.new_conversation)
+        self.new_button.grid(row=0, column=0, sticky="ew", pady=(2, 6))
         self.more_conversations = ttk.Button(self.groups, text="Ещё группы", command=self.load_more_conversations)
-        self.more_conversations.grid(row=3, column=0, sticky="ew", pady=(2, 0))
+        self.more_conversations.grid(row=1, column=0, sticky="ew")
         self.retry_open = ttk.Button(self.sidebar, text="Повторить открытие", command=self.open_store)
         self.retry_open.grid(row=8, column=0, sticky="ew", pady=(8, 0))
 
     def _build_center(self, tk, ttk, body) -> None:
         self.center = ttk.Frame(body, style="ProjectPaper.TFrame")
-        self.center.grid(row=0, column=1, sticky="nsew")
+        self.center.grid(row=1, column=1, sticky="nsew")
         self.center.columnconfigure(0, weight=1)
         self.center.rowconfigure(0, weight=1)
-        self._build_welcome(ttk)
-        self.sections = ttk.Notebook(self.center)
+        self._build_welcome(tk, ttk)
+        self.sections, surface, self.section_scroll = scroll_surface(tk, ttk, self.center)
         self.sections.grid(row=0, column=0, sticky="nsew")
-        conversation = ttk.Frame(self.sections, padding=8, style="ProjectPaper.TFrame")
-        task_frame = ttk.Frame(self.sections, padding=4)
-        resource_frame = ttk.Frame(self.sections, padding=4)
-        self.sections.add(conversation, text="Мои записи")
-        self.sections.add(task_frame, text="План задач")
-        self.sections.add(resource_frame, text="Лимиты (оценка)")
-        self.sections.select(conversation)
-        self.tasks = ProjectTaskPanel(tk, ttk, task_frame, self.root, start=self._start,
-                                     changed=self._refresh, choose_file=self.choose_task_file)
-        self.resources = ProjectResourcePanel(tk, ttk, resource_frame, self.root, start=self._start, changed=self._refresh)
-        conversation.columnconfigure(0, weight=1)
-        conversation.rowconfigure(2, weight=1)
-        conversation.rowconfigure(4, weight=0)
-        title = ttk.Label(conversation, textvariable=self.heading, style="ProjectTitle.TLabel", justify="left")
-        title.grid(row=0, column=0, sticky="ew")
-        pages = ttk.Frame(conversation, style="ProjectPaper.TFrame")
+        surface.columnconfigure(0, weight=1)
+        surface.rowconfigure(0, weight=1)
+        self.pages = {
+            key: ttk.Frame(surface, style="ProjectPaper.TFrame", padding=("13p", "16p")) for key in
+            ("work", "chat", "notes", "plan", "resources")
+        }
+        self.pages["review"] = self.pages["plan"]
+        self._build_dashboard(tk, ttk, self.pages["work"])
+        self.section_scroll.bind("<Configure>", self._layout_route_cards, add="+")
+        self._build_chat(tk, ttk, self.pages["chat"])
+        conversation = self.pages["notes"]
+        self.tasks = ProjectTaskPanel(tk, ttk, self.pages["plan"], self.root, start=self._start,
+                                     changed=self._refresh, choose_file=self.choose_task_file,
+                                     open_plan_section=partial(self.open_section, "plan"))
+        self.resources = ProjectResourcePanel(tk, ttk, self.pages["resources"], self.root, start=self._start,
+                                              changed=self._refresh)
+        self._build_notes(tk, ttk, conversation)
+
+    def _build_notes(self, tk, ttk, frame) -> None:
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        title = ttk.Label(frame, text="Заметки и поручения", style="ProjectTitle.TLabel")
+        title.grid(row=0, column=0, sticky="w")
+        hint_button(tk, ttk, frame, self.root, "Заметки и поручения",
+                    "Группы слева сохраняют ваши идеи и тексты для ручной передачи. Это не чат и не задачи плана.").grid(
+            row=0, column=1, sticky="e")
+        ttk.Label(frame, text="Сохраняйте идеи, инструкции и тексты для ручной передачи. Записи не отправляются.",
+                  wraplength=480, justify="left", style="ProjectPaper.TLabel").grid(row=1, column=0, sticky="ew")
+        self.notes_empty = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p")
+        self.notes_empty.columnconfigure(0, weight=1)
+        self.empty_title = tk.StringVar()
+        self.empty_description = tk.StringVar()
+        ttk.Label(self.notes_empty, textvariable=self.empty_title, style="ProjectCardTitle.TLabel").grid(sticky="w")
+        ttk.Label(self.notes_empty, textvariable=self.empty_description, wraplength=360,
+                  justify="left", style="ProjectCard.TLabel").grid(row=1, sticky="ew", pady=6)
+        self.first_note = ttk.Button(self.notes_empty, text="Новая группа записей", style="ProjectPrimary.TButton",
+                                     command=self.new_conversation)
+        self.first_note.grid(row=2, sticky="w")
+
+        self.notes_content = ttk.Frame(frame, style="ProjectPaper.TFrame")
+        self.notes_content.columnconfigure(0, weight=1)
+        self.notes_content.rowconfigure(0, weight=1)
+        self._build_history(tk, ttk, self.notes_content)
+        self._build_composer(tk, ttk, self.notes_content)
+        frame.bind("<Configure>", lambda event: self._wrap_center(title, event.width))
+
+    def _build_history(self, tk, ttk, parent) -> None:
+        self.notes_history = ttk.Frame(parent, style="ProjectCard.TFrame", padding="12p")
+        self.notes_history.columnconfigure(0, weight=1)
+        self.notes_history.rowconfigure(2, weight=1)
+        ttk.Label(self.notes_history, text="Сохранённое", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        pages = ttk.Frame(self.notes_history, style="ProjectCard.TFrame")
         pages.grid(row=1, column=0, sticky="ew", pady=(4, 4))
         self.older = ttk.Button(pages, text="Ранее", command=self.older_messages)
         self.older.grid(row=0, column=0, sticky="w")
         self.latest = ttk.Button(pages, text="Последние", command=self.latest_messages)
         self.latest.grid(row=0, column=1, padx=6, sticky="w")
-        history_frame = ttk.Frame(conversation)
+        history_frame = ttk.Frame(self.notes_history, style="ProjectCard.TFrame")
         history_frame.grid(row=2, column=0, sticky="nsew")
         self.history = _scrolled_text(tk, ttk, history_frame, width=1, height=8)
         self.history.tag_configure("sender", font="TkHeadingFont", spacing1=10, spacing3=4)
         self.history.tag_configure("body", spacing3=12)
-        ttk.Label(conversation, text="Текст записи · не вводите пароли и ключи", style="ProjectPaper.TLabel").grid(
-            row=3, column=0, sticky="w", pady=(12, 4))
-        input_frame = ttk.Frame(conversation)
-        input_frame.grid(row=4, column=0, sticky="nsew")
+        ttk.Button(self.notes_history, text="Перейти к плану задач", command=partial(self.open_section, "plan")).grid(
+            row=3, sticky="w", pady=4)
+
+    def _build_composer(self, tk, ttk, parent) -> None:
+        card = ttk.Frame(parent, style="ProjectCard.TFrame", padding="12p")
+        card.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        card.columnconfigure(0, weight=1)
+        ttk.Label(card, textvariable=self.heading, style="ProjectCardTitle.TLabel", justify="left").grid(sticky="w")
+        ttk.Label(card, text="Ваш текст для себя или будущего поручения", style="ProjectCard.TLabel").grid(
+            row=1, sticky="w", pady=4)
+        input_frame = ttk.Frame(card)
+        input_frame.grid(row=2, column=0, sticky="nsew")
         self.composer = _scrolled_text(tk, ttk, input_frame, width=1, height=5)
         self.composer.bind("<Tab>", lambda event: self._focus(event, forward=True))
         self.composer.bind("<Shift-Tab>", lambda event: self._focus(event, forward=False))
-        actions = ttk.Frame(conversation, style="ProjectPaper.TFrame")
-        actions.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(card, text="Ничего не отправляется и задачи не создаются. Не вводите пароли и ключи.",
+                  wraplength=420, style="ProjectCard.TLabel", justify="left").grid(row=3, sticky="ew", pady=6)
+        actions = ttk.Frame(card, style="ProjectCard.TFrame")
+        actions.grid(row=4, column=0, sticky="ew")
         self.save_button = ttk.Button(actions, text="Сохранить локально", style="ProjectPrimary.TButton", command=self.save)
         self.save_button.grid(row=0, column=0, sticky="w")
         self.copy_button = ttk.Button(actions, text="Копировать текст", command=self.copy)
         self.copy_button.grid(row=0, column=1, sticky="w", padx=8)
-        self.status_label = ttk.Label(conversation, textvariable=self.status, justify="left", style="ProjectPaper.TLabel")
-        self.status_label.grid(row=6, column=0, sticky="ew", pady=(8, 0))
-        conversation.bind("<Configure>", lambda event: self._wrap_center(title, event.width))
 
-    def _build_welcome(self, ttk) -> None:
-        self.welcome = ttk.Frame(self.center, padding=16, style="ProjectPaper.TFrame")
+    def _layout_notes(self) -> None:
+        if self.conversation_id is None:
+            self.notes_content.grid_remove()
+            self.notes_empty.grid(row=2, column=0, columnspan=2, sticky="ew", pady=8)
+            self.empty_title.set("Продолжите запись" if self.conversations else "Первая запись")
+            self.empty_description.set(
+                "Выберите сохранённую группу, чтобы посмотреть старую историю." if not self.available else
+                "Выберите группу записей слева или начните новую." if self.conversations else
+                "Запишите мысль, чтобы завтра к ней вернуться. План и модель для этого не нужны.")
+        else:
+            self.notes_empty.grid_remove()
+            self.notes_content.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=8)
+        if self.history_page.items or (self.conversation_id is not None and not self.new):
+            self.notes_history.grid(row=0, column=0, sticky="nsew")
+        else:
+            self.notes_history.grid_remove()
+
+    def _build_dashboard(self, tk, ttk, frame) -> None:
+        frame.columnconfigure(0, weight=1)
+        self.next_action = tk.StringVar()
+        self.plan_summary = tk.StringVar()
+        ttk.Label(frame, text="Рабочая область", style="ProjectTitle.TLabel").grid(sticky="w")
+        card = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p")
+        card.grid(row=1, column=0, sticky="ew", pady=(8, 12))
+        card.columnconfigure(0, weight=1)
+        ttk.Label(card, text="Что можно сделать дальше", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        message = ttk.Label(card, textvariable=self.next_action, style="ProjectCard.TLabel", wraplength=420,
+                            justify="left")
+        message.grid(row=1, column=0, sticky="ew", pady=6)
+        self.work_plan = ttk.Button(card, text="Создать или открыть план", style="ProjectPrimary.TButton",
+                                    command=partial(self.open_section, "plan"))
+        self.work_plan.grid(row=2, column=0, sticky="w")
+        self.feature_planning_buttons = [self.work_plan]
+        message.bind("<Configure>", lambda event: message.configure(wraplength=max(1, event.width)))
+        self.feature_grid = ttk.Frame(frame, style="ProjectPaper.TFrame")
+        self.feature_grid.grid(row=2, column=0, sticky="ew")
+        self.feature_cards = []
+        descriptions = (
+            ("chat", "ИИ пока не подключён. Ничего не отправляется."),
+            ("notes", "Идеи и тексты для ручной передачи, отдельно от плана."),
+            ("plan", ""),
+            ("review", "Подтверждения и приёмка относятся к конкретному плану и задаче."),
+        )
+        for key, text in descriptions:
+            panel = ttk.Frame(self.feature_grid, style="ProjectCard.TFrame", padding="12p")
+            panel.columnconfigure(0, weight=1)
+            ttk.Label(panel, text=_SECTIONS[key], style="ProjectCardTitle.TLabel").grid(sticky="w")
+            if text:
+                hint_button(tk, ttk, panel, self.root, _SECTIONS[key], text).grid(row=0, column=1, sticky="e")
+            kwargs = {"textvariable": self.plan_summary} if key == "plan" else {"text": text}
+            description = ttk.Label(panel, style="ProjectCard.TLabel", justify="left", wraplength=210, **kwargs)
+            description.grid(row=1, column=0, sticky="ew", pady=6)
+            description.bind("<Configure>", lambda event, field=description:
+                             field.configure(wraplength=max(1, event.width)))
+            button = ttk.Button(panel, text="Открыть", command=partial(self.open_section, key))
+            button.grid(row=2, column=0, sticky="w")
+            if key in ("plan", "review"):
+                self.feature_planning_buttons.append(button)
+            self.feature_cards.append(panel)
+        self._layout_features()
+
+    def _layout_route_cards(self, event) -> None:
+        self._layout_features(event)
+        self.tasks.layout_for_width(event.width)
+
+    def _layout_features(self, event=None) -> None:
+        wide = event is not None and event.width >= self.root.winfo_fpixels("435p")
+        self.feature_grid.columnconfigure(0, weight=1)
+        self.feature_grid.columnconfigure(1, weight=int(wide))
+        for index, card in enumerate(self.feature_cards):
+            card.grid(row=index // 2 if wide else index, column=index % 2 if wide else 0,
+                      sticky="nsew", padx=4, pady=4)
+
+    def _build_chat(self, tk, ttk, frame) -> None:
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        ttk.Label(frame, text="Чат с ИИ", style="ProjectTitle.TLabel").grid(sticky="w")
+        hint_button(tk, ttk, frame, self.root, "Чат с ИИ",
+                    "ИИ пока не подключён, отправки и ответов нет. Заметки хранятся отдельно.").grid(
+            row=0, column=1, sticky="e")
+        self.chat_message = tk.StringVar(value="ИИ пока не подключён. Отправка сообщений и ответы недоступны.")
+        ttk.Label(frame, textvariable=self.chat_message, wraplength=480, justify="left",
+                  style="ProjectPaper.TLabel").grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+        log = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p", height="144p")
+        log.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=8)
+        log.columnconfigure(0, weight=1)
+        log.rowconfigure(0, weight=1)
+        ttk.Label(log, text="Начните беседу\nПодключение ИИ пока недоступно. Ответа модели не будет.",
+                  wraplength=360, justify="center", style="ProjectCard.TLabel").grid(sticky="nsew")
+        compose = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p")
+        compose.grid(row=3, column=0, columnspan=2, sticky="ew")
+        compose.columnconfigure(0, weight=1)
+        ttk.Label(compose, text="Ваше сообщение · пока недоступно", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        self.chat_composer = tk.Text(compose, wrap="word", height=5, width=1, background="#fff",
+                                     foreground="#202936", padx=8, pady=8, takefocus=False)
+        self.chat_composer.grid(row=1, column=0, sticky="ew", pady=6)
+        self.chat_composer.configure(state="disabled")
+        ttk.Button(compose, text="Отправить сообщение", style="ProjectPrimary.TButton", state="disabled").grid(
+            row=2, sticky="w")
+        ttk.Label(compose, text="Ничего не отправляется, заметки хранятся отдельно.",
+                  wraplength=300, style="ProjectCard.TLabel").grid(row=3, sticky="ew", pady=4)
+        ttk.Button(compose, text="Открыть заметки", command=partial(self.open_section, "notes")).grid(
+            row=4, sticky="w", pady=6)
+
+    def _update_dashboard(self) -> None:
+        plan = self.tasks.observation
+        task = next((item for item in plan.tasks if item.id == self.tasks.task_id), None) if plan is not None else None
+        if not self.available:
+            text = "Папка недоступна или заменена. Старая история только для чтения."
+        elif plan is None:
+            text = "Создайте или откройте план. Если пока есть только идея, запишите её в заметках."
+        elif task is None:
+            text = "Выберите задачу плана."
+        else:
+            text = "Выбрана задача. Посмотрите условия подготовки и подтверждения; выбор не означает допуск."
+            if task.dependencies:
+                text += " Предшественники по выбранному снимку: " + ", ".join(task.dependencies) + "."
+        self.next_action.set(text)
+        for button in self.feature_planning_buttons:
+            button.configure(state="normal" if self.available and not self._busy else "disabled")
+        self.plan_summary.set("План не открыт" if plan is None else
+                              f"{plan.logical_project} · {len(plan.tasks)} задач\n" +
+                              (f"{task.id} · {task.goal}" if task else "Задача не выбрана"))
+
+    def _build_welcome(self, tk, ttk) -> None:
+        self.welcome, area, canvas = scroll_surface(tk, ttk, self.center)
         self.welcome.grid(row=0, column=0, sticky="nsew")
-        self.welcome.columnconfigure(0, weight=1)
-        ttk.Label(self.welcome, text="С какого проекта начнём?", style="ProjectTitle.TLabel").grid(sticky="w")
-        help_text = ttk.Label(self.welcome, justify="left", style="ProjectPaper.TLabel",
-                              text="Выберите существующую папку. Если папки ещё нет, создайте её в Проводнике.")
+        area.columnconfigure(0, weight=1)
+        card = ttk.Frame(area, padding="18p", style="ProjectCard.TFrame")
+        card.grid(row=0, column=0, pady="30p", padx="12p", sticky="n")
+        card.columnconfigure(0, weight=1)
+        heading = ttk.Label(card, text="Откройте рабочее пространство проекта", wraplength=420,
+                            style="ProjectHero.TLabel")
+        heading.grid(sticky="w")
+        help_text = ttk.Label(card, justify="left", style="ProjectCard.TLabel",
+                              text="Выберите папку на компьютере. Внутри проекта будут свои чат, заметки, план, проверки и лимиты.")
         help_text.grid(row=1, column=0, sticky="ew", pady=(6, 12))
-        accent = ttk.Frame(self.welcome, style="ProjectAccent.TFrame", padding=(4, 0, 0, 0))
-        accent.grid(row=2, column=0, sticky="w")
-        self.start_button = ttk.Button(accent, text="Выбрать папку проекта…", style="ProjectPrimary.TButton",
+        self.start_button = ttk.Button(card, text="Выбрать папку проекта…", style="ProjectPrimary.TButton",
                                        command=self.add_folder)
-        self.start_button.grid(sticky="w")
-        message = ttk.Label(self.welcome, textvariable=self.status, style="ProjectPaper.TLabel")
-        message.grid(row=3, column=0, sticky="ew", pady=8)
+        self.start_button.grid(row=2, column=0, sticky="w")
+        note = ttk.Label(card, justify="left", style="ProjectCard.TLabel",
+                         text="Регистрируется существующая папка. Исходные файлы не меняются, Git и аккаунт не нужны для первой записи.")
+        note.grid(row=3, column=0, sticky="ew", pady=12)
+        ttk.Separator(card, orient="horizontal").grid(row=4, column=0, sticky="ew")
+        ttk.Label(card, text="Пока только идея?", style="ProjectCardTitle.TLabel").grid(row=5, column=0, sticky="w", pady=8)
+        idea = ttk.Label(card, justify="left", style="ProjectCard.TLabel",
+                         text="Создайте обычную папку в Проводнике Windows, затем выберите её здесь. Приложение само папки не создаёт.")
+        idea.grid(row=6, column=0, sticky="ew")
+        hint_button(tk, ttk, card, self.root, "Как начать с идеи",
+                    "Создайте обычную папку, зарегистрируйте её и откройте «Заметки и поручения». Модель не нужна.").grid(
+            row=7, column=0, sticky="w", pady=6)
+        message = ttk.Label(card, textvariable=self.status, style="ProjectCard.TLabel")
+        message.grid(row=8, column=0, sticky="ew", pady=8)
+
         def wrap(event):
-            for label in (help_text, message):
-                label.configure(wraplength=max(1, event.width - 32))
-        self.welcome.bind("<Configure>", wrap)
+            maximum = round(self.root.winfo_fpixels("480p"))
+            for label in (heading, help_text, note, idea, message):
+                label.configure(wraplength=min(maximum, max(1, event.width - 80)))
+
+        canvas.bind("<Configure>", wrap, add="+")
 
     def _remember_focus(self, event) -> None:
         control = event.widget
@@ -309,7 +545,7 @@ class ProjectWorkspace:
         if previous is not None and previous.winfo_exists() and previous.winfo_ismapped():
             previous.focus_set()
         else:
-            (self.project_tree if self.project is not None else self.start_button).focus_set()
+            (self.project_tree if self.project is not None and not self._index else self.start_button).focus_set()
 
     def request_navigation(self, action: Callable[[], None]) -> None:
         """Leave personal data only after the existing editor/save guard allows it."""
@@ -317,7 +553,7 @@ class ProjectWorkspace:
 
     def _wrap_center(self, title, width: int) -> None:
         title.configure(wraplength=max(1, width))
-        self.status_label.configure(wraplength=max(1, width))
+        self.notice.configure(wraplength=max(1, width))
         if width < self.save_button.winfo_reqwidth() + self.copy_button.winfo_reqwidth() + 16:
             self.copy_button.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
         else:
@@ -330,7 +566,9 @@ class ProjectWorkspace:
         return "break"
 
     def _resize(self, event) -> None:
-        self.banner.configure(wraplength=max(1, event.width))
+        width = max(1, event.width - self.sidebar.winfo_reqwidth() - 150)
+        self.banner.configure(wraplength=width)
+        self.notice.configure(wraplength=width)
         wide = event.width >= (self.sidebar.winfo_reqwidth() + self.inspector_frame.winfo_reqwidth()
                                + self.save_button.winfo_reqwidth() + self.copy_button.winfo_reqwidth() + 16)
         if wide != self._wide:
@@ -343,7 +581,7 @@ class ProjectWorkspace:
 
     def _layout_inspector(self) -> None:
         self.details_toggle.configure(text="Скрыть сведения" if self._inspector_visible else "Показать сведения")
-        if not self._inspector_visible or self.project is None:
+        if not self._inspector_visible or self.project is None or self._index:
             self.inspector_frame.grid_remove()
             self.center.grid()
         elif self._wide:
@@ -493,12 +731,17 @@ class ProjectWorkspace:
         # The stored catalog sequence distinguishes even two bindings to the same path.
         # Put it first so a long name cannot hide the distinction in the narrow sidebar.
         title = path.name or project.path
-        context = f" · {path.parent.name}" if path.parent.name else ""
-        self.project_tree.insert("", "end", iid=project.id, text=f"№{project.seq} {title}{context}")
+        context = f" · {project.path}"
+        label = f"№{project.seq} {title}{context}"
+        self.project_tree.insert("", "end", iid=project.id, text=label)
+        required = int(self.root.tk.call("font", "measure", "TkDefaultFont", label)) + 40
+        self._project_column_width = max(self._project_column_width, required)
+        self.project_tree.column("#0", width=self._project_column_width, stretch=False)
 
     def _show_projects(self, page: Page[Project], *, append: bool = True) -> None:
         if not append:
             self.project_tree.delete(*self.project_tree.get_children())
+            self._branch_project = None
             self.projects.clear()
         for project in page.items:
             self._insert_project(project)
@@ -512,15 +755,84 @@ class ProjectWorkspace:
         self._show_projects(page)
         self._refresh()
 
+    @staticmethod
+    def _route(section: str) -> str:
+        return "section:" + section
+
+    def _active_row(self) -> str:
+        if self.project is None or self._index:
+            return ""
+        if self.section == "notes" and self.conversation_id in self.conversations:
+            return "note:" + (self.conversation_id or "")
+        return self._route(self.section)
+
+    def _select_active_row(self) -> None:
+        current = self._active_row()
+        if self.project_tree.selection() != ((current,) if current else ()):
+            self.project_tree.selection_set(current or ())
+
+    def _show_branch(self) -> None:
+        project_id = self.project.id if self.project is not None and not self._index else None
+        tree = self.project_tree
+        if self._branch_project != project_id:
+            if self._branch_project is not None:
+                tree.delete(*tree.get_children(self._branch_project))
+            self._branch_project = project_id
+            if project_id is not None:
+                for key, title in _SECTIONS.items():
+                    label = title + " · не подключён" if key == "chat" else title
+                    tree.insert(project_id, "end", iid=self._route(key), text=label)
+                tree.item(project_id, open=True)
+        if project_id is not None:
+            self._sync_note_rows()
+            tree.item(self._route("notes"), open=self.section == "notes")
+        self._select_active_row()
+
+    def _sync_note_rows(self) -> None:
+        parent = self._route("notes")
+        tree = self.project_tree
+        current = set(tree.get_children(parent))
+        wanted = {"note:" + key for key in self.conversations}
+        if current - wanted:
+            tree.delete(*(current - wanted))
+        for key, conversation in self.conversations.items():
+            row = "note:" + key
+            if row not in current:
+                tree.insert(parent, "end", iid=row, text=conversation.title)
+
+    def open_index(self) -> None:
+        self._index = True
+        self._render()
+
+    def open_section(self, section: str) -> None:
+        if self.project is not None and section in _SECTIONS and (self._index or self.section != section):
+            self._guard(partial(self._show_section, section))
+
+    def _show_section(self, section: str) -> None:
+        self.section, self._index = section, False
+        self.section_scroll.yview_moveto(0)
+        self.section_scroll.xview_moveto(0)
+        self._render()
+
     def project_selected(self, _event=None) -> None:
         selected = self.project_tree.selection()
-        current = self.project.id if self.project else None
-        if not selected or selected[0] == current:
+        if not selected or selected[0] == self._active_row():
             return
-        self.project_tree.selection_set(current or ())
-        project = self.projects.get(selected[0])
+        row = selected[0]
+        self._select_active_row()
+        project = self.projects.get(row)
         if project is not None:
-            self._guard(partial(self._load_project, project))
+            if project == self.project:
+                self.open_section("work")
+            else:
+                self._guard(partial(self._load_project, project))
+            return
+        if row.startswith("section:"):
+            self.open_section(row.removeprefix("section:"))
+        elif row.startswith("note:"):
+            conversation = self.conversations.get(row.removeprefix("note:"))
+            if conversation is not None:
+                self._guard(partial(self._load_conversation, conversation))
 
     def _load_project(self, project: Project) -> None:
         if self.store is not None:
@@ -530,25 +842,23 @@ class ProjectWorkspace:
         self.project, self.available = selection.project, selection.available
         self.tasks.bind_project(selection.project)
         self.resources.bind_project(selection.project)
-        self.project_tree.selection_set(self.project.id)
+        self.section = "work"
+        self._index = False
         self._clear()
         self.conversation_id, self.new = None, False
         self.history_page = Page((), None)
         self._show_conversations(selection.conversations, append=False)
-        self.status.set("Выберите группу записей слева или создайте новую." if self.available else
+        self.status.set("Выберите раздел проекта." if self.available else
                         "Папка недоступна или заменена. Старая история доступна только для чтения.")
         self._render()
 
     def _show_conversations(self, page: Page[Conversation], *, append: bool = True) -> None:
         if not append:
-            self.conversation_tree.delete(*self.conversation_tree.get_children())
             self.conversations.clear()
         for conversation in page.items:
-            if conversation.id not in self.conversations:
-                self.conversations[conversation.id] = conversation
-                self.conversation_tree.insert("", "end", iid=conversation.id, text=conversation.title)
+            self.conversations[conversation.id] = conversation
         self.conversation_before = page.next_before
-        self.conversation_tree.selection_set(self.conversation_id if self.conversation_id in self.conversations else ())
+        self._show_branch()
 
     def load_more_conversations(self) -> None:
         if self.store is not None and self.project is not None and self.conversation_before is not None:
@@ -566,20 +876,10 @@ class ProjectWorkspace:
     def _new_conversation(self) -> None:
         self.conversation_id, self.new = str(uuid4()), True
         self.history_page = Page((), None)
-        self.conversation_tree.selection_set(())
+        self.section, self._index = "notes", False
         self.status.set("Группа появится в списке после первого сохранения.")
         self._render()
         self.composer.focus_set()
-
-    def conversation_selected(self, _event=None) -> None:
-        selected = self.conversation_tree.selection()
-        if not selected or selected[0] == self.conversation_id:
-            return
-        current = self.conversation_id if self.conversation_id in self.conversations else ()
-        self.conversation_tree.selection_set(current)
-        conversation = self.conversations.get(selected[0])
-        if conversation is not None:
-            self._guard(partial(self._load_conversation, conversation))
 
     def _load_conversation(self, conversation: Conversation) -> None:
         if self.store is not None and self.project is not None:
@@ -590,7 +890,7 @@ class ProjectWorkspace:
         self._clear()
         self.conversation_id, self.new = conversation_id, False
         self.history_page = page
-        self.conversation_tree.selection_set(conversation_id)
+        self.section, self._index = "notes", False
         self.status.set("Сохранённая история. " + _BOUNDARY)
         self._render()
 
@@ -666,7 +966,8 @@ class ProjectWorkspace:
             label = (Path(self.project.path).name or self.project.path) + " · " + (
                 "Новая группа записей" if self.new else title.title if title else "Мои записи")
         self._layout_selection()
-        self.heading.set(label)
+        self.heading.set("Новая запись" if self.new else "Дополнить запись · " + label)
+        self._layout_notes()
         self.history.configure(state="normal")
         self.history.delete("1.0", "end")
         if not self.history_page.items:
@@ -688,26 +989,32 @@ class ProjectWorkspace:
         self._refresh()
 
     def _layout_selection(self) -> None:
-        selected = self.project is not None
-        if self.project is not None:
+        selected = self.project is not None and not self._index
+        if selected and self.project is not None:
             access = "При выборе папка доступна" if self.available else "Папка недоступна или заменена · только для чтения"
             name = Path(self.project.path).name or self.project.path
-            self.location.set(f"№{self.project.seq} {name} · {access}\n{self.project.path}")
-        for widget in (self.sections, self.groups, self.banner, self.details_toggle, self.add):
+            self.location.set(f"Мои проекты / {_SECTIONS[self.section]}\n№{self.project.seq} {name} · {access}\n{self.project.path}")
+        for widget in (self.sections, self.context_header):
             if selected:
                 widget.grid()
             else:
                 widget.grid_remove()
         if selected:
             self.welcome.grid_remove()
+            page = self.pages[self.section]
+            for key, child in self.pages.items():
+                if child is not page:
+                    child.grid_remove()
+            page.grid(row=0, column=0, sticky="nsew")
+            self.tasks.show_review(self.section == "review")
         else:
             self.welcome.grid()
-        # The sidebar is unnecessary before there is a project to reopen; retain
-        # the retry action there if the local store could not be opened.
-        if self.projects or (self.store is None and not self._busy):
-            self.sidebar.grid()
+        if selected and self.section == "notes":
+            self.groups.grid()
         else:
-            self.sidebar.grid_remove()
+            self.groups.grid_remove()
+        self.sidebar.grid()
+        self._show_branch()
         self._layout_inspector()
 
     def _refresh(self) -> None:
@@ -717,6 +1024,7 @@ class ProjectWorkspace:
         states = (
             (self.start_button, ready), (self.add, ready), (self.retry_open, not self._busy and self.store is None),
             (self.new_button, ready and self.project is not None and self.available),
+            (self.first_note, ready and self.project is not None and self.available),
             (self.more_projects, ready and self.project_before is not None),
             (self.more_conversations, ready and self.conversation_before is not None),
             (self.older, ready and self.history_page.next_before is not None),
@@ -734,5 +1042,6 @@ class ProjectWorkspace:
         # A failed/uncertain commit pins the same message ID and exact text until
         # retry succeeds or the owner explicitly discards the editor contents.
         self.composer.configure(state="normal" if editing and self.pending is None else "disabled")
-        self.tasks.refresh(worker_ready)
+        self.tasks.refresh(worker_ready and self.available)
         self.resources.refresh(ready and self.available)
+        self._update_dashboard()

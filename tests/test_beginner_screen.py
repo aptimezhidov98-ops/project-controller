@@ -21,6 +21,14 @@ from project_controller.beginner_screen import (
     bind_paste,
     link_from_clipboard,
 )
+from project_controller.workspace_presentation import hint_button
+
+
+def _ttk():
+    widgets = Mock()
+    widgets.Style.return_value.theme_names.return_value = ("clam",)
+    widgets.Style.return_value.element_names.return_value = ()
+    return widgets
 
 
 class BeginnerScreenTests(unittest.TestCase):
@@ -141,7 +149,7 @@ class BeginnerScreenTests(unittest.TestCase):
 
 
     def test_anonymous_layout_has_no_auth_button_and_reconnect_message_is_safe(self):
-        tk, ttk = Mock(), Mock()
+        tk, ttk = Mock(), _ttk()
         tk.StringVar.side_effect = lambda **_kwargs: Mock()
         ttk.Button.side_effect = lambda *_args, **_kwargs: Mock()
         view = _build_window(tk, ttk, sign_in_enabled=False)
@@ -170,15 +178,17 @@ class BeginnerScreenTests(unittest.TestCase):
                               _about_text((3, 15, 0, level, 2), False))
 
     def test_about_is_opened_explicitly_in_the_current_workspace(self):
-        tk, ttk, messages = Mock(), Mock(), Mock()
+        tk, ttk, messages = Mock(), _ttk(), Mock()
         marker = "/not-a-version-or-path-to-display"
         with (patch.dict(sys.modules, {"tkinter": SimpleNamespace(messagebox=messages)}),
               patch.object(sys, "frozen", marker, create=True)):
             view = _build_window(tk, ttk, sign_in_enabled=False)
             messages.showinfo.assert_not_called()
+            self.assertNotIn("О программе", [c.kwargs.get("text") for c in ttk.Button.call_args_list])
+            nav = _PracticeNavigation(tk, ttk, _ScreenController(view, RuntimeError, None), Mock())
+            nav.show_help()
             buttons = [c for c in ttk.Button.call_args_list if c.kwargs.get("text") == "О программе"]
             self.assertEqual(len(buttons), 1)
-            self.assertIs(buttons[0].args[0], view.root)
             buttons[0].kwargs["command"]()
         messages.showinfo.assert_called_once()
         title, text = messages.showinfo.call_args.args
@@ -198,15 +208,56 @@ class BeginnerScreenTests(unittest.TestCase):
                                                          parent=view.root)
 
     def test_connection_button_is_separate_and_only_opens_on_click(self):
-        tk, ttk, opener = Mock(), Mock(), Mock()
+        tk, ttk, opener = Mock(), _ttk(), Mock()
         view = _build_window(tk, ttk, sign_in_enabled=False, codex_opener=opener)
         opener.assert_not_called()
         call, = [c for c in ttk.Button.call_args_list if c.kwargs["text"] == "Проверить связь с Codex"]
         call.kwargs["command"]()
         opener.assert_called_once_with(view.root)
 
+    def test_question_hint_supports_focus_hover_click_enter_and_escape(self):
+        tk, ttk, messages = Mock(), _ttk(), Mock()
+        tk.Toplevel.side_effect = lambda *a, **k: Mock()
+        with patch.dict(sys.modules, {"tkinter": SimpleNamespace(messagebox=messages)}):
+            button = hint_button(tk, ttk, Mock(), Mock(), "Термин", "Пояснение")
+            button.winfo_rootx.return_value = 10
+            button.winfo_rooty.return_value = 20
+            button.winfo_height.return_value = 20
+            handlers = {c.args[0]: c.args[1] for c in button.bind.call_args_list}
+            handlers["<Enter>"]()
+            handlers["<FocusIn>"]()
+            tk.Toplevel.assert_called_once()
+            messages.showinfo.assert_not_called()
+            self.assertEqual(handlers["<Escape>"](), "break")
+            handlers["<FocusIn>"]()
+            handlers["<Return>"]()
+            messages.showinfo.assert_called_once()
+            ttk.Button.call_args.kwargs["command"]()
+            self.assertEqual(messages.showinfo.call_count, 2)
+
+    def test_header_routes_use_existing_navigation_guard(self):
+        tk, ttk, projects = Mock(), _ttk(), Mock()
+        ttk.Frame.side_effect = lambda *a, **k: Mock()
+        ttk.Button.side_effect = lambda *a, **k: Mock()
+        view = _build_window(tk, ttk, sign_in_enabled=False)
+        controller = _ScreenController(view, RuntimeError, None)
+        nav = _PracticeNavigation(tk, ttk, controller, projects)
+        self.assertIn("Все проекты", [c.kwargs.get("text") for c in ttk.Button.call_args_list])
+        self.assertIn("Проверить сборку GitHub", [c.kwargs.get("text") for c in ttk.Button.call_args_list])
+        nav.request_github()
+        view.notebook.select.assert_called_once_with(view.projects)
+        pending = projects.request_navigation.call_args.args[0]
+        pending()
+        view.notebook.select.assert_called_with(view.github)
+        nav.request_index()
+        projects.open_index.assert_not_called()
+        projects.request_navigation.call_args.args[0]()
+        projects.open_index.assert_called_once_with()
+        view.notebook.select.assert_called_with(view.projects)
+        view.notebook.enable_traversal.assert_not_called()
+
     def test_help_requires_explicit_guarded_entry_and_returns_to_same_projects(self):
-        tk, ttk, opener = Mock(TclError=RuntimeError), Mock(), Mock()
+        tk, ttk, opener = Mock(TclError=RuntimeError), _ttk(), Mock()
         ttk.Frame.side_effect = lambda *a, **k: Mock()
         buttons = {}
 
@@ -264,7 +315,7 @@ class BeginnerScreenTests(unittest.TestCase):
             self.assertIn("Проверить сборку", buttons)
 
     def test_help_cancel_and_async_entry_restore_focus_without_stranding_modal_dialog(self):
-        tk, ttk, opener = Mock(), Mock(), Mock()
+        tk, ttk, opener = Mock(), _ttk(), Mock()
         tk.Toplevel.side_effect = lambda *a, **k: Mock()
         ttk.Frame.side_effect = lambda *a, **k: Mock()
         ttk.Button.side_effect = lambda *a, **k: Mock()
@@ -313,7 +364,7 @@ class BeginnerScreenTests(unittest.TestCase):
             opener.assert_not_called()
 
     def test_cancelled_project_close_does_not_clear_github_or_destroy_window(self):
-        tk, ttk = Mock(), Mock()
+        tk, ttk = Mock(), _ttk()
         view = _build_window(tk, ttk, sign_in_enabled=True)
         controller = _ScreenController(view, RuntimeError, "test-client")
         controller.auth = Mock()
@@ -326,7 +377,7 @@ class BeginnerScreenTests(unittest.TestCase):
         view.root.destroy.assert_not_called()
 
     def test_closing_workspace_while_pending_immediately_forgets_github_auth(self):
-        tk, ttk = Mock(), Mock()
+        tk, ttk = Mock(), _ttk()
         view = _build_window(tk, ttk, sign_in_enabled=True)
         controller = _ScreenController(view, RuntimeError, "test-client")
         controller.auth = Mock()
@@ -340,7 +391,7 @@ class BeginnerScreenTests(unittest.TestCase):
         view.root.destroy.assert_not_called()
 
     def test_authentication_checker_captures_token_when_check_begins(self):
-        tk, ttk = Mock(), Mock()
+        tk, ttk = Mock(), _ttk()
         view = _build_window(tk, ttk, sign_in_enabled=True)
         controller = _ScreenController(view, RuntimeError, "test-client")
         self.assertIsNotNone(controller.auth)
