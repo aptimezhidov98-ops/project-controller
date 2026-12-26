@@ -13,6 +13,7 @@ from .plan_authoring import (
 )
 from .project_plan_view import PlanObservation, PlanViewError
 from .task_plan import MAX_TASKS
+from .workspace_presentation import hint_button, scroll_surface
 from .workspace_store import Project
 
 if TYPE_CHECKING:
@@ -64,8 +65,15 @@ def _inputs(field: tkinter.Text, original: tuple[tuple[str, str | None], ...]) -
     return tuple(values)
 
 
-def _textbox(tk, ttk, parent, label: str, row: int, height: int) -> tkinter.Text:
-    ttk.Label(parent, text=label, justify="left").grid(row=row, column=0, sticky="w", pady=(6, 2))
+def _field_label(tk, ttk, parent, label: str, explanation: str, row: int) -> None:
+    heading = ttk.Frame(parent)
+    heading.grid(row=row, column=0, sticky="ew", pady=(6, 2))
+    ttk.Label(heading, text=label, justify="left").grid(row=0, column=0, sticky="w")
+    hint_button(tk, ttk, heading, parent.winfo_toplevel(), label, explanation).grid(row=0, column=1, padx=4)
+
+
+def _textbox(tk, ttk, parent, label: str, row: int, height: int, explanation: str) -> tkinter.Text:
+    _field_label(tk, ttk, parent, label, explanation, row)
     frame = ttk.Frame(parent)
     frame.grid(row=row + 1, column=0, sticky="nsew")
     parent.rowconfigure(row + 1, weight=1)
@@ -109,37 +117,57 @@ class PlanEditor:
         self.role = tk.StringVar(value="engineer")
         self.status = tk.StringVar(value="Добавьте задачу и заполните цель и критерии." if not self.tasks else "Измените определения задач.")
         self._build(tk, ttk)
+        width = min(900, max(480, root.winfo_width() - 24))
+        height = min(640, max(340, root.winfo_height() - 24))
+        self.window.geometry(f"{width}x{height}")
         self._show(self.tasks[0].id if self.tasks else None)
         self.window.grab_set()
 
     def _build(self, tk, ttk) -> None:
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(0, weight=1)
-        body = ttk.Frame(self.window, padding=12)
-        body.grid(row=0, column=0, sticky="nsew")
+        outer, body, canvas = scroll_surface(tk, ttk, self.window)
+        outer.grid(row=0, column=0, sticky="nsew")
+        self.form_body = body
+        self.window.minsize(480, 340)
+        body.columnconfigure(0, weight=1)
         body.columnconfigure(1, weight=1)
-        body.rowconfigure(2, weight=1)
+        body.rowconfigure(3, weight=1)
         banner = ttk.Label(body, text=(f"Папка проекта: {self.project.path}\n" + (_COPY if self.source else
                           "Новый план создаётся вручную. Модель не запускается. Не вводите секреты.")), justify="left")
-        banner.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        heading = ttk.Frame(body)
-        heading.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        heading.columnconfigure(1, weight=1)
-        ttk.Label(heading, text="ID плана (латиница, цифры)").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        self.project_entry = ttk.Entry(heading, textvariable=self.logical_project)
-        self.project_entry.grid(row=0, column=1, sticky="ew")
+        title = ttk.Label(body, text="Новый план · черновик" if self.source is None else "Редактирование копии плана",
+                          style="ProjectTitle.TLabel")
+        title.grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=6)
+        banner.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8), padx=12)
         self._build_task_list(ttk, body)
         self._build_fields(tk, ttk, body)
-        footer = ttk.Frame(body)
-        footer.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        footer.columnconfigure(0, weight=1)
-        status = ttk.Label(footer, textvariable=self.status, justify="left")
-        status.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
-        self.save_button = ttk.Button(footer, text="Сохранить новый файл…", command=self.save)
-        self.save_button.grid(row=1, column=0, sticky="w")
-        self.cancel_button = ttk.Button(footer, text="Закрыть", command=self.request_close)
-        self.cancel_button.grid(row=1, column=1, sticky="e")
-        body.bind("<Configure>", lambda event: self._wrap(event.width, banner, status))
+        self._build_plan_save(tk, ttk)
+        def resize(event):
+            self._wrap(event.width, banner)
+            self._layout_form(wide=event.width >= self.window.winfo_fpixels("435p"))
+        canvas.bind("<Configure>", resize, add="+")
+        self._layout_form(wide=True)
+
+    def _build_plan_save(self, tk, ttk) -> None:
+        panel = self.form_tasks
+        heading = ttk.Frame(panel, style="ProjectCard.TFrame")
+        heading.grid(row=4, column=0, sticky="ew", pady=(12, 4))
+        ttk.Label(heading, text="ID плана (латиница, цифры)", style="ProjectCard.TLabel").grid(sticky="w")
+        hint_button(tk, ttk, heading, self.window, "ID плана",
+                    "Технический идентификатор плана, не название папки и не доказательство её принадлежности.").grid(
+            row=0, column=1, padx=4)
+        self.project_entry = ttk.Entry(panel, textvariable=self.logical_project)
+        self.project_entry.grid(row=5, column=0, sticky="ew")
+        ttk.Label(panel, text="Имя нового файла выбирается при сохранении.", wraplength=250,
+                  style="ProjectCard.TLabel", justify="left").grid(row=6, sticky="ew", pady=6)
+        self.form_status = ttk.Label(panel, textvariable=self.status, justify="left",
+                                     wraplength=240, style="ProjectCard.TLabel")
+        self.form_status.grid(row=7, column=0, sticky="ew", pady=(4, 8))
+        panel.bind("<Configure>", lambda event: self._wrap(event.width, self.form_status))
+        self.save_button = ttk.Button(panel, text="Сохранить новый файл…", style="ProjectPrimary.TButton", command=self.save)
+        self.save_button.grid(row=8, column=0, sticky="w")
+        self.cancel_button = ttk.Button(panel, text="Закрыть", command=self.request_close)
+        self.cancel_button.grid(row=9, column=0, sticky="w", pady=6)
 
     @staticmethod
     def _wrap(width: int, *labels) -> None:
@@ -147,11 +175,10 @@ class PlanEditor:
             label.configure(wraplength=max(1, width - 16))
 
     def _build_task_list(self, ttk, body) -> None:
-        sidebar = ttk.Frame(body, padding=(0, 0, 8, 0))
-        sidebar.grid(row=2, column=0, sticky="nsew")
+        sidebar = self.form_tasks = ttk.Frame(body, style="ProjectCard.TFrame", padding="12p")
         sidebar.columnconfigure(0, weight=1)
         sidebar.rowconfigure(1, weight=1)
-        ttk.Label(sidebar, text="Задачи плана").grid(row=0, column=0, sticky="w")
+        ttk.Label(sidebar, text="Задачи черновика", style="ProjectCardTitle.TLabel").grid(row=0, column=0, sticky="w")
         rows = ttk.Frame(sidebar)
         rows.grid(row=1, column=0, sticky="nsew", pady=(4, 6))
         rows.columnconfigure(0, weight=1)
@@ -168,34 +195,46 @@ class PlanEditor:
         self.delete_button = ttk.Button(sidebar, text="Удалить задачу", command=self.delete_task)
         self.delete_button.grid(row=3, column=0, sticky="ew", pady=(4, 0))
 
+    def _layout_form(self, *, wide: bool) -> None:
+        self.form_body.columnconfigure(0, weight=2 if wide else 1)
+        self.form_body.columnconfigure(1, weight=3 if wide else 0)
+        self.form_tasks.grid(row=3, column=0, sticky="new", padx=6, pady=4)
+        self.form_fields.grid(row=3 if wide else 4, column=1 if wide else 0,
+                              sticky="nsew", padx=6, pady=4)
+
     def _build_fields(self, tk, ttk, body) -> None:
-        notebook = ttk.Notebook(body)
-        notebook.grid(row=2, column=1, sticky="nsew")
-        main, links, advanced = (ttk.Frame(notebook, padding=8) for _ in range(3))
-        for tab, title in ((main, "Цель и критерии"), (links, "Связи и область"), (advanced, "Входные данные")):
-            tab.columnconfigure(0, weight=1)
-            notebook.add(tab, text=title)
+        main = self.form_fields = ttk.Frame(body, style="ProjectCard.TFrame", padding="12p")
+        main.columnconfigure(0, weight=1)
         self.task_title = ttk.Label(main, text="Выберите задачу")
         self.task_title.grid(row=0, column=0, sticky="w")
-        self.goal = _textbox(tk, ttk, main, "Цель задачи", 1, 4)
-        ttk.Label(main, text="Роль (engineer — разработка, qa — проверка)").grid(row=3, column=0, sticky="w", pady=(6, 2))
+        self.goal = _textbox(tk, ttk, main, "Цель задачи", 1, 4,
+                             "Что должно получиться. Например: добавить сохранение черновика.")
+        _field_label(tk, ttk, main, "Роль (engineer — разработка, qa — проверка)",
+                     "Код предполагаемой роли, не модель и не запуск. Допустимы другие корректные коды.", 3)
         self.role_box = ttk.Combobox(main, textvariable=self.role, values=("engineer", "qa"), width=15)
         self.role_box.grid(row=4, column=0, sticky="ew")
-        self.criteria = _textbox(tk, ttk, main, "Критерии · по одному на строку (обязательны)", 5, 5)
-        self._build_dependencies(tk, ttk, links)
-        self.scope = _textbox(tk, ttk, links, "Область задачи · по одной записи на строку", 2, 3)
-        self.constraints = _textbox(tk, ttk, links, "Ограничения · по одному на строку", 4, 3)
-        self.inputs = _textbox(tk, ttk, advanced, "Ключ=версия или только ключ, если версия неизвестна", 0, 8)
-        ttk.Label(advanced, text="Входы — заявленные версии, не доказательства. Ссылки не открываются. "
+        self.criteria = _textbox(tk, ttk, main, "Критерии · по одному на строку (обязательны)", 5, 5,
+                                 "Что подтвердит правильность результата? Требуется хотя бы один критерий. "
+                                 "Это описание требований, а не выполненные тесты.")
+        self._build_dependencies(tk, ttk, main)
+        self.scope = _textbox(tk, ttk, main, "Область задачи · по одной записи на строку", 10, 3,
+                              "Какие файлы или части проекта затрагиваются? Запись пути сама по себе ничего не проверяет.")
+        self.constraints = _textbox(tk, ttk, main, "Ограничения · по одному на строку", 12, 3,
+                                    "Что нельзя менять или делать? Например, не менять формат сохранения.")
+        self.inputs = _textbox(tk, ttk, main, "Ключ=версия или только ключ, если версия неизвестна", 14, 4,
+                               "Заявленные версии исходных условий, не произвольное прикрепление файлов. "
+                               "Неизвестная версия блокирует подтверждение ревизии. Не вводите секреты.")
+        ttk.Label(main, text="Входы — заявленные версии, не доказательства. Ссылки не открываются. "
                   "Неизменённые многострочные записи копии сохраняются точно; при правке поля каждая строка — отдельная запись.",
-                  justify="left", wraplength=300).grid(row=2, column=0, sticky="ew", pady=(4, 0))
+                  justify="left", wraplength=300).grid(row=16, column=0, sticky="ew", pady=(4, 0))
         self.fields = (self.goal, self.criteria, self.scope, self.constraints, self.inputs, self.role_box, self.dependencies)
 
     def _build_dependencies(self, tk, ttk, links) -> None:
-        ttk.Label(links, text="Зависит от задач · выберите нужные (Ctrl/Shift)").grid(row=0, column=0, sticky="w")
+        _field_label(tk, ttk, links, "Зависит от задач · выберите нужные (Ctrl/Shift)",
+                     "Какие задачи должны быть приняты раньше? Строгая подготовка отдельно проверяет доказательства.", 8)
         frame = ttk.Frame(links)
-        frame.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
-        links.rowconfigure(1, weight=1)
+        frame.grid(row=9, column=0, sticky="nsew", pady=(4, 0))
+        links.rowconfigure(9, weight=1)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
         self.dependencies = tk.Listbox(frame, height=4, width=30, selectmode="extended", exportselection=False)

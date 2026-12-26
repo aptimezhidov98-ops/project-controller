@@ -15,6 +15,7 @@ from .project_plan_view import require_project_available
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, ManualChoice, evaluate_policy
 from .reservation_snapshot import SnapshotSelection, observe_snapshot
 from .task_plan import is_task_id
+from .workspace_presentation import hint_button
 from .workspace_store import Project
 
 if TYPE_CHECKING:
@@ -167,42 +168,75 @@ class ProjectResourcePanel:
         self._render()
 
     def _build(self, tk, ttk, frame) -> None:
-        frame.columnconfigure(1, weight=1)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        ttk.Label(frame, text="Лимиты (оценка)", style="ProjectTitle.TLabel").grid(sticky="w")
+        hint_button(tk, ttk, frame, self.root, "Лимиты (оценка)",
+                    "Условная оценка по локальной политике, введённому расходу и необязательному журналу. "
+                    "Неизвестный расход не равен нулю. Реальные тарифы и разрешение на запуск не оцениваются.").grid(
+            row=0, column=1, sticky="e")
+        ttk.Label(frame, text="Это условные единицы, не деньги и не фактический остаток тарифа.",
+                  wraplength=480, justify="left", style="ProjectPaper.TLabel").grid(row=1, sticky="ew")
+        self.cards = ttk.Frame(frame, style="ProjectPaper.TFrame")
+        self.cards.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=8)
+        self.cards.rowconfigure(0, weight=1)
+        self.conditions_card = ttk.Frame(self.cards, style="ProjectCard.TFrame", padding="12p")
+        self.result_card = ttk.Frame(self.cards, style="ProjectCard.TFrame", padding="12p")
+        ttk.Label(self.conditions_card, text="Условия расчёта", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        ttk.Label(self.result_card, text="Хватит ли лимита?", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        self._build_conditions(ttk)
+        self._build_result(tk, ttk)
+        self._layout_cards()
+
+    def _build_conditions(self, ttk) -> None:
+        frame = ttk.Frame(self.conditions_card, style="ProjectCard.TFrame")
+        self.conditions_card.columnconfigure(0, weight=1)
+        frame.grid(row=1, column=0, sticky="ew", pady=6)
+        frame.columnconfigure(0, weight=1)
         self.policy_button = ttk.Button(frame, text="Выбрать политику моделей…",
                                         command=partial(self._choose, True))
         self.ledger_button = ttk.Button(frame, text="Выбрать существующий журнал…",
                                         command=partial(self._choose, False))
         for row, button, label in ((0, self.policy_button, self.policy_label),
-                                   (1, self.ledger_button, self.ledger_label)):
-            button.grid(row=row, column=0, sticky="w", pady=2)
-            ttk.Label(frame, textvariable=label, justify="left", wraplength=250).grid(
-                row=row, column=1, sticky="ew", padx=6)
+                                   (2, self.ledger_button, self.ledger_label)):
+            ttk.Label(frame, textvariable=label, justify="left", wraplength=420,
+                      style="ProjectCard.TLabel").grid(row=row, column=0, sticky="ew", pady=2)
+            button.grid(row=row + 1, column=0, sticky="w", pady=2)
         self.clear_button = ttk.Button(frame, text="Отсоединить журнал", command=self.clear_ledger)
-        self.clear_button.grid(row=2, column=0, sticky="w")
+        self.clear_button.grid(row=4, column=0, sticky="w")
         ttk.Label(frame, text="Журнал: укажите его собственные ID, не название папки проекта.",
-                  wraplength=300, justify="left").grid(row=2, column=1, sticky="ew", padx=6)
-        for row, (key, label, _, values) in enumerate(_FIELDS, start=3):
-            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=2)
+                  wraplength=420, justify="left", style="ProjectCard.TLabel").grid(row=5, column=0, sticky="ew", pady=6)
+        for index, (key, label, _, values) in enumerate(_FIELDS):
+            row = 6 + 2 * index
+            ttk.Label(frame, text=label, style="ProjectCard.TLabel").grid(row=row, column=0, sticky="w", pady=(6, 2))
             if values:
                 field = ttk.Combobox(frame, textvariable=self.fields[key], values=values, width=1)
             else:
                 field = ttk.Entry(frame, textvariable=self.fields[key], width=1)
-            field.grid(row=row, column=1, sticky="ew", padx=6)
+            field.grid(row=row + 1, column=0, sticky="ew")
             self.controls.append((field, bool(values)))
-        row = 3 + len(_FIELDS)
-        self.check_button = ttk.Button(frame, text="Проверить условные ресурсы", command=self.check)
-        self.check_button.grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
-        area = ttk.Frame(frame)
-        area.grid(row=row + 1, column=0, columnspan=2, sticky="nsew")
-        frame.rowconfigure(row + 1, weight=1)
+        row = 6 + 2 * len(_FIELDS)
+        self.check_button = ttk.Button(frame, text="Проверить условные ресурсы", style="ProjectPrimary.TButton", command=self.check)
+        self.check_button.grid(row=row, column=0, sticky="w", pady=8)
+
+    def _build_result(self, tk, ttk) -> None:
+        self.result_card.rowconfigure(1, weight=1)
+        self.result_card.columnconfigure(0, weight=1)
+        area = ttk.Frame(self.result_card)
+        area.grid(row=1, column=0, sticky="nsew", pady=6)
         area.columnconfigure(0, weight=1)
         area.rowconfigure(0, weight=1)
-        self.details = tk.Text(area, wrap="word", font="TkDefaultFont", width=1, height=8,
-                               padx=8, pady=6, state="disabled")
+        self.details = tk.Text(area, wrap="word", font="TkDefaultFont", width=1, height=12,
+                               padx=8, pady=6, state="disabled", background="#fff", foreground="#202936")
         scroll = ttk.Scrollbar(area, orient="vertical", command=self.details.yview)
         self.details.configure(yscrollcommand=scroll.set)
         self.details.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
+
+    def _layout_cards(self) -> None:
+        self.cards.columnconfigure(0, weight=1)
+        self.conditions_card.grid(row=0, column=0, sticky="ew", padx=4, pady=4)
+        self.result_card.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
 
     def refresh(self, ready: bool) -> None:
         self._ready = ready and self.project is not None

@@ -16,7 +16,7 @@ from .beginner_check import CheckView, check, parse_public_link
 from .beginner_signin import SignInController, SignInRequest
 from .device_signin import DeviceSignIn
 from .practice_launcher import practice_launcher
-from .project_workspace import ProjectWorkspace
+from .project_workspace import ProjectWorkspace, configure_workspace_styles
 from .workspace_screen import WorkspaceScreen
 
 if TYPE_CHECKING:
@@ -137,6 +137,10 @@ class _Window:
     notebook: widgets.Notebook
     help_button: widgets.Button
     projects: widgets.Frame
+    github: widgets.Frame
+    header: widgets.Frame
+    projects_button: widgets.Button
+    github_button: widgets.Button
     link: tkinter.StringVar
     entry: widgets.Entry
     paste_button: widgets.Button
@@ -190,16 +194,38 @@ def _build_window(
     root.minsize(610, 500)
     root.geometry("1040x620")
     root.columnconfigure(0, weight=1)
-    root.rowconfigure(0, weight=1)
-
-    notebook = ttk.Notebook(root)
-    notebook.grid(row=0, column=0, sticky="nsew")
-    projects = ttk.Frame(notebook, padding=16)
+    root.rowconfigure(2, weight=1)
+    configure_workspace_styles(ttk, root)
+    header = ttk.Frame(root, style="ProjectHeader.TFrame", padding=("12p", "7p"))
+    header.grid(row=0, column=0, sticky="ew")
+    header.columnconfigure(3, weight=1)
+    brand = ttk.Label(header, text=_PRODUCT, style="ProjectHeader.TLabel")
+    brand.grid(row=0, column=0, sticky="w", padx=(0, 12))
+    projects_button = ttk.Button(header, text="Все проекты", style="ProjectNav.TButton")
+    projects_button.grid(row=0, column=1, padx=4)
+    github_button = ttk.Button(header, text="Проверить сборку GitHub", style="ProjectNav.TButton")
+    github_button.grid(row=0, column=2, padx=4)
+    help_button = ttk.Button(header, text="Помощь", style="ProjectNav.TButton")
+    help_button.grid(row=0, column=4, sticky="e")
+    def resize_header(event):
+        requested = sum(widget.winfo_reqwidth() for widget in (brand, projects_button, github_button, help_button))
+        narrow = event.width < requested + 48
+        projects_button.grid(row=1 if narrow else 0, column=0 if narrow else 1, sticky="w")
+        github_button.grid(row=1 if narrow else 0, column=1 if narrow else 2, sticky="w",
+                           columnspan=2 if narrow else 1)
+    header.bind("<Configure>", resize_header)
+    ttk.Label(root, text="Локальные данные · ручная работа · модели не подключены",
+              style="ProjectBanner.TLabel").grid(row=1, column=0, sticky="ew")
+    notebook = ttk.Notebook(root, style="ProjectHidden.TNotebook", takefocus=False)
+    notebook.grid(row=2, column=0, sticky="nsew")
+    projects = ttk.Frame(notebook, style="ProjectPaper.TFrame")
     frame = ttk.Frame(notebook, padding=24)
     notebook.add(projects, text="Проекты")
     notebook.add(frame, text="GitHub")
     notebook.select(projects)
-    notebook.enable_traversal()
+    # The header is the only mode switch; notebook traversal must not bypass the guard.
+    for event in ("<Control-Tab>", "<Control-Shift-Tab>", "<Left>", "<Right>"):
+        notebook.bind(event, lambda _event: "break")
     frame.columnconfigure(0, weight=1)
     frame.rowconfigure(8, weight=1)
     style = ttk.Style(root)
@@ -242,12 +268,9 @@ def _build_window(
     if codex_opener is not None:
         probe = ttk.Button(frame, text="Проверить связь с Codex", command=partial(codex_opener, root))
         probe.grid(row=10, column=0, sticky="w", pady=(8, 0))
-    help_button = ttk.Button(root, text="Помощь")
-    help_button.grid(row=1, column=0, sticky="w", padx=12, pady=(0, 6))
-    ttk.Button(root, text="О программе", takefocus=True, command=partial(_show_about, root)).grid(
-        row=1, column=0, sticky="e", padx=12, pady=(0, 6),
-    )
-    return _Window(root, notebook, help_button, projects, link, entry, paste_button, button, title, message, details_button, details, sign_in)
+    return _Window(root, notebook, help_button, projects, frame, header, projects_button, github_button,
+                   link, entry, paste_button, button, title, message, details_button, details, sign_in)
+
 
 
 class _ScreenController:
@@ -381,6 +404,27 @@ class _PracticeNavigation:
         self.back: widgets.Button | None = None
         self._showing_example = False
 
+    def request_index(self) -> None:
+        self.projects.request_navigation(self.show_index)
+
+    def show_index(self) -> None:
+        self._dismiss_help()
+        self.projects.open_index()
+        self.view.notebook.select(self.view.projects)
+        self.view.root.after_idle(self._restore_focus)
+
+    def request_github(self) -> None:
+        self.projects.request_navigation(self.show_github)
+
+    def show_github(self) -> None:
+        self._dismiss_help()
+        self.view.notebook.select(self.view.github)
+        self.view.root.after_idle(self._restore_github_focus)
+
+    def _restore_github_focus(self) -> None:
+        if not self._showing_example and self.dialog is None and self.view.notebook.select() == str(self.view.github):
+            self.view.entry.focus_set()
+
     def show_help(self) -> None:
         if self._showing_example:
             return
@@ -396,6 +440,8 @@ class _PracticeNavigation:
                        wraplength=320, justify="left").grid(sticky="w", columnspan=2)
         enter = self.ttk.Button(body, text="Попробовать на примере", command=self.request_example)
         enter.grid(row=1, column=0, sticky="w", pady=(12, 0))
+        self.ttk.Button(body, text="О программе", takefocus=True, command=self.show_about).grid(
+            row=2, column=0, sticky="w", pady=6)
         self.ttk.Button(body, text="Закрыть", command=self.close_help).grid(row=1, column=1, padx=6, pady=(12, 0))
         dialog.protocol("WM_DELETE_WINDOW", self.close_help)
         dialog.bind("<Escape>", lambda _event: self.close_help())
@@ -415,6 +461,11 @@ class _PracticeNavigation:
             self.projects.focus_workspace()
         else:
             self.view.help_button.focus_set()
+
+    def show_about(self) -> None:
+        self._dismiss_help()
+        _show_about(self.view.root)
+        self.view.root.after_idle(self._restore_focus)
 
     def close_help(self) -> None:
         self._dismiss_help()
@@ -440,8 +491,8 @@ class _PracticeNavigation:
             area.grid(row=1, column=0, sticky="nsew")
             self.controller.workspace = WorkspaceScreen(self.tk, self.ttk, area, practice_launcher())
         self.view.notebook.grid_remove()
-        self.view.help_button.grid_remove()
-        self.example.grid(row=0, column=0, sticky="nsew")
+        self.view.header.grid_remove()
+        self.example.grid(row=2, column=0, sticky="nsew")
         if self.back is not None:
             self.back.focus_set()
 
@@ -451,7 +502,7 @@ class _PracticeNavigation:
             self.example.grid_remove()
         self.view.notebook.grid()
         self.view.notebook.select(self.view.projects)
-        self.view.help_button.grid()
+        self.view.header.grid()
         # Tk lays out the selected notebook page at idle; only then test
         # whether its previously focused control is mapped.
         self.view.root.after_idle(self._restore_focus)
@@ -471,6 +522,8 @@ def _show_window(tk, ttk, *, client_id: str | None = None) -> None:
 
     navigation = _PracticeNavigation(tk, ttk, controller, controller.projects)
     view.help_button.configure(command=navigation.show_help)
+    view.projects_button.configure(command=navigation.request_index)
+    view.github_button.configure(command=navigation.request_github)
     controller.bind(windows=windows)
     view.root.mainloop()
 

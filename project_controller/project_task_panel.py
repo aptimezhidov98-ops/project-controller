@@ -82,6 +82,7 @@ from .project_review_view import (
 )
 from .project_strict_draft import StrictDraftObservation, prepare_strict_observed_draft
 from .quality_manifest import valid_labels
+from .workspace_presentation import hint_button
 from .workspace_store import Project
 
 if TYPE_CHECKING:
@@ -176,11 +177,13 @@ class ProjectTaskPanel:
     def __init__(
         self, tk, ttk, parent: ttk.Frame, root: tkinter.Tk, *,
         start: _Job, changed: Callable[[], None], choose_file: Callable[[str, str], str] | None = None,
+        open_plan_section: Callable[[], None] | None = None,
     ) -> None:
         self.parent, self.root = parent, root
         self.tk, self.ttk = tk, ttk
         self.editor: PlanEditor | None = None
         self.start, self.changed = start, changed
+        self.open_plan_section = open_plan_section
         self.choose_file = choose_file or self._pick
         self.choose_pin = self._ask_pin
         self.choose_ci = self._ask_ci
@@ -224,25 +227,59 @@ class ProjectTaskPanel:
     def _build(self, tk, ttk) -> None:
         frame = self.parent
         frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        self._showing_review = False
+        self._showing_draft = False
+        self._build_plan(tk, ttk, frame)
+        self._build_draft(tk, ttk, frame)
+        self._build_review(tk, ttk, frame)
+        self.status_label = ttk.Label(frame, textvariable=self.status, justify="left", style="ProjectPaper.TLabel")
+        self.status_label.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.show_review(False)
+        frame.bind("<Configure>", self._resize)
+
+    def _build_plan(self, tk, ttk, parent) -> None:
+        frame = self.plan_page = ttk.Frame(parent, style="ProjectPaper.TFrame")
+        frame.columnconfigure(0, weight=1)
         frame.rowconfigure(2, weight=1)
-        frame.rowconfigure(5, weight=2)
-        controls = ttk.Frame(frame)
-        controls.grid(row=0, column=0, sticky="ew", pady=(4, 6))
+        ttk.Label(frame, text="План задач", style="ProjectTitle.TLabel").grid(sticky="w")
+        hint_button(tk, ttk, frame, self.root, "План задач",
+                    "Задачи, критерии и зависимости описывают работу. Готовность по плану не равна допуску к запуску.").grid(
+            row=0, column=1, sticky="e")
+        self.plan_toolbar = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p")
+        self.plan_toolbar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 12))
+        self.plan_toolbar.columnconfigure(0, weight=1)
+        ttk.Label(self.plan_toolbar, text="Организуйте работу", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        controls = ttk.Frame(self.plan_toolbar, style="ProjectCard.TFrame")
+        controls.grid(row=1, column=0, sticky="ew", pady=6)
+        self.create = ttk.Button(controls, text="Создать план…", style="ProjectPrimary.TButton", command=self.create_plan)
         self.choose = ttk.Button(controls, text="Выбрать план…", command=self.choose_plan)
-        self.choose.grid(row=0, column=0, sticky="w")
         self.reload = ttk.Button(controls, text="Обновить заново", command=self.refresh_plan)
-        self.reload.grid(row=0, column=1, padx=6, sticky="w")
-        self.create = ttk.Button(controls, text="Создать план…", command=self.create_plan)
-        self.create.grid(row=1, column=0, sticky="w", pady=(4, 0))
         self.edit = ttk.Button(controls, text="Редактировать копию…", command=self.edit_copy)
-        self.edit.grid(row=1, column=1, padx=6, pady=(4, 0), sticky="w")
-        self.summary_label = ttk.Label(frame, textvariable=self.summary, justify="left")
-        self.summary_label.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        rows = ttk.Frame(frame)
-        rows.grid(row=2, column=0, sticky="nsew")
+        self.draft_toggle = ttk.Button(controls, text="Показать черновик", command=self.toggle_draft)
+        self.summary_label = ttk.Label(self.plan_toolbar, textvariable=self.summary, justify="left", style="ProjectCard.TLabel")
+        self.summary_label.grid(row=2, column=0, sticky="ew")
+        self.plan_body = ttk.Frame(frame, style="ProjectPaper.TFrame")
+        self.plan_body.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        self.plan_body.rowconfigure(0, weight=1)
+        self._build_task_list(tk, ttk)
+        self._build_task_details(tk, ttk)
+        self._layout_plan(wide=False)
+        self._layout_plan_toolbar(wide=False)
+
+    def _build_task_list(self, tk, ttk) -> None:
+        card = self.plan_tasks_card = ttk.Frame(self.plan_body, style="ProjectCard.TFrame", padding="12p")
+        card.columnconfigure(0, weight=1)
+        card.rowconfigure(1, weight=1)
+        ttk.Label(card, text="Задачи", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        hint_button(tk, ttk, card, self.root, "Задача плана",
+                    "Одна конкретная часть работы. Выбор задачи сам по себе не подтверждает её готовность.").grid(
+            row=0, column=1, sticky="e")
+        rows = ttk.Frame(card)
+        rows.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=6)
         rows.rowconfigure(0, weight=1)
         rows.columnconfigure(0, weight=1)
-        self.tree = ttk.Treeview(rows, show="tree", selectmode="browse", height=4)
+        self.tree = ttk.Treeview(rows, show="tree", selectmode="browse", height=7)
         self.tree.column("#0", width=140, stretch=True)
         scroll = ttk.Scrollbar(rows, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
@@ -250,38 +287,45 @@ class ProjectTaskPanel:
         scroll.grid(row=0, column=1, sticky="ns")
         self.tree.bind("<<TreeviewSelect>>", self.task_selected)
 
-        scope = ttk.Frame(frame)
-        scope.grid(row=3, column=0, sticky="ew", pady=(8, 4))
+    def _build_task_details(self, tk, ttk) -> None:
+        card = self.plan_details_card = ttk.Frame(self.plan_body, style="ProjectCard.TFrame", padding="12p")
+        card.columnconfigure(0, weight=1)
+        card.rowconfigure(3, weight=1)
+        ttk.Label(card, text="Сведения о выбранной задаче", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        scope = ttk.Frame(card, style="ProjectCard.TFrame")
+        scope.grid(row=1, column=0, sticky="ew", pady=(8, 4))
         scope.columnconfigure(0, weight=1)
-        self.scope_label = ttk.Label(scope, text="Область выбранной задачи · один Python-файл", justify="left")
+        self.scope_label = ttk.Label(scope, text="Область выбранной задачи · один Python-файл", justify="left",
+                                     style="ProjectCard.TLabel")
         self.scope_label.grid(row=0, column=0, sticky="ew")
         self.scope_combo = ttk.Combobox(scope, textvariable=self.scope, state="disabled", width=1)
         self.scope_combo.grid(row=1, column=0, sticky="ew")
         self.scope_combo.bind("<<ComboboxSelected>>", self.scope_selected)
-        self.check_button = ttk.Button(frame, text="Проверить выбранный файл…", command=self.check_quality)
-        self.check_button.grid(row=4, column=0, sticky="w", pady=(0, 6))
-
-        content = ttk.Notebook(frame)
-        content.grid(row=5, column=0, sticky="nsew")
-        details = ttk.Frame(content)
-        content.add(details, text="Сведения и проверка")
+        self.check_button = ttk.Button(card, text="Проверить выбранный файл…", command=self.check_quality)
+        self.check_button.grid(row=2, column=0, sticky="w", pady=(0, 6))
+        details = ttk.Frame(card)
+        details.grid(row=3, column=0, sticky="nsew")
         details.rowconfigure(0, weight=1)
         details.columnconfigure(0, weight=1)
-        self.details = tk.Text(details, wrap="word", font="TkDefaultFont", width=1, height=8, padx=8, pady=6,
-                               state="disabled")
+        self.details = tk.Text(details, wrap="word", font="TkDefaultFont", width=1, height=10, padx=8, pady=6,
+                               state="disabled", background="#fff", foreground="#202936")
         details_scroll = ttk.Scrollbar(details, orient="vertical", command=self.details.yview)
         self.details.configure(yscrollcommand=details_scroll.set)
         self.details.grid(row=0, column=0, sticky="nsew")
         details_scroll.grid(row=0, column=1, sticky="ns")
-        self._build_draft(tk, ttk, content)
-        self._build_review(tk, ttk, content)
-        self.status_label = ttk.Label(frame, textvariable=self.status, justify="left")
-        self.status_label.grid(row=6, column=0, sticky="ew", pady=(6, 0))
-        frame.bind("<Configure>", self._resize)
 
-    def _build_draft(self, tk, ttk, notebook) -> None:
-        frame = ttk.Frame(notebook, padding=4)
-        notebook.add(frame, text="Черновик")
+    def _layout_plan(self, *, wide: bool) -> None:
+        self.plan_body.columnconfigure(0, weight=2 if wide else 1)
+        self.plan_body.columnconfigure(1, weight=3 if wide else 0)
+        self.plan_details_card.grid(row=0 if wide else 1, column=1 if wide else 0, sticky="nsew", padx=4, pady=4)
+        self.plan_tasks_card.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+
+    def _layout_plan_toolbar(self, *, wide: bool) -> None:
+        for index, control in enumerate((self.create, self.choose, self.reload, self.edit, self.draft_toggle)):
+            control.grid(row=index // 2 if wide else index, column=index % 2 if wide else 0, sticky="w", padx=4, pady=3)
+
+    def _build_draft(self, tk, ttk, parent) -> None:
+        frame = self.draft_page = ttk.Frame(parent, padding=4)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(2, weight=1)
         self.draft_heading = ttk.Label(frame, text="Черновик для ручной проверки", justify="left")
@@ -306,75 +350,135 @@ class ProjectTaskPanel:
         for event in ("<<Copy>>", "<Control-c>", "<Control-C>"):
             self.draft_text.bind(event, self._copy_shortcut)
         self.draft_text.bind("<<Cut>>", lambda _event=None: "break")
+        ttk.Button(frame, text="Вернуться к разделу", command=self.toggle_draft).grid(
+            row=3, column=0, sticky="w", pady=6)
 
-    def _build_review(self, tk, ttk, notebook) -> None:
-        frame = ttk.Frame(notebook, padding=4)
-        notebook.add(frame, text="Проверка и приёмка")
+    def _build_review(self, tk, ttk, parent) -> None:
+        frame = self.review_page = ttk.Frame(parent, style="ProjectPaper.TFrame")
         frame.columnconfigure(0, weight=1)
-        controls = ttk.Frame(frame)
-        controls.grid(row=0, column=0, sticky="ew")
-        frame.rowconfigure(1, weight=1)
-        self.review_choose = ttk.Button(controls, text="Комплект подтверждений…", command=self.choose_review_bundle)
-        self.review_check = ttk.Button(controls, text="Проверить план и результат", command=self.check_review)
-        self.review_reset = ttk.Button(controls, text="Отсоединить комплект", command=self.clear_review_bundle)
-        self.review_details = ttk.Button(controls, text="Показать точные отпечатки", command=self.toggle_review_details)
-        self.assignment_prepare = ttk.Button(controls, text="Подготовить назначение…", command=self.prepare_assignment)
-        self.assignment_confirm = ttk.Button(controls, text="Записать и открыть назначение", command=self.confirm_assignment)
-        self.receipt_prepare = ttk.Button(controls, text="Подготовить запись результата…", command=self.prepare_receipt)
-        self.receipt_confirm = ttk.Button(controls, text="Записать и открыть копию результата", command=self.confirm_receipt)
-        self.repair_prepare = ttk.Button(controls, text="Подготовить исправление…", command=self.prepare_repair)
-        self.repair_confirm = ttk.Button(controls, text="Записать и открыть попытку исправления", command=self.confirm_repair)
-        self.repair_copy = ttk.Button(controls, text="Копировать пакет исправления", command=self.copy_repair_handoff)
-        self.repaired_receipt_prepare = ttk.Button(controls, text="Подготовить запись исправленного результата…",
+        ttk.Label(frame, text="Проверка и приёмка", style="ProjectTitle.TLabel").grid(sticky="w")
+        ttk.Label(frame, text="Приёмка — отдельное подтверждение после обязательных проверок.",
+                  wraplength=480, justify="left", style="ProjectPaper.TLabel").grid(row=1, sticky="ew")
+        controls = self.review_controls = ttk.Frame(frame, style="ProjectPaper.TFrame")
+        controls.grid(row=2, column=0, sticky="nsew")
+        self.review_header = ttk.Frame(controls, style="ProjectCard.TFrame", padding="12p")
+        self.review_header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=4)
+        self.review_header.columnconfigure(0, weight=1)
+        ttk.Label(self.review_header, text="Подтверждения и комплект", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        hint_button(tk, ttk, self.review_header, self.root, "Подтверждения и комплект",
+                    "Выбираются независимо ожидаемые контрольные суммы плана, документа качества и CI. "
+                    "Выбор комплекта сам по себе не подтверждает результат и ничего не запускает.").grid(
+            row=0, column=1, sticky="e")
+        ttk.Label(self.review_header, textvariable=self.summary, wraplength=480, justify="left",
+                  style="ProjectCard.TLabel").grid(row=1, column=0, sticky="ew")
+        ttk.Label(self.review_header, text="Задача, к которой относится результат", style="ProjectCard.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(8, 4))
+        self.review_task = tk.StringVar()
+        self.review_task_combo = ttk.Combobox(self.review_header, textvariable=self.review_task, state="disabled", width=24)
+        self.review_task_combo.grid(row=3, column=0, sticky="ew")
+        self.review_task_combo.bind("<<ComboboxSelected>>", self.review_task_selected)
+        if self.open_plan_section is not None:
+            ttk.Button(self.review_header, text="Перейти к плану задач", command=self.open_plan_section).grid(
+                row=3, column=1, sticky="w", padx=4)
+        self.review_stages = tuple(ttk.Frame(controls, style="ProjectCard.TFrame", padding="12p") for _ in range(4))
+        for card, title in zip(self.review_stages, ("1 · Подготовить поручение", "2 · Записать результат",
+                                                     "3 · Проверить и получить ревью", "4 · Исправить или принять")):
+            ttk.Label(card, text=title, style="ProjectCardTitle.TLabel").grid(sticky="w")
+        hint_button(tk, ttk, self.review_stages[1], self.root, "Документ качества",
+                    "Отдельный JSON с составом файлов. Подготовка документа не подтверждает качество.").grid(
+            row=0, column=1, sticky="e")
+        hint_button(tk, ttk, self.review_stages[3], self.root, "Приёмка результата",
+                    "Отдельное подтверждение текущего результата в новой копии плана, "
+                    "только при достаточных актуальных доказательствах.").grid(row=0, column=1, sticky="e")
+        ttk.Button(self.review_stages[0], text="Черновик и копирование", command=self.toggle_draft).grid(
+            row=4, column=0, sticky="w", pady=2)
+        self.review_history = ttk.Frame(controls, style="ProjectCard.TFrame", padding="12p")
+        ttk.Label(self.review_history, text="История версий и сравнение планов",
+                  style="ProjectCardTitle.TLabel").grid(sticky="w")
+        self.review_choose = ttk.Button(self.review_header, text="Комплект подтверждений…", command=self.choose_review_bundle)
+        self.review_check = ttk.Button(self.review_header, text="Проверить план и результат", command=self.check_review)
+        self.review_reset = ttk.Button(self.review_header, text="Отсоединить комплект", command=self.clear_review_bundle)
+        self.review_details = ttk.Button(self.review_header, text="Показать точные отпечатки", command=self.toggle_review_details)
+        self.assignment_prepare = ttk.Button(self.review_stages[0], text="Подготовить назначение…", command=self.prepare_assignment)
+        self.assignment_confirm = ttk.Button(self.review_stages[0], text="Записать и открыть назначение", command=self.confirm_assignment)
+        self.receipt_prepare = ttk.Button(self.review_stages[1], text="Подготовить запись результата…", command=self.prepare_receipt)
+        self.receipt_confirm = ttk.Button(self.review_stages[1], text="Записать и открыть копию результата", command=self.confirm_receipt)
+        self.repair_prepare = ttk.Button(self.review_stages[3], text="Подготовить исправление…", command=self.prepare_repair)
+        self.repair_confirm = ttk.Button(self.review_stages[3], text="Записать и открыть попытку исправления", command=self.confirm_repair)
+        self.repair_copy = ttk.Button(self.review_stages[3], text="Копировать пакет исправления", command=self.copy_repair_handoff)
+        self.repaired_receipt_prepare = ttk.Button(self.review_stages[3], text="Подготовить запись исправленного результата…",
                                                   command=partial(self.prepare_receipt, repaired=True))
-        self.review_card_copy = ttk.Button(controls, text="Копировать карточку проверки", command=self.copy_review_card)
-        self.review_receipt_prepare = ttk.Button(controls, text="Подготовить запись ревью…", command=self.prepare_review_receipt)
-        self.review_receipt_confirm = ttk.Button(controls, text="Записать и открыть ревью", command=self.confirm_review_receipt)
-        self.acceptance_prepare = ttk.Button(controls, text="Подготовить приёмку…", command=self.prepare_acceptance)
-        self.acceptance_confirm = ttk.Button(controls, text="Подтвердить и открыть копию", command=self.confirm_acceptance)
-        self.manifest_prepare = ttk.Button(controls, text="Подготовить комплект качества…", command=self.prepare_manifest)
-        self.manifest_save = ttk.Button(controls, text="Сохранить комплект качества", command=self.save_manifest)
-        self.compare_button = ttk.Button(controls, text="Сравнить с сохранённым планом…", command=self.compare_saved_plan)
-        self.clear_comparison_button = ttk.Button(controls, text="Скрыть сравнение", command=self.clear_comparison)
-        area = ttk.Frame(frame)
+        self.review_card_copy = ttk.Button(self.review_stages[2], text="Копировать карточку проверки", command=self.copy_review_card)
+        self.review_receipt_prepare = ttk.Button(self.review_stages[2], text="Подготовить запись ревью…", command=self.prepare_review_receipt)
+        self.review_receipt_confirm = ttk.Button(self.review_stages[2], text="Записать и открыть ревью", command=self.confirm_review_receipt)
+        self.acceptance_prepare = ttk.Button(self.review_stages[3], text="Подготовить приёмку…", command=self.prepare_acceptance)
+        self.acceptance_confirm = ttk.Button(self.review_stages[3], text="Подтвердить и открыть копию", command=self.confirm_acceptance)
+        self.manifest_prepare = ttk.Button(self.review_stages[1], text="Подготовить комплект качества…", command=self.prepare_manifest)
+        self.manifest_save = ttk.Button(self.review_stages[1], text="Сохранить комплект качества", command=self.save_manifest)
+        self.compare_button = ttk.Button(self.review_history, text="Сравнить с сохранённым планом…", command=self.compare_saved_plan)
+        self.clear_comparison_button = ttk.Button(self.review_history, text="Скрыть сравнение", command=self.clear_comparison)
+        self.review_result = ttk.Frame(controls, style="ProjectCard.TFrame", padding="12p")
+        self.review_result.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+        self.review_result.columnconfigure(0, weight=1)
+        ttk.Label(self.review_result, text="Состояние и результат", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        area = ttk.Frame(self.review_result)
         area.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
         area.columnconfigure(0, weight=1)
         area.rowconfigure(0, weight=1)
-        self.review_text = tk.Text(area, wrap="word", font="TkDefaultFont", width=1, height=8,
-                                   padx=8, pady=6, state="disabled")
+        self.review_text = tk.Text(area, wrap="word", font="TkDefaultFont", width=1, height=9,
+                                   padx=8, pady=6, state="disabled", background="#fff", foreground="#202936")
         scroll = ttk.Scrollbar(area, orient="vertical", command=self.review_text.yview)
         self.review_text.configure(yscrollcommand=scroll.set)
         self.review_text.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
+        ttk.Label(controls, text="Действия ручного рабочего цикла",
+                  style="ProjectTitle.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
         self._layout_review_controls(wide=False)
-        frame.bind("<Configure>", self._resize_review_controls)
 
     def _layout_review_controls(self, *, wide: bool) -> None:
-        pairs = ((self.review_choose, self.review_check), (self.review_reset, self.review_details),
-                 (self.manifest_prepare, self.manifest_save), (self.assignment_prepare, self.assignment_confirm),
-                 (self.receipt_prepare, self.receipt_confirm), (self.repair_prepare, self.repair_confirm),
-                 (self.repair_copy, self.repaired_receipt_prepare),
-                 (self.review_card_copy,), (self.review_receipt_prepare, self.review_receipt_confirm),
-                 (self.acceptance_prepare, self.acceptance_confirm),
-                 (self.compare_button, self.clear_comparison_button))
-        for index, pair in enumerate(pairs):
-            for column, button in enumerate(pair):
-                row = index if wide else 2 * index + column
-                button.grid(row=row, column=column if wide else 0, sticky="w", padx=(0, 4), pady=2)
+        actions = (
+            (self.review_choose, self.review_check, self.review_reset, self.review_details),
+            (self.assignment_prepare, self.assignment_confirm),
+            (self.manifest_prepare, self.manifest_save, self.receipt_prepare, self.receipt_confirm),
+            (self.review_card_copy, self.review_receipt_prepare, self.review_receipt_confirm),
+            (self.repair_prepare, self.repair_confirm, self.repair_copy, self.repaired_receipt_prepare,
+             self.acceptance_prepare, self.acceptance_confirm),
+            (self.compare_button, self.clear_comparison_button),
+        )
+        for group_index, group in enumerate(actions):
+            for index, button in enumerate(group, start=4 if group_index == 0 else 1):
+                button.grid(row=index, column=0, sticky="w", pady=2)
+        self.review_controls.columnconfigure(0, weight=1)
+        self.review_controls.columnconfigure(1, weight=int(wide))
+        for index, card in enumerate(self.review_stages):
+            card.grid(row=3 + (index // 2 if wide else index), column=index % 2 if wide else 0,
+                      sticky="nsew", padx=4, pady=4)
+        self.review_history.grid(row=5 if wide else 7, column=0, columnspan=2, sticky="ew", pady=4)
 
-    def _resize_review_controls(self, event) -> None:
-        width = max(self.review_choose.winfo_reqwidth() + self.review_check.winfo_reqwidth(),
-                    self.review_reset.winfo_reqwidth() + self.review_details.winfo_reqwidth(),
-                    self.manifest_prepare.winfo_reqwidth() + self.manifest_save.winfo_reqwidth(),
-                    self.assignment_prepare.winfo_reqwidth() + self.assignment_confirm.winfo_reqwidth(),
-                    self.receipt_prepare.winfo_reqwidth() + self.receipt_confirm.winfo_reqwidth(),
-                    self.repair_prepare.winfo_reqwidth() + self.repair_confirm.winfo_reqwidth(),
-                    self.repair_copy.winfo_reqwidth() + self.repaired_receipt_prepare.winfo_reqwidth(),
-                    self.review_card_copy.winfo_reqwidth(),
-                    self.review_receipt_prepare.winfo_reqwidth() + self.review_receipt_confirm.winfo_reqwidth(),
-                    self.acceptance_prepare.winfo_reqwidth() + self.acceptance_confirm.winfo_reqwidth(),
-                    self.compare_button.winfo_reqwidth() + self.clear_comparison_button.winfo_reqwidth())
-        self._layout_review_controls(wide=event.width >= width + 16)
+    def _resize_review_controls(self, width: int) -> None:
+        left, right = self.review_stages[:2]
+        lower_left, lower_right = self.review_stages[2:]
+        required = max(left.winfo_reqwidth() + right.winfo_reqwidth(),
+                       lower_left.winfo_reqwidth() + lower_right.winfo_reqwidth())
+        self._layout_review_controls(wide=width >= required + 16)
+
+    def show_review(self, review: bool) -> None:
+        if self._showing_review != review:
+            self._showing_draft = False
+        self._showing_review = review
+        self._layout_pages()
+
+    def toggle_draft(self) -> None:
+        self._showing_draft = not self._showing_draft
+        self._layout_pages()
+
+    def _layout_pages(self) -> None:
+        page = self.draft_page if self._showing_draft else self.review_page if self._showing_review else self.plan_page
+        for other in (self.draft_page, self.review_page, self.plan_page):
+            if other is not page:
+                other.grid_remove()
+        page.grid(row=0, column=0, sticky="nsew")
+
 
     def _ask_pin(self, kind: str) -> str | None:
         from tkinter import simpledialog
@@ -737,7 +841,7 @@ class ProjectTaskPanel:
                 self.result_observation = outcome.new_review
                 self._assignment_handoff = outcome.handoff
                 self._assignment_generation = token
-                note = (" Пакет во вкладке «Черновик» не отправлен." if outcome.handoff is not None
+                note = (" Пакет в области «Показать черновик» не отправлен." if outcome.handoff is not None
                         else " Ручной пакет недоступен.")
                 self.status.set("Заявленное назначение записано и открыто. Исполнение не подтверждено." + note)
             elif assignment_status(outcome.report) == "publication_unconfirmed":
@@ -1509,7 +1613,7 @@ class ProjectTaskPanel:
             text = ("Выберите текущий план, затем комплект подтверждений внутри папки проекта. "
                     "Ожидаемые SHA-256 получайте независимо от проверяемых файлов. "
                     "Здесь доступны сведения о готовности и проверка многофайлового результата; "
-                    "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится во вкладке «Черновик». "
+                    "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится в области «Показать черновик». "
                     "Сравнить два сохранённых плана можно отдельно, без комплекта подтверждений.")
         text += self._assignment_text() + self._receipt_text() + self._review_receipt_text() + self._repair_text()
         if self.manifest_preview is not None:
@@ -1539,16 +1643,13 @@ class ProjectTaskPanel:
             self.copy_draft_button.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
         else:
             self.copy_draft_button.grid(row=0, column=1, sticky="w", padx=6, pady=0)
-        width = max(self.choose.winfo_reqwidth() + self.reload.winfo_reqwidth(),
-                    self.create.winfo_reqwidth() + self.edit.winfo_reqwidth())
-        if event.width < width + 12:
-            self.reload.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
-            self.create.grid(row=2, column=0, sticky="w", padx=0, pady=(4, 0))
-            self.edit.grid(row=3, column=0, sticky="w", padx=0, pady=(4, 0))
-        else:
-            self.reload.grid(row=0, column=1, sticky="w", padx=6, pady=0)
-            self.create.grid(row=1, column=0, sticky="w", pady=(4, 0))
-            self.edit.grid(row=1, column=1, sticky="w", padx=6, pady=(4, 0))
+    def layout_for_width(self, width: int) -> None:
+        wide = width >= self.root.winfo_fpixels("435p")
+        self._layout_plan(wide=wide)
+        buttons = max(self.choose.winfo_reqwidth() + self.create.winfo_reqwidth(),
+                      self.reload.winfo_reqwidth() + self.edit.winfo_reqwidth())
+        self._layout_plan_toolbar(wide=width >= buttons + 16)
+        self._resize_review_controls(width)
 
     def _pick(self, kind: str, folder: str) -> str:
         from tkinter import filedialog
@@ -1732,6 +1833,13 @@ class ProjectTaskPanel:
         self.label = task.labels[0] if task.labels else ""
         self.scope.set(self.label)
 
+    def review_task_selected(self, _event=None) -> None:
+        selection = self.review_task.get().partition(" · ")[0]
+        if self.observation is not None and selection in {task.id for task in self.observation.tasks}:
+            self.tree.selection_set(selection)
+            self.task_selected()
+        self._sync_review_task()
+
     def task_selected(self, _event=None) -> None:
         selection = self.tree.selection()
         if not selection or selection[0] == self.task_id or self.observation is None:
@@ -1823,7 +1931,7 @@ class ProjectTaskPanel:
             return
         self.strict_draft = value
         self.status.set("Строгий черновик подготовлен только для ручной проверки." if value.copyable else
-                        "Строгий черновик недоступен. Причины показаны во вкладке «Черновик».")
+                        "Строгий черновик недоступен. Причины показаны в области «Показать черновик».")
         self._render()
         self.changed()
 
@@ -1905,7 +2013,7 @@ class ProjectTaskPanel:
                 return
             self.draft = draft
             self.status.set("Черновик подготовлен только для ручной проверки." if draft.text is not None else
-                            "Черновик недоступен. Причина показана во вкладке «Черновик».")
+                            "Черновик недоступен. Причина показана в области «Показать черновик».")
             self._render()
         self.changed()
 
@@ -1957,6 +2065,7 @@ class ProjectTaskPanel:
         self.choose.configure(state="normal" if enabled else "disabled")
         self.reload.configure(state="normal" if enabled and self.plan_path is not None else "disabled")
         self.scope_combo.configure(state="readonly" if enabled and task and task.labels else "disabled")
+        self.review_task_combo.configure(state="readonly" if enabled and self.observation is not None else "disabled")
         ordinary = enabled and self.review_bundle is None
         self.check_button.configure(state="normal" if ordinary and task and self.label and not task.unavailable else "disabled")
         handoff = self.assignment_handoff
@@ -2019,15 +2128,28 @@ class ProjectTaskPanel:
         self.draft_text.insert("1.0", draft_text)
         self.draft_text.configure(state="disabled")
 
+    def _sync_review_task(self) -> None:
+        tasks = self.observation.tasks if self.observation is not None else ()
+        self.review_task_combo.configure(values=tuple(f"{task.id} · {task.goal}" for task in tasks))
+        selected = self._selected()
+        self.review_task.set(f"{selected.id} · {selected.goal}" if selected is not None else "")
+
     def _render(self) -> None:
         if self.project is None:
             summary = "Выберите папку проекта слева."
         elif self.observation is None:
-            summary = f"Папка: {self.project.path}"
+            summary = f"Папка: {self.project.path}\nПлан ещё не выбран или снимок не подтверждён."
+            if self.plan_path is not None:
+                summary += "\nВыбранный путь: " + self.plan_path
         else:
             summary = (f"План заявляет ID: {self.observation.logical_project} (принадлежность не проверялась)\n"
                        f"Снимок на {_time(self.observation.observed_at)}; текущие изменения не отслеживаются.")
         self.summary.set(summary)
+        self._sync_review_task()
+        if self.observation is None:
+            self.plan_body.grid_remove()
+        else:
+            self.plan_body.grid()
         if self.observation is None:
             text = ("План ещё не выбран или снимок не подтверждён. Поручение в беседе не становится задачей "
                     "планировщика. Выберите существующий план или нажмите «Создать план…», чтобы заполнить задачи в редакторе. "
