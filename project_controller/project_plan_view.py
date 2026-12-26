@@ -319,6 +319,11 @@ def read_bound_file(directory: DirectoryRef, path: str, limit: int) -> BoundPlan
     return _read(directory, selected_project_path(directory, path), limit)
 
 
+def confirm_bound_file(directory: DirectoryRef, path: str, stamp: FileStamp) -> None:
+    """Confirm a previously observed regular project's file identity."""
+    _confirm(directory, selected_project_path(directory, path), stamp)
+
+
 def read_bound_plan(directory: DirectoryRef, path: str) -> BoundPlanBytes:
     return read_bound_file(directory, path, MAX_BYTES)
 

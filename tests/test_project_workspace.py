@@ -4534,6 +4534,314 @@ class WorkspaceViewTests(unittest.TestCase):
         editor.goal.content = goal
         editor.criteria.content = "Критерий"
 
+    def quality_authoring_fixture(self):
+        repo = changes.git_fixture.new_diff_repository(self)
+        for label in changes.FILES:
+            repo.put(label, gate.ORIGINAL)
+        head = repo.commit()
+        policy = repo.root / "quality-policy.json"
+        policy.write_bytes(raw(changes.POLICY))
+        self.add(repo.root)
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "A")
+        editor.scope.content = "\n".join(changes.FILES[:2])
+        editor.choose_quality_policy = Mock(return_value=str(policy))
+        return repo, head, policy, panel, editor
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_quality_authoring_chain_and_independent_strict_preparation(self):
+        repo, head, policy, panel, editor = self.quality_authoring_fixture()
+        expected_pin = sha(raw(changes.POLICY))
+        tree = repo.git("rev-parse", "HEAD^{tree}")
+        tracked = repo.git("status", "--porcelain")
+        editor.inputs.content = "context=declared"
+        self.review_action("Настроить проверку качества…")
+        self.assertIsNotNone(editor.quality_preview)
+        text = editor.quality_summary.get()
+        for value in (changes.POLICY["rule"]["id"], changes.POLICY["rule"]["kind"], changes.POLICY["rule"]["module"],
+                      expected_pin, head, tree, "не независимый"):
+            self.assertIn(value, text)
+        self.assertEqual(editor.inputs.content, "context=declared")
+        self.review_action("Применить требования качества")
+        self.assertIn("quality_base_commit=" + head, editor.inputs.content)
+        for goal, predecessor in (("B", 0), ("C", 1)):
+            self.fill_plan_task(editor, goal)
+            editor.scope.content = "\n".join(changes.FILES[:2])
+            editor.dependencies.selection_set(predecessor)
+            with patch("project_controller.git_change_inventory.LocalGit.head_commit", side_effect=AssertionError("deferred HEAD")):
+                self.review_action("Настроить проверку качества…")
+                self.assertIsNotNone(editor.quality_preview)
+                self.assertIn("неизвестна", editor.quality_summary.get())
+                self.review_action("Применить требования качества")
+            self.assertIn("quality_base_commit — неизвестно", editor.inputs.content)
+        self.fill_plan_task(editor, "D")
+        editor.inputs.content = "other=untouched"
+        target = repo.root / "authored-plan.json"
+        editor.choose_path = Mock(return_value=str(target))
+        self.assertFalse(target.exists())
+        self.assertEqual(repo.git("status", "--porcelain"), tracked)
+        target.write_bytes(b"untouched")
+        self.review_action("Сохранить новый файл…")
+        self.assertIs(panel.editor, editor)
+        self.assertEqual(target.read_bytes(), b"untouched")
+        self.assertIn("other=untouched", editor.inputs.content)
+        target.unlink()
+        self.review_action("Сохранить новый файл…")
+        self.assertIsNone(panel.editor)
+        self.assertTrue(target.exists())
+        common = {"quality_mode": changes.MODE, "quality_policy": expected_pin}
+        expected_tasks = [
+            {"id": "T1", "goal": "A", "role": "engineer", "criteria": ["Критерий"], "scope": changes.FILES[:2],
+             "constraints": [], "depends_on": [], "inputs": {"context": "declared", **common, "quality_base_commit": head}},
+            {"id": "T2", "goal": "B", "role": "engineer", "criteria": ["Критерий"], "scope": changes.FILES[:2],
+             "constraints": [], "depends_on": ["T1"], "inputs": {**common, "quality_base_commit": None}},
+            {"id": "T3", "goal": "C", "role": "engineer", "criteria": ["Критерий"], "scope": changes.FILES[:2],
+             "constraints": [], "depends_on": ["T2"], "inputs": {**common, "quality_base_commit": None}},
+            {"id": "T4", "goal": "D", "role": "engineer", "criteria": ["Критерий"], "scope": [],
+             "constraints": [], "depends_on": [], "inputs": {"other": "untouched"}},
+        ]
+        expected = {"schema_version": 1, "project": panel.project.id, "tasks": expected_tasks}
+        expected_bytes = (json.dumps(expected, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        self.assertEqual(target.read_bytes(), expected_bytes)
+        self.assertEqual(policy.read_bytes(), raw(changes.POLICY))
+        self.assertIsNone(panel.review_bundle)
+        self.assertEqual(repo.git("rev-parse", "HEAD"), head)
+        self.assertEqual(repo.git("status", "--porcelain", "--untracked-files=no"), "")
+        manifest = repo.root / "quality-fixture.json"
+        manifest_bytes = raw({"schema_version": 2, "project": panel.project.id, "tasks": {
+            "T1": {"kind": changes.MODE, "policy": str(policy), "result_commit": None, "selected_files": []},
+            "T4": None,
+        }})
+        manifest.write_bytes(manifest_bytes)
+        files = {"plan": str(target), "manifest": str(manifest)}
+        pins = {"plan": sha(expected_bytes), "manifest": sha(manifest_bytes)}
+        self.task_file.side_effect = lambda kind, _: files[kind]
+        panel.choose_pin = lambda kind: pins[kind]
+        panel.choose_ci = lambda: False
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "T1")
+        self.review_action("Подготовить черновик")
+        prepared = panel.strict_draft.text
+        self.assertIsNotNone(prepared)
+        draft = json.loads(prepared)
+        self.assertEqual(draft["quality_after_result"]["base_commit"], head)
+        self.assertEqual(draft["quality_after_result"]["policy_sha256"], expected_pin)
+        for task in ("T2", "T3"):
+            self._select_task_for_draft(panel, task)
+            self.review_action("Подготовить черновик")
+            self.assertIsNone(panel.strict_draft.text)
+        self._select_task_for_draft(panel, "T4")
+        self.review_action("Подготовить черновик")
+        self.assertEqual(json.loads(panel.strict_draft.text)["id"], "T4")
+        self.window.clipboard_append.assert_not_called()
+
+        project_id = self.view.project.id
+        self.view, self.widgets, self.window = self.build()
+        self.drain()
+        self.view.project_tree.selection_set(project_id)
+        self.view.project_selected()
+        self.drain()
+        panel = self.view.tasks
+        panel.choose_pin = lambda kind: pins[kind]
+        panel.choose_ci = lambda: False
+        self.review_action("Выбрать план…")
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "T1")
+        self.review_action("Подготовить черновик")
+        self.assertEqual(panel.strict_draft.text, prepared)
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_quality_authoring_rejects_bad_inputs_and_unconfirmed_paths(self):
+        repo, _, policy, panel, editor = self.quality_authoring_fixture()
+        from dataclasses import replace
+
+        from project_controller.plan_authoring import TaskDefinition
+        from project_controller.project_quality_authoring import (
+            preview_quality_authoring,
+        )
+        from project_controller.quality import MAX_POLICY_BYTES
+
+        task = TaskDefinition("A", "goal", "engineer", ("criterion",), tuple(changes.FILES[:2]))
+        editor.inputs.content = "quality_original=already-declared"
+        self.review_action("Настроить проверку качества…")
+        editor.choose_quality_policy.assert_not_called()
+        self.assertIsNone(editor.quality_preview)
+        self.assertEqual(editor.inputs.content, "quality_original=already-declared")
+        editor.inputs.content = ""
+        for candidate in (
+            replace(task, depends_on=("B", "C")),
+            replace(task, depends_on=("A",)),
+            replace(task, scope=(changes.FILES[0],)),
+            replace(task, scope=(changes.FILES[0], changes.FILES[0])),
+            replace(task, scope=(changes.FILES[0], "../other.py")),
+            replace(task, scope=(changes.FILES[0], "missing.py")),
+            replace(task, inputs=(("quality_policy", None),)),
+            replace(task, inputs=(("quality_original", "a"*64),)),
+            replace(task, inputs=(("quality_mode", changes.MODE),)),
+            replace(task, inputs=(("quality_base_commit", None),)),
+            replace(task, inputs=tuple((f"v{i}", "known") for i in range(30))),
+        ):
+            with self.subTest(candidate=candidate), self.assertRaises((OSError, ValueError)):
+                preview_quality_authoring(panel.project, candidate, str(policy))
+        external = self.second / "policy.json"
+        external.write_bytes(policy.read_bytes())
+        linked = repo.root / "linked-policy.json"
+        os.link(external, linked)
+        for path in (external, linked):
+            with self.subTest(path=path.name), self.assertRaises((OSError, ValueError)):
+                preview_quality_authoring(panel.project, task, str(path))
+
+        repo.put("untracked.py", gate.ORIGINAL)
+        with self.assertRaises((OSError, ValueError)):
+            preview_quality_authoring(panel.project, replace(task, scope=(changes.FILES[0], "untracked.py")), str(policy))
+        for label in changes.FILES[:2]:
+            path = self.second / label
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(gate.ORIGINAL)
+        no_git = self.store.add_project(str(self.second))
+        with self.assertRaises((OSError, ValueError)):
+            preview_quality_authoring(no_git, task, str(external))
+        good = policy.read_bytes()
+        for data in (b"{}", b'{"schema_version":1,"schema_version":1}', good + b" " * MAX_POLICY_BYTES,
+                     raw({"schema_version": 1, "rule": {"id": "rule", "kind": "unsupported", "module": "pkg.bad"}})):
+            policy.write_bytes(data)
+            self.review_action("Настроить проверку качества…")
+            self.assertIsNone(editor.quality_preview)
+            self.assertIn("RECHECK", editor.status.get())
+            self.assertEqual(editor.inputs.content, "")
+            self.assertIs(panel.editor, editor)
+        policy.write_bytes(good)
+        self.review_action("Настроить проверку качества…")
+        self.assertIsNotNone(editor.quality_preview)
+        editor.choose_quality_policy.return_value = ""
+        self.review_action("Настроить проверку качества…")
+        self.assertIsNone(editor.quality_preview)
+        self.review_action("Применить требования качества")
+        self.assertEqual(editor.inputs.content, "")
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_quality_authoring_rechecks_stamps_head_root_and_late_results(self):
+        repo, _, policy, panel, editor = self.quality_authoring_fixture()
+        for path in (policy, repo.root / changes.FILES[0]):
+            with self.subTest(path=path.name):
+                self.review_action("Настроить проверку качества…")
+                self.assertIsNotNone(editor.quality_preview)
+                replacement = path.with_name("replacement.bin")
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+                self.review_action("Применить требования качества")
+                self.assertIsNone(editor.quality_preview)
+                self.assertIn("RECHECK", editor.status.get())
+                self.assertEqual(editor.inputs.content, "")
+        self.review_action("Настроить проверку качества…")
+        trusted = policy.read_bytes()
+        policy.write_bytes(trusted + b" ")
+        self.review_action("Применить требования качества")
+        self.assertIsNone(editor.quality_preview)
+        self.assertEqual(editor.inputs.content, "")
+        policy.write_bytes(trusted)
+        self.review_action("Настроить проверку качества…")
+        repo.git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "new HEAD with identical tree")
+        self.review_action("Применить требования качества")
+        self.assertIsNone(editor.quality_preview)
+        self.assertEqual(editor.inputs.content, "")
+        self.review_action("Настроить проверку качества…")
+        root = repo.root
+        moved = root.with_name(root.name + "-moved")
+        root.rename(moved)
+        root.mkdir()
+        try:
+            self.review_action("Применить требования качества")
+            self.assertIsNone(editor.quality_preview)
+            self.assertEqual(editor.inputs.content, "")
+        finally:
+            root.rmdir()
+            moved.rename(root)
+        self.review_action("Настроить проверку качества…")
+        editor.inputs.content = "new=manual"
+        self.review_action("Применить требования качества")
+        self.assertEqual(editor.inputs.content, "new=manual")
+        self.assertIsNone(editor.quality_preview)
+        # A late preview or apply cannot affect changed form state.
+        editor.prepare_quality_authoring()
+        editor.goal.content = "Changed while reading"
+        self.drain()
+        self.assertIsNone(editor.quality_preview)
+        self.assertEqual(editor.inputs.content, "new=manual")
+        self.review_action("Настроить проверку качества…")
+        editor.apply_quality_authoring()
+        editor.scope.content = "\n".join(changes.FILES[1:])
+        self.drain()
+        self.assertIsNone(editor.quality_preview)
+        self.assertEqual(editor.inputs.content, "new=manual")
+        # A preview belongs to its selected task, never another definition.
+        self.review_action("Настроить проверку качества…")
+        self.fill_plan_task(editor, "Other task")
+        self.assertIsNone(editor.quality_preview)
+        self.review_action("Применить требования качества")
+        self.assertEqual(editor.inputs.content, "")
+        editor.tree.selection_set("T1")
+        editor.task_selected()
+        editor.prepare_quality_authoring()
+        alternate = self.store.add_project(str(self.second))
+        panel.bind_project(alternate)
+        self.drain()
+        self.assertIsNone(editor.quality_preview)
+        self.assertEqual(editor.inputs.content, "new=manual")
+        self.assertIs(panel.editor, editor)
+        editor.decide_close = Mock(return_value=False)
+        editor.request_close()
+        self.assertIsNone(panel.editor)
+        self.assertIsNone(panel.observation)
+        # A result arriving after the exact editor closed cannot affect a new one.
+        panel.bind_project(self.store.add_project(str(repo.root)))
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "Closing")
+        editor.scope.content = "\n".join(changes.FILES[:2])
+        editor.choose_quality_policy = Mock(return_value=str(policy))
+        editor.prepare_quality_authoring()
+        editor.finished()
+        self.drain()
+        self.assertIsNone(panel.editor)
+        self.assertIsNone(panel.observation)
+        panel.create_plan()
+        self.assertIsNone(panel.editor.quality_preview)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_quality_authoring_preserves_multiline_and_unknown_copy_fields(self):
+        repo, head, policy, panel, editor = self.quality_authoring_fixture()
+        editor.decide_close = Mock(return_value=False)
+        editor.request_close()
+        row = changes.task("A")
+        row.update(scope=changes.FILES[:2], criteria=["one\ncontinued", "two"], constraints=["  keep literal  "],
+                   role="reviewer-local", inputs={"declared": "version=one\ncontinued", "unknown": None})
+        other = changes.task("D")
+        source = repo.root / "original-plan.json"
+        document = {"schema_version": 1, "project": "demo", "tasks": [row, other]}
+        original = raw(document)
+        source.write_bytes(original)
+        self.task_file.return_value = str(source)
+        panel.choose_plan()
+        self.drain()
+        panel.edit_copy()
+        self.drain()
+        editor = panel.editor
+        editor.choose_quality_policy = Mock(return_value=str(policy))
+        self.review_action("Настроить проверку качества…")
+        self.assertIsNotNone(editor.quality_preview)
+        self.review_action("Применить требования качества")
+        output = repo.root / "new-plan.json"
+        editor.choose_path = Mock(return_value=str(output))
+        editor.save()
+        self.drain()
+        row["inputs"].update(quality_mode=changes.MODE, quality_policy=sha(policy.read_bytes()), quality_base_commit=head)
+        self.assertEqual(json.loads(output.read_bytes()), document)
+        self.assertEqual(source.read_bytes(), original)
+
     def test_create_plan_from_fields_and_activate_only_after_confirmed_save(self):
         body = self.prepare("conversation stays")
         panel = self.view.tasks

@@ -194,6 +194,13 @@ class LocalGit:
         validate_local_path(str(path))
         return path
 
+    def head_commit(self) -> str:
+        """Resolve only the current HEAD for explicit local definition authoring."""
+        commit = self._read(("rev-parse", "--verify", "HEAD"), 48).strip().decode("ascii")
+        if not exact_oid(commit):
+            raise InventoryError("Cannot determine the exact current commit.")
+        return commit
+
     def tree(self, commit: str) -> str:
         if not exact_oid(commit):
             raise InventoryError("Expected complete 40-character commit IDs.")

@@ -57,10 +57,11 @@ def _read_pinned(path, expected, limit, *, reader: EvidenceReader | None = None)
 
 def read_quality_rule(path: str, expected: str, *, reader: EvidenceReader | None = None) -> Rule:
     """Decode exactly the caller-pinned and bounded local policy, not a verdict."""
-    return _decode_rule(_read_pinned(path, expected, MAX_POLICY_BYTES, reader=reader))
+    return decode_quality_rule(_read_pinned(path, expected, MAX_POLICY_BYTES, reader=reader))
 
 
-def _decode_rule(data: bytes) -> Rule:
+def decode_quality_rule(data: bytes) -> Rule:
+    """Decode the supported v1 policy after a bounded read, not a verdict."""
     policy = decode_snapshot(data)
     if (not isinstance(policy, dict) or set(policy) != {"schema_version", "rule"}
             or type(policy["schema_version"]) is not int or policy["schema_version"] != 1):
@@ -243,7 +244,7 @@ def evaluate_quality_file(plan: dict[str, object], *, task_id: str, input_revisi
     task, _, _ = select_file_task(plan, evidence)
     policy_sha, original_sha = _quality_pins(task)
     _verify_bytes(policy, MAX_POLICY_BYTES, policy_sha)
-    rule = _decode_rule(policy)
+    rule = decode_quality_rule(policy)
     _verify_bytes(original, MAX_SOURCE_BYTES, original_sha)
     return _report(rule, evidence, policy_sha, original_sha, original, candidate)
 
