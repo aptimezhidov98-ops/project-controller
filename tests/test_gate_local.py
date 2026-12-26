@@ -10,8 +10,9 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from test_plan_local import task
 from test_quality_python import FILE, POLICY, TASK, raw, run_cli, sha
@@ -93,6 +94,115 @@ class GateLocalTests(unittest.TestCase):
         self.assertTrue(err)
         self.assertNotIn("PRIVATE", err)
         self.assertNotIn("Traceback", err)
+
+    def test_shared_pinned_file_api_preserves_binding_and_read_order(self):
+        from project_controller.gate import FileGateEvidence, evaluate_file_gate
+        from project_controller.local_file import read_local_bytes
+        from project_controller.quality import (
+            MAX_POLICY_BYTES,
+            MAX_SOURCE_BYTES,
+            FileEvidence,
+            QualityError,
+            evaluate_pinned_file,
+            select_file_task,
+        )
+
+        self.fixture(FORBIDDEN)
+        args = self.flags
+        evidence = FileGateEvidence(TASK, args["--input-revision"], FILE, str(self.paths["policy"]),
+                                    str(self.paths["original"]), str(self.paths["candidate"]),
+                                    args["--candidate-sha256"], TREE)
+        self.assertIsInstance(evidence, FileEvidence)
+        task, row, _ = select_file_task(self.plan, evidence)
+        reader = Mock(wraps=read_local_bytes)
+        expected_reads = [
+            call(evidence.policy, MAX_POLICY_BYTES, expected_sha256=task["inputs"]["quality_policy"]),
+            call(evidence.original, MAX_SOURCE_BYTES, expected_sha256=task["inputs"]["quality_original"]),
+            call(evidence.candidate, MAX_SOURCE_BYTES, expected_sha256=evidence.candidate_sha256),
+        ]
+        quality = evaluate_pinned_file(task, row, evidence, reader=reader)
+        self.assertEqual(reader.call_args_list, expected_reads)
+        code, out, err = self.invoke_quality()
+        self.assertEqual((code, err, json.loads(out)), (3, "", quality))
+        reader.reset_mock()
+        result, review, verdict = evaluate_file_gate(task, row, evidence, reader=reader)
+        self.assertEqual(reader.call_args_list, expected_reads)
+        code, out, err = self.invoke()
+        self.assertEqual((code, err), (3, ""))
+        self.assertEqual((result, review, verdict),
+                         (json.loads(out)["quality"], json.loads(out)["review_status"], json.loads(out)["verdict"]))
+
+        no_pin = copy.deepcopy(task)
+        no_pin["inputs"]["quality_policy"] = "invalid"
+        change_set = copy.deepcopy(task)
+        change_set["inputs"]["quality_mode"] = "change_set"
+        base_commit = copy.deepcopy(task)
+        base_commit["inputs"]["quality_base_commit"] = "a" * 40
+        for evaluator, source, supplied in (
+            (evaluate_pinned_file, task, replace(evidence, task="different")),
+            (evaluate_pinned_file, task, replace(evidence, input_revision="c" * 64)),
+            (evaluate_pinned_file, task, replace(evidence, label="other.py")),
+            (evaluate_file_gate, task, replace(evidence, tree="invalid")),
+            (evaluate_file_gate, task, replace(evidence, candidate_sha256="invalid")),
+            (evaluate_pinned_file, no_pin, evidence),
+            (evaluate_pinned_file, change_set, evidence),
+            (evaluate_pinned_file, base_commit, evidence),
+        ):
+            with self.subTest(evaluator=evaluator.__name__, evidence=supplied, inputs=source["inputs"]):
+                reader.reset_mock()
+                with self.assertRaises(QualityError):
+                    evaluator(source, row, supplied, reader=reader)
+                reader.assert_not_called()
+        reader.reset_mock()
+        wrong_digest = replace(evidence, candidate_sha256="b" * 64)
+        with self.assertRaisesRegex(QualityError, "SHA-256 pin"):
+            evaluate_pinned_file(task, row, wrong_digest, reader=reader)
+        self.assertEqual(reader.call_args_list, expected_reads[:2] + [
+            call(evidence.candidate, MAX_SOURCE_BYTES, expected_sha256=wrong_digest.candidate_sha256),
+        ])
+
+    def test_public_file_evidence_rejects_foreign_row_and_unavailable_revision(self):
+        from project_controller.gate import FileGateEvidence, evaluate_file_gate
+        from project_controller.local_file import read_local_bytes
+        from project_controller.quality import (
+            QualityError,
+            evaluate_pinned_file,
+            select_file_task,
+        )
+        from project_controller.task_plan import inspect_plan
+
+        self.fixture(CLEAR)
+        peer = copy.deepcopy(self.task)
+        peer["id"] = "other"
+        for key in ("assignment_id", "result", "review"):
+            peer.pop(key)
+        plan = {**self.plan, "tasks": [self.task, peer]}
+        rows = {row["id"]: row for row in inspect_plan(plan)["tasks"]}
+        self.assertNotEqual(rows[TASK]["input_revision"], rows["other"]["input_revision"])
+        evidence = FileGateEvidence(TASK, rows["other"]["input_revision"], FILE, str(self.paths["policy"]),
+                                    str(self.paths["original"]), str(self.paths["candidate"]),
+                                    self.flags["--candidate-sha256"], TREE)
+        with self.assertRaises(QualityError):
+            select_file_task(plan, evidence)
+        for evaluator in (evaluate_pinned_file, evaluate_file_gate):
+            with self.subTest(evaluator=evaluator.__name__):
+                reader = Mock(wraps=read_local_bytes)
+                with self.assertRaises(QualityError):
+                    evaluator(self.task, rows["other"], evidence, reader=reader)
+                reader.assert_not_called()
+
+        peer["inputs"]["unavailable"] = None
+        row = next(item for item in inspect_plan(plan)["tasks"] if item["id"] == "other")
+        self.assertIsNone(row["input_revision"])
+        for revision in (None, "A" * 64, "invalid"):
+            with self.subTest(revision=revision):
+                unavailable = replace(evidence, task="other", input_revision=revision)
+                with self.assertRaises(QualityError):
+                    select_file_task(plan, unavailable)
+                reader = Mock(wraps=read_local_bytes)
+                with self.assertRaises(QualityError):
+                    evaluate_pinned_file(peer, row, unavailable, reader=reader)
+                reader.assert_not_called()
 
     def test_green_functional_test_and_exact_acceptance_do_not_override_forbidden_import(self):
         self.fixture(FORBIDDEN)

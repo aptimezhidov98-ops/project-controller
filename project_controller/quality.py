@@ -74,30 +74,28 @@ def _decode_rule(data: bytes) -> Rule:
     return Rule(rule["id"], rule["module"])
 
 
-def _trusted_task(plan, task_id, expected_revision, label):
-    report = inspect_plan(plan)
-    row = next((row for row in report["tasks"] if row["id"] == task_id), None)
-    if row is None or row["input_revision"] != expected_revision:
-        raise QualityError("Task input revision is unavailable or does not match.")
-    task = next(item for item in plan["tasks"] if item["id"] == task_id)
-    if label not in task["scope"]:
-        raise QualityError("File label is not an exact member of the task scope.")
-    return task, row, report
-
-
 def _quality_pins(task):
-    if "quality_mode" in task["inputs"] or "quality_base_commit" in task["inputs"]:
+    inputs = task["inputs"]
+    if "quality_mode" in inputs or "quality_base_commit" in inputs:
         raise QualityError("Change-set requirements are not single-file quality inputs.")
-    policy = task["inputs"].get("quality_policy")
-    original = task["inputs"].get("quality_original")
+    policy = inputs.get("quality_policy")
+    original = inputs.get("quality_original")
     if not all(isinstance(pin, str) and is_input_revision(pin) for pin in (policy, original)):
         raise QualityError("Task does not pin the policy and original file.")
     return policy, original
 
 
-def _trusted_inputs(plan_path, task_id, expected_revision, label):
-    task, _, _ = _trusted_task(read_snapshot(plan_path), task_id, expected_revision, label)
-    return _quality_pins(task)
+@dataclass(frozen=True)
+class FileEvidence:
+    """Identity and paths for a caller-pinned source result."""
+
+    task: str
+    input_revision: str
+    label: str
+    policy: str
+    original: str
+    candidate: str
+    candidate_sha256: str
 
 
 @dataclass(frozen=True)
@@ -106,6 +104,19 @@ class _ObservedFile:
     input_revision: str
     label: str
     candidate_sha256: str
+
+
+def select_file_task(plan, evidence: FileEvidence | _ObservedFile):
+    """Select the task and row from one inspected snapshot; no pin is authenticated here."""
+    report = inspect_plan(plan)
+    row = next((row for row in report["tasks"] if row["id"] == evidence.task), None)
+    if (row is None or not is_input_revision(evidence.input_revision)
+            or row["input_revision"] != evidence.input_revision):
+        raise QualityError("Task input revision is unavailable or does not match.")
+    task = next(item for item in plan["tasks"] if item["id"] == evidence.task)
+    if evidence.label not in task["scope"]:
+        raise QualityError("File label is not an exact member of the task scope.")
+    return task, row, report
 
 
 def _report(rule, args, policy_sha, original_sha, original, candidate) -> QualityReport:
@@ -136,7 +147,7 @@ class _FileEvidenceParser(argparse.ArgumentParser):
         super().error(f"Invalid {self.command} arguments; see {self.command} --help.")
 
 
-def _parse_file_args(argv, command, description, extra_options=(), *, flags=(), optional_options=()):
+def parse_file_args(argv, command, description, extra_options=(), *, flags=(), optional_options=()):
     parser = _FileEvidenceParser(command, description)
     for name in _OPTIONS + extra_options:
         parser.add_argument("--" + name, required=True, action="append")
@@ -160,7 +171,7 @@ def _parse_file_args(argv, command, description, extra_options=(), *, flags=(), 
     return args
 
 
-def _validate_file_args(args):
+def validate_file_identity(args: FileEvidence | _ObservedFile) -> None:
     if (not is_task_id(args.task) or not is_input_revision(args.input_revision)
             or not is_input_revision(args.candidate_sha256) or not is_source_label(args.label)):
         raise QualityError("Invalid task identity, file label or SHA-256 pin.")
@@ -192,10 +203,21 @@ def preparation_rule(task: dict[str, object], label: str, policy_path: str,
             "policy_sha256": policy_sha, "original_sha256": original_sha}
 
 
-def _check_files(args, policy_sha, original_sha, *, reader: EvidenceReader | None = None):
-    rule, original = _read_baseline(args.policy, args.original, policy_sha, original_sha, reader=reader)
-    candidate = _read_pinned(args.candidate, args.candidate_sha256, MAX_SOURCE_BYTES, reader=reader)
-    return _report(rule, args, policy_sha, original_sha, original, candidate)
+def evaluate_pinned_file(task: dict[str, object], row: dict[str, object], evidence: FileEvidence, *,
+                         reader: EvidenceReader | None = None) -> QualityReport:
+    """Check a pinned file for a paired task and row from one trusted snapshot.
+
+    The caller establishes the snapshot and its pin; neither is authenticated here.
+    """
+    validate_file_identity(evidence)
+    if (task["id"] != evidence.task or row.get("id") != evidence.task
+            or evidence.input_revision != row["input_revision"]
+            or not isinstance(task["scope"], list) or evidence.label not in task["scope"]):
+        raise QualityError("File evidence does not match the inspected task.")
+    policy_sha, original_sha = _quality_pins(task)
+    rule, original = _read_baseline(evidence.policy, evidence.original, policy_sha, original_sha, reader=reader)
+    candidate = _read_pinned(evidence.candidate, evidence.candidate_sha256, MAX_SOURCE_BYTES, reader=reader)
+    return _report(rule, evidence, policy_sha, original_sha, original, candidate)
 
 
 def _verify_bytes(data: bytes, limit: int, expected: str | None = None) -> None:
@@ -217,8 +239,8 @@ def evaluate_quality_file(plan: dict[str, object], *, task_id: str, input_revisi
         raise QualityError("Invalid task identity, file label or SHA-256 pin.")
     _verify_bytes(candidate, MAX_SOURCE_BYTES)
     evidence = _ObservedFile(task_id, input_revision, label, hashlib.sha256(candidate).hexdigest())
-    _validate_file_args(evidence)
-    task, _, _ = _trusted_task(plan, task_id, input_revision, label)
+    validate_file_identity(evidence)
+    task, _, _ = select_file_task(plan, evidence)
     policy_sha, original_sha = _quality_pins(task)
     _verify_bytes(policy, MAX_POLICY_BYTES, policy_sha)
     rule = _decode_rule(policy)
@@ -232,7 +254,7 @@ def evaluate_observed_import_change(rule: Rule, *, task_id: str, input_revision:
     _verify_bytes(original, MAX_SOURCE_BYTES)
     _verify_bytes(candidate, MAX_SOURCE_BYTES)
     evidence = _ObservedFile(task_id, input_revision, label, hashlib.sha256(candidate).hexdigest())
-    _validate_file_args(evidence)
+    validate_file_identity(evidence)
     return _report(rule, evidence, policy_sha, hashlib.sha256(original).hexdigest(), original, candidate)
 
 
@@ -282,16 +304,18 @@ def quality_command(argv):
         return _local_checks_command(argv)
     if "--property-tests" in argv:
         return _property_test_command(argv)
-    args = _parse_file_args(argv, "quality", "Check one pinned Python import rule without executing source.",
+    args = parse_file_args(argv, "quality", "Check one pinned Python import rule without executing source.",
                             optional_options=("display",))
     display = getattr(args, "display", None)
     if display is not None and display not in ("full", "grouped", "compare"):
         print("project-controller: Invalid quality display; choose full, grouped or compare.", file=sys.stderr)
         return 2
     try:
-        _validate_file_args(args)
-        pins = _trusted_inputs(args.plan, args.task, args.input_revision, args.label)
-        result: QualityReport = _check_files(args, *pins)
+        evidence = FileEvidence(args.task, args.input_revision, args.label, args.policy,
+                                args.original, args.candidate, args.candidate_sha256)
+        validate_file_identity(evidence)
+        task, row, _ = select_file_task(read_snapshot(args.plan), evidence)
+        result = evaluate_pinned_file(task, row, evidence)
     except QualityError as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1

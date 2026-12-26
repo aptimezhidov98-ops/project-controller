@@ -201,8 +201,9 @@ class GateCoordinationTests(unittest.TestCase):
         independent = next(row for row in self.case.plan["tasks"] if row["id"] == "D-independent")
         independent["scope"] = ["different.py"]
         self.case.write_plan()
-        with patch.object(gate, "_check_files", side_effect=AssertionError("unexpected evidence I/O")):
+        with patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("unexpected evidence I/O")) as reader:
             code, out, err = self.case.invoke(extra=("--with-coordination",))
+        reader.assert_not_called()
         self.assertEqual((code, out), (1, ""))
         self.assertIn("does not match its SHA-256 pin", err)
 

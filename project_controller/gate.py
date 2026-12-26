@@ -8,12 +8,12 @@ from dataclasses import dataclass
 
 from .local_file import EvidenceReader
 from .quality import (
+    FileEvidence,
     QualityError,
-    _check_files,
-    _parse_file_args,
-    _quality_pins,
-    _trusted_task,
-    _validate_file_args,
+    evaluate_pinned_file,
+    parse_file_args,
+    select_file_task,
+    validate_file_identity,
 )
 from .quality_report import QualityReport
 from .repair_draft import (
@@ -33,16 +33,9 @@ from .task_plan import (
 
 
 @dataclass(frozen=True)
-class FileGateEvidence:
-    """Identity and local paths for checking the exact result in an inspected plan."""
+class FileGateEvidence(FileEvidence):
+    """Pinned source result and its exact reviewed tree."""
 
-    task: str
-    input_revision: str
-    label: str
-    policy: str
-    original: str
-    candidate: str
-    candidate_sha256: str
     tree: str
 
 
@@ -83,24 +76,22 @@ def scoped_review_verdict(rule_verdict: str, review: str) -> str:
 def evaluate_file_gate(task: dict[str, object], row: dict[str, object],
                        evidence: FileGateEvidence, *, reader: EvidenceReader | None = None) -> tuple[QualityReport, str, str]:
     """Evaluate one scoped file against a task from the same inspected snapshot."""
-    _validate_file_args(evidence)
-    if (task["id"] != evidence.task or evidence.input_revision != row["input_revision"]
-            or not isinstance(task["scope"], list) or evidence.label not in task["scope"]
-            or not is_tree_sha(evidence.tree)):
+    validate_file_identity(evidence)
+    if not is_tree_sha(evidence.tree):
         raise QualityError("File evidence does not match the inspected task.")
-    quality = _check_files(evidence, *_quality_pins(task), reader=reader)
+    quality = evaluate_pinned_file(task, row, evidence, reader=reader)
     review = _review_status(task, row, evidence)
     return quality, review, scoped_review_verdict(quality["verdict"], review)
 
 
 def _gate_report(args, previous: PreviousRepair | None = None):
-    _validate_file_args(args)
-    if not is_input_revision(args.reviewed_plan_sha256) or not is_tree_sha(args.tree):
-        raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
-    plan = read_snapshot(args.plan, expected_sha256=args.reviewed_plan_sha256)
-    task, row, plan_report = _trusted_task(plan, args.task, args.input_revision, args.label)
     evidence = FileGateEvidence(args.task, args.input_revision, args.label, args.policy,
                                 args.original, args.candidate, args.candidate_sha256, args.tree)
+    validate_file_identity(evidence)
+    if not is_input_revision(args.reviewed_plan_sha256) or not is_tree_sha(evidence.tree):
+        raise QualityError("Invalid reviewed plan SHA-256 pin or tree SHA.")
+    plan = read_snapshot(args.plan, expected_sha256=args.reviewed_plan_sha256)
+    task, row, plan_report = select_file_task(plan, evidence)
     quality, review, verdict = evaluate_file_gate(task, row, evidence)
     report = {"schema_version": 1, "task": args.task, "input_revision": args.input_revision,
               "file": args.label, "tree": args.tree, "reviewed_plan_sha256": args.reviewed_plan_sha256,
@@ -133,7 +124,7 @@ def _gate_report(args, previous: PreviousRepair | None = None):
 
 
 def gate_command(argv):
-    args = _parse_file_args(
+    args = parse_file_args(
         argv, "gate", "Check one pinned Python file and its exact local review.",
         ("reviewed-plan-sha256", "tree"),
         flags=(("with-dependents", "show downstream impact for this evaluated task only"),
