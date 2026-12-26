@@ -2020,7 +2020,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIn("Проверьте выбранное имя", panel.status.get())
         self.window.clipboard_append.assert_not_called()
 
-    def manifest_fixture(self):
+    def manifest_fixture(self, *, attach=False):
         fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2])
         # A separate required task must remain missing rather than become a null declaration.
         fixture.plan["tasks"].append(changes.task("E"))
@@ -2036,6 +2036,9 @@ class WorkspaceViewTests(unittest.TestCase):
         panel.choose_manifest_files = Mock(side_effect=lambda files: tuple(files))
         panel.choose_manifest_output = Mock(return_value=str(output))
         panel.confirm_manifest_choice = Mock(return_value=False)
+        panel.choose_manifest_source = Mock(return_value=True)
+        if attach:
+            self.review_action("Комплект подтверждений…")
         return fixture, panel, output
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
@@ -2105,24 +2108,143 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertFalse(panel._can_preview())
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_continuation_preserves_unconfirmed_other_entries(self):
+        fixture, panel, output = self.manifest_fixture(attach=True)
+        source = Path(self.review_files["manifest"])
+        # A stale and otherwise unreadable legacy entry must be copied as data,
+        # not opened, removed, or declared verified. Missing E and D stay missing.
+        tasks = fixture.manifest["tasks"]
+        tasks["B"] = {"label": changes.FILES[0], "policy": "stale-policy.json",
+                      "original": "stale-original.py", "candidate": "stale-candidate.py"}
+        tasks.pop("D")
+        source.write_bytes(raw(fixture.manifest))
+        self.review_pins["manifest"] = sha(source.read_bytes())
+        self.review_action("Комплект подтверждений…")
+        previous = source.read_bytes()
+        bundle = panel.review_bundle
+        panel.choose_manifest_commit.return_value = ""
+        with patch("project_controller.quality_manifest.read_local_bytes", side_effect=AssertionError("direct source read")):
+            self.review_action("Подготовить комплект качества…")
+        panel.choose_manifest_source.assert_called_once_with()
+        self.assertIsNotNone(panel.manifest_preview)
+        self.assertCountEqual([path.as_posix() for path, _ in panel.manifest_preview.stamps],
+                              ["evidence/manifest.json", "evidence/policy.json"])
+        text = panel.review_text.content
+        for expected in ("Перенесены без проверки: B, C", "Будет заменена запись задачи: A",
+                         "Отсутствуют записи: D, E", bundle.manifest_pin, "не независимый пин"):
+            self.assertIn(expected, text)
+        self.assertFalse(output.exists())
+        panel.confirm_manifest_choice.return_value = True
+        with patch("project_controller.quality_manifest.read_local_bytes", side_effect=AssertionError("direct source read")):
+            self.review_action("Сохранить комплект качества")
+        self.assertEqual(source.read_bytes(), previous)
+        self.assertIs(panel.review_bundle, bundle)
+        expected = deepcopy(fixture.manifest)
+        expected["tasks"]["A"]["result_commit"] = None
+        expected["tasks"]["A"]["selected_files"] = changes.FILES[:]
+        self.assertEqual(json.loads(output.read_bytes()), expected)
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_manifest_continuation_rejects_bad_source_without_fallback(self):
+        from project_controller.task_plan import MAX_BYTES
+
+        fixture, panel, output = self.manifest_fixture(attach=True)
+        source = Path(self.review_files["manifest"])
+        good = source.read_bytes()
+        other = self.second / "outside.json"
+        other.write_bytes(good)
+        malformed = deepcopy(fixture.manifest)
+        malformed["tasks"]["B"] = {"unexpected": True}
+        unknown = deepcopy(fixture.manifest)
+        unknown["tasks"]["unknown"] = None
+        wrong_project = deepcopy(fixture.manifest)
+        wrong_project["project"] = "other-project"
+        legacy = {"schema_version": 1, "project": fixture.plan["project"], "tasks": {"A": None}}
+        for name, data, pin in (
+            ("pin", good, "f" * 64),
+            ("malformed", raw(malformed), sha(raw(malformed))),
+            ("duplicate", b'{"schema_version":2,"schema_version":2}', sha(b'{"schema_version":2,"schema_version":2}')),
+            ("unknown", raw(unknown), sha(raw(unknown))),
+            ("project", raw(wrong_project), sha(raw(wrong_project))),
+            ("legacy", raw(legacy), sha(raw(legacy))),
+            ("oversize", good + b" " * MAX_BYTES, sha(good + b" " * MAX_BYTES)),
+        ):
+            with self.subTest(name=name):
+                source.write_bytes(data)
+                self.review_pins["manifest"] = pin
+                self.review_action("Комплект подтверждений…")
+                bundle = panel.review_bundle
+                self.review_action("Подготовить комплект качества…")
+                self.assertIsNone(panel.manifest_preview)
+                self.assertIn("RECHECK", panel.status.get())
+                self.assertFalse(output.exists())
+                self.assertEqual(source.read_bytes(), data)
+                self.assertIs(panel.review_bundle, bundle)
+        # A picker cannot attach an external source, even with its true digest.
+        source.write_bytes(good)
+        self.review_files["manifest"] = str(other)
+        self.review_pins["manifest"] = sha(good)
+        self.review_action("Комплект подтверждений…")
+        self.assertIsNone(panel.review_bundle)
+        self.assertIn("RECHECK", panel.status.get())
+        self.assertFalse(output.exists())
+        # Exercise the bounded service boundary too, not just the bundle constructor.
+        from dataclasses import replace
+
+        from project_controller.project_manifest_authoring import (
+            ManifestSource,
+            prepare_manifest_selection,
+        )
+        self.review_files["manifest"] = str(source)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Подготовить комплект качества…")
+        selection = panel.manifest_preview.selection
+        linked = fixture.repo.root / "linked-manifest.json"
+        os.link(other, linked)
+        for path in (other, linked):
+            with self.subTest(path=path.name), self.assertRaises((OSError, ValueError)):
+                prepare_manifest_selection(replace(selection, source=ManifestSource(str(path), sha(good))))
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_manifest_explicit_default_and_prework_selection(self):
         from project_controller.quality_manifest import (
             ChangeSetFiles,
             read_change_manifest,
         )
-        fixture, panel, output = self.manifest_fixture()
+        fixture, panel, output = self.manifest_fixture(attach=True)
+        bundle = panel.review_bundle
+        # Starting from scratch is a separate explicit choice, not a fallback
+        # from a source whose bytes no longer match the expected pin.
+        source = Path(bundle.manifest)
+        previous = source.read_bytes() + b" "
+        source.write_bytes(previous)
+        panel.choose_manifest_source.return_value = False
         panel.choose_manifest_commit.return_value = ""
         self.review_action("Подготовить комплект качества…")
+        panel.choose_manifest_source.assert_called_once_with()
         self.assertIsNotNone(panel.manifest_preview)
+        self.assertIsNone(panel.manifest_preview.selection.source)
         self.assertIn("не выбран", panel.review_text.content)
         panel.confirm_manifest_choice.return_value = True
         self.review_action("Сохранить комплект качества")
         manifest = read_change_manifest(str(output), sha(output.read_bytes()), fixture.plan["project"])
-        self.assertEqual(manifest["A"], ChangeSetFiles(str(fixture.policy), None, tuple(changes.FILES)))
+        self.assertEqual(manifest, {"A": ChangeSetFiles(str(fixture.policy), None, tuple(changes.FILES)),
+                                   "B": None, "C": None, "D": None})
+        self.assertIs(panel.review_bundle, bundle)
+        self.assertEqual(source.read_bytes(), previous)
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_manifest_invalid_selection_and_cancel_never_write(self):
-        fixture, panel, output = self.manifest_fixture()
+        fixture, panel, output = self.manifest_fixture(attach=True)
+        panel.choose_manifest_source.return_value = None
+        panel.choose_manifest_commit.reset_mock()
+        self.review_action("Подготовить комплект качества…")
+        panel.choose_manifest_commit.assert_not_called()
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+        panel.choose_manifest_source.return_value = True
         for candidate in (None, "HEAD", fixture.result[:8], "0"*40, fixture.repo.git("rev-parse", "HEAD^{tree}")):
             with self.subTest(candidate=candidate):
                 panel.choose_manifest_commit.return_value = candidate
@@ -2149,8 +2271,8 @@ class WorkspaceViewTests(unittest.TestCase):
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_manifest_restarting_then_cancelling_clears_the_ready_status(self):
-        _, panel, output = self.manifest_fixture()
-        for picker, cancelled in (("choose_file", ""), ("choose_manifest_commit", None),
+        _, panel, output = self.manifest_fixture(attach=True)
+        for picker, cancelled in (("choose_manifest_source", None), ("choose_file", ""), ("choose_manifest_commit", None),
                                   ("choose_manifest_files", None), ("choose_manifest_output", "")):
             with self.subTest(picker=picker):
                 self.review_action("Подготовить комплект качества…")
@@ -2181,9 +2303,14 @@ class WorkspaceViewTests(unittest.TestCase):
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_manifest_stale_sources_and_no_clobber(self):
         from project_controller import project_plan_save
-        fixture, panel, output = self.manifest_fixture()
+        fixture, panel, output = self.manifest_fixture(attach=True)
         panel.confirm_manifest_choice.return_value = True
-        for selected in (Path(self.review_files["plan"]), fixture.policy):
+        source = fixture.repo.root / "quality-source.json"
+        old_source = Path(self.review_files["manifest"]).read_bytes()
+        source.write_bytes(old_source)
+        self.review_files["manifest"] = str(source)
+        self.review_action("Комплект подтверждений…")
+        for selected in (Path(self.review_files["plan"]), fixture.policy, source):
             with self.subTest(selected=selected.name):
                 self.review_action("Подготовить комплект качества…")
                 self.assertIsNotNone(panel.manifest_preview)
@@ -2195,6 +2322,32 @@ class WorkspaceViewTests(unittest.TestCase):
                 self.assertIsNone(panel.manifest_preview)
                 panel.refresh_plan()
                 self.drain()
+                self.review_action("Комплект подтверждений…")
+        for changed in ("bytes", "rename"):
+            with self.subTest(changed=changed):
+                self.review_action("Подготовить комплект качества…")
+                self.assertIsNotNone(panel.manifest_preview)
+                renamed = source.with_name("moved-manifest.json")
+                if changed == "bytes":
+                    source.write_bytes(old_source + b" ")
+                else:
+                    source.rename(renamed)
+                self.review_action("Сохранить комплект качества")
+                self.assertFalse(output.exists())
+                self.assertIsNone(panel.manifest_preview)
+                self.assertIn("RECHECK", panel.status.get())
+                if changed == "bytes":
+                    source.write_bytes(old_source)
+                else:
+                    renamed.rename(source)
+        # The source itself cannot be selected as the destination, even with
+        # alternate letter case on a case-sensitive filesystem.
+        for destination in (source, source.with_name(source.name.upper())):
+            panel.choose_manifest_output.return_value = str(destination)
+            self.review_action("Подготовить комплект качества…")
+            self.assertIsNone(panel.manifest_preview)
+            self.assertEqual(source.read_bytes(), old_source)
+        panel.choose_manifest_output.return_value = str(output)
         self.review_action("Подготовить комплект качества…")
         output.write_bytes(b"untouched")
         self.review_action("Сохранить комплект качества")
@@ -2213,8 +2366,41 @@ class WorkspaceViewTests(unittest.TestCase):
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_manifest_stale_picker_and_late_result(self):
-        fixture, panel, output = self.manifest_fixture()
+        fixture, panel, output = self.manifest_fixture(attach=True)
         project = panel.project
+        def switch_task():
+            panel.tree.selection_set("B")
+            panel.task_selected()
+            return True
+
+        # A stale modal decision cannot pick inputs for a different task.
+        panel.choose_manifest_source.side_effect = switch_task
+        panel.choose_file.reset_mock()
+        self.review_action("Подготовить комплект качества…")
+        panel.choose_file.assert_not_called()
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+        self._select_task_for_draft(panel, "A")
+        # Nor may a stale save confirmation publish after the bundle is detached.
+        panel.choose_manifest_source.side_effect = None
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNotNone(panel.manifest_preview)
+        with patch.object(panel, "confirm_manifest_choice", side_effect=lambda _: (panel.clear_review_bundle(), True)[1]):
+            self.review_action("Сохранить комплект качества")
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+        self.review_action("Комплект подтверждений…")
+        panel.choose_manifest_source.side_effect = lambda: (panel.bind_project(None), True)[1]
+        panel.choose_file.reset_mock()
+        self.review_action("Подготовить комплект качества…")
+        panel.choose_file.assert_not_called()
+        self.assertIsNone(panel.manifest_preview)
+        self.assertFalse(output.exists())
+        panel.bind_project(project)
+        panel.choose_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        panel.choose_manifest_source.side_effect = None
         panel.choose_manifest_commit.side_effect = lambda: (panel.bind_project(None), fixture.result)[1]
         self.review_action("Подготовить комплект качества…")
         self.assertIsNone(panel.manifest_preview)
@@ -2225,6 +2411,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.drain()
         panel.choose_manifest_commit.side_effect = None
         panel.choose_manifest_commit.return_value = fixture.result
+        self.review_action("Комплект подтверждений…")
         buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
         buttons["Подготовить комплект качества…"]()
         panel.bind_project(None)
@@ -2280,7 +2467,10 @@ class WorkspaceViewTests(unittest.TestCase):
 
         from project_controller import project_manifest_authoring
         from project_controller.project_plan_save import PublicationUnconfirmed
-        fixture, panel, output = self.manifest_fixture()
+        fixture, panel, output = self.manifest_fixture(attach=True)
+        bundle = panel.review_bundle
+        source = Path(bundle.manifest)
+        before = source.read_bytes()
         self.review_action("Подготовить комплект качества…")
         preview = panel.manifest_preview
         self.assertIsNotNone(preview)
@@ -2310,7 +2500,8 @@ class WorkspaceViewTests(unittest.TestCase):
               self.assertRaises(PublicationUnconfirmed)):
             project_manifest_authoring.save_manifest_selection(preview)
         self.assertEqual(output.read_bytes(), preview.data)
-        self.assertIsNone(panel.review_bundle)
+        self.assertIs(panel.review_bundle, bundle)
+        self.assertEqual(source.read_bytes(), before)
 
     def select_comparison_fixture(self, change=None):
         from project_controller.task_plan import inspect_plan
@@ -3300,8 +3491,7 @@ class WorkspaceViewTests(unittest.TestCase):
         b["inputs"] = {"quality_mode": changes.MODE, "quality_base_commit": fixture.result,
                        "quality_policy": sha(fixture.policy.read_bytes()), "ci_repository": changes.REPO,
                        "ci_branch": "main", "ci_policy": changes.CI_POLICY}
-        fixture.manifest["tasks"]["B"] = {"kind": changes.MODE, "policy": str(fixture.policy),
-                                          "result_commit": None, "selected_files": []}
+        fixture.manifest["tasks"].pop("B")
         self._reload_review_inputs(fixture, panel)
         self.assertEqual(panel.result_observation.eligibility.status, "eligible")
         denied("B")
@@ -3341,14 +3531,52 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertEqual(evidence_bytes(), before)
         self.assertEqual(panel.observation.digest, sha(output.read_bytes()))
         self.assertEqual(panel.review_bundle.plan_pin_origin, "locally_generated")
-        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
-
-        # User explicitly prepares B and copies only after fresh strict
-        # checks. Verify the entire deferred payload against the CLI.
-        self._select_task_for_draft(panel, "B")
+        self.assertNotIn("B: готовность к ручному черновику", panel.review_text.content)
+        # The accepted plan alone cannot supply B's missing quality record.
+        denied("B")
         self.review_action("Показать точные отпечатки")
         self.assertIn("SHA-256 локально созданной копии", panel.review_text.content)
         self.assertNotIn("Независимо ожидаемый SHA-256 плана", panel.review_text.content)
+        old_bundle = panel.review_bundle
+        old_manifest = Path(old_bundle.manifest)
+        old_data = old_manifest.read_bytes()
+        accepted_bytes = output.read_bytes()
+        head = fixture.repo.git("rev-parse", "HEAD")
+        tracked = fixture.repo.git("status", "--porcelain", "--untracked-files=no")
+        new_manifest = fixture.repo.root / "quality-B.json"
+        panel.choose_manifest_source = Mock(return_value=True)
+        self.review_files["policy"] = str(fixture.policy)
+        panel.choose_manifest_commit = Mock(return_value="")
+        panel.choose_manifest_files = Mock(side_effect=lambda files: tuple(files))
+        panel.choose_manifest_output = Mock(return_value=str(new_manifest))
+        panel.confirm_manifest_choice = Mock(return_value=True)
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNotNone(panel.manifest_preview)
+        self.assertIn("Будет добавлена запись задачи: B", panel.review_text.content)
+        self.assertFalse(new_manifest.exists())
+        self.review_action("Сохранить комплект качества")
+        expected_manifest = deepcopy(fixture.manifest)
+        expected_manifest["tasks"]["B"] = {"kind": changes.MODE, "policy": str(fixture.policy),
+                                           "result_commit": None, "selected_files": b["scope"]}
+        expected_data = (json.dumps(expected_manifest, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("ascii")
+        self.assertEqual(new_manifest.read_bytes(), expected_data)
+        self.assertEqual(old_manifest.read_bytes(), old_data)
+        self.assertEqual(output.read_bytes(), accepted_bytes)
+        self.assertEqual(fixture.repo.git("rev-parse", "HEAD"), head)
+        self.assertEqual(fixture.repo.git("status", "--porcelain", "--untracked-files=no"), tracked)
+        self.assertIs(panel.review_bundle, old_bundle)
+        denied("B")
+        # Only an explicit separately supplied expected pin can attach the new bytes.
+        self.review_files.update(plan=str(output), manifest=str(new_manifest))
+        self.review_pins.update(plan=sha(accepted_bytes), manifest=sha(expected_data))
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("B: готовность к ручному черновику", panel.review_text.content)
+        self._select_task_for_draft(panel, "D")
+        self.review_action("Подготовить черновик")
+        self.assertEqual(json.loads(panel.draft_text.content)["id"], "D")
+        self._select_task_for_draft(panel, "B")
+        # Verify the entire deferred payload against the CLI.
         with (patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("direct rule read")),
               patch("project_controller.quality_manifest.read_local_bytes", side_effect=AssertionError("direct manifest read")),
               patch("project_controller.ci_admission.read_local_bytes", side_effect=AssertionError("direct CI read"))):
@@ -3407,13 +3635,29 @@ class WorkspaceViewTests(unittest.TestCase):
         fixture.repo.git("commit", "--no-gpg-sign", "-qm", "recurrent import")
         fixture.entry["result_commit"] = fixture.repo.git("rev-parse", "HEAD")
         manifest = Path(self.review_files["manifest"])
-        manifest.write_bytes(raw(fixture.manifest))
+        manifest.write_bytes(expected_data + b" ")
         self.review_action("Копировать черновик")
         self.assertIsNone(panel.strict_draft)
         self.window.clipboard_append.assert_not_called()
-        self.review_pins["manifest"] = sha(manifest.read_bytes())
+        manifest.write_bytes(expected_data)
         self.review_action("Комплект подтверждений…")
         self._select_task_for_draft(panel, "A")
+        repair_manifest = fixture.repo.root / "quality-A-repair.json"
+        panel.choose_manifest_source = Mock(return_value=True)
+        panel.choose_manifest_commit = Mock(return_value=fixture.entry["result_commit"])
+        panel.choose_manifest_files = Mock(side_effect=lambda files: tuple(files))
+        panel.choose_manifest_output = Mock(return_value=str(repair_manifest))
+        panel.confirm_manifest_choice = Mock(return_value=True)
+        self.review_action("Подготовить комплект качества…")
+        self.review_action("Сохранить комплект качества")
+        expected_manifest["tasks"]["A"] = deepcopy(fixture.entry)
+        repair_data = (json.dumps(expected_manifest, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("ascii")
+        self.assertEqual(repair_manifest.read_bytes(), repair_data)
+        self.assertEqual(manifest.read_bytes(), expected_data)
+        self.assertEqual(old_manifest.read_bytes(), old_data)
+        self.review_files["manifest"] = str(repair_manifest)
+        self.review_pins["manifest"] = sha(repair_data)
+        self.review_action("Комплект подтверждений…")
         self.review_action("Проверить план и результат")
         recurrence = panel.result_observation.result
         self.assertEqual((recurrence["verdict"], recurrence["review_status"], recurrence["ci"]["status"]),
