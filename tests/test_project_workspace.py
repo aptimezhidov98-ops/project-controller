@@ -850,7 +850,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertNotIn("STOP", panel.details.content)
         self.assertEqual(self.view.composer.content, body)
 
-    def select_review_fixture(self, *, verdict, selected, clear=False, reviewed=False):
+    def select_review_fixture(self, *, verdict, selected, clear=False, reviewed=False, configure=None):
         fixture = changes.ChangeSetResultTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -864,6 +864,8 @@ class WorkspaceViewTests(unittest.TestCase):
         fixture.policy = fixture.evidence_dir / "policy.json"
         fixture.policy.write_bytes(raw(changes.POLICY))
         fixture.entry["policy"] = str(fixture.policy)
+        if configure is not None:
+            configure(fixture)
         self.review_arguments = fixture.args("readiness")
         self.add(fixture.repo.root)
         panel = self.view.tasks
@@ -3375,6 +3377,397 @@ class WorkspaceViewTests(unittest.TestCase):
     def _select_task_for_draft(self, panel, name):
         panel.tree.selection_set(name)
         panel.task_selected()
+
+    def base_binding_fixture(self, *, accepted=True, clear=True, verdict="success"):
+        def configure(fixture):
+            # B has an explicitly unknown base in the very first loaded snapshot.
+            b = fixture.plan["tasks"][1]
+            b["scope"] = changes.FILES[:2]
+            b["inputs"] = {"quality_mode": changes.MODE, "quality_base_commit": None,
+                           "quality_policy": sha(fixture.policy.read_bytes()), "ci_repository": changes.REPO,
+                           "ci_branch": "main", "ci_policy": changes.CI_POLICY}
+            fixture.manifest["tasks"].pop("B")
+
+        fixture, panel = self.select_review_fixture(verdict=verdict, selected=changes.FILES[:],
+                                                    clear=clear, reviewed=not accepted, configure=configure)
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "B")
+        output = fixture.evidence_dir / "base-bound.json"
+        panel.choose_base_binding_output = Mock(return_value=str(output))
+        panel.confirm_base_binding_choice = Mock(return_value=False)
+        return fixture, panel, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_bind_accepted_base_then_continue_manifest_and_restart(self):
+        fixture, panel, output = self.base_binding_fixture(accepted=False)
+        from project_controller.task_plan import inspect_plan
+
+        def strict(name):
+            self._select_task_for_draft(panel, name)
+            self.review_action("Подготовить черновик")
+            return panel.strict_draft.text
+
+        for symbol in ("project_controller.claim._change_claim", "project_controller.budget_ledger.reserve_locally",
+                       "project_controller.dispatch.dispatch_command"):
+            blocker = patch(symbol, side_effect=AssertionError("unexpected execution or reservation"))
+            blocker.start()
+            self.addCleanup(blocker.stop)
+        initial = Path(self.review_files["plan"]).read_bytes()
+        self.assertIsNone(json.loads(initial)["tasks"][1]["inputs"]["quality_base_commit"])
+        self.assertIsNone(strict("B"))
+        self.review_action("Закрепить базу по принятой задаче…")
+        panel.base_binding_prepare.configure.assert_called_with(state="disabled")
+        panel.choose_base_binding_output.assert_not_called()
+        self.assertFalse(output.exists())
+
+        # The exact real A result becomes accepted through the existing UI.
+        self._select_task_for_draft(panel, "A")
+        self.review_action("Проверить план и результат")
+        accepted = fixture.evidence_dir / "accepted-for-base.json"
+        panel.choose_acceptance_output = Mock(return_value=str(accepted))
+        panel.confirm_acceptance_choice = Mock(return_value=True)
+        self.review_action("Подготовить приёмку…")
+        self.review_action("Подтвердить и открыть копию")
+        self.assertTrue(accepted.exists())
+        original = accepted.read_bytes()
+        source_plan = json.loads(original)
+        self.assertIsNone(source_plan["tasks"][1]["inputs"]["quality_base_commit"])
+        self.assertEqual(source_plan["tasks"][0]["review"]["decision"], "accepted")
+        old_bundle = panel.review_bundle
+        old_evidence = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (fixture.policy,
+                        Path(old_bundle.manifest), Path(old_bundle.ci.path))}
+        accepted_commit = fixture.result
+        # HEAD deliberately has the same tree but is a different commit.
+        fixture.repo.git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "unrelated empty commit")
+        head = fixture.repo.git("rev-parse", "HEAD")
+        self.assertNotEqual(head, accepted_commit)
+        self.assertEqual(fixture.repo.git("rev-parse", "HEAD^{tree}"), source_plan["tasks"][0]["result"]["tree"])
+        tracked = fixture.repo.git("status", "--porcelain", "--untracked-files=no")
+        d = strict("D")
+        self.assertIsNotNone(d)
+        self.assertIsNone(strict("B"))
+        from project_controller import admission
+        with (patch.object(admission, "observe_change_set", wraps=admission.observe_change_set) as observed,
+              patch("project_controller.quality_manifest.read_local_bytes", side_effect=AssertionError("direct manifest read")),
+              patch("project_controller.ci_admission.read_local_bytes", side_effect=AssertionError("direct CI read")),
+              patch("project_controller.quality.read_local_bytes", side_effect=AssertionError("direct policy read"))):
+            self.review_action("Закрепить базу по принятой задаче…")
+        observed.assert_called_once()
+        self.assertIsNotNone(panel.base_binding_preview)
+        self.assertCountEqual([path.as_posix() for path, _ in panel.base_binding_preview.stamps],
+                              ["evidence/manifest.json", "evidence/ci.json", "evidence/policy.json"])
+        for expected in ("A", "B", accepted_commit, "не разрешает"):
+            self.assertIn(expected, panel.review_text.content)
+        self.assertFalse(output.exists())
+        self.review_action("Записать и открыть копию с базой")
+        self.assertFalse(output.exists())
+        self.assertIs(panel.review_bundle, old_bundle)
+        self.review_action("Закрепить базу по принятой задаче…")
+        panel.confirm_base_binding_choice.return_value = True
+        self.review_action("Записать и открыть копию с базой")
+        self.assertTrue(output.exists())
+        expected_plan = deepcopy(source_plan)
+        expected_plan["tasks"][1]["inputs"]["quality_base_commit"] = accepted_commit
+        self.assertEqual(json.loads(output.read_bytes()), expected_plan)
+        self.assertEqual(accepted.read_bytes(), original)
+        self.assertEqual(Path(self.review_files["plan"]).read_bytes(), initial)
+        self.assertEqual(old_evidence, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in old_evidence})
+        self.assertEqual(fixture.repo.git("rev-parse", "HEAD"), head)
+        self.assertEqual(fixture.repo.git("status", "--porcelain", "--untracked-files=no"), tracked)
+        self.assertEqual(panel.plan_path, str(output))
+        self.assertEqual(panel.task_id, "B")
+        self.assertEqual(panel.observation.digest, sha(output.read_bytes()))
+        self.assertEqual(panel.review_bundle.plan_pin_origin, "locally_generated")
+        self.assertEqual(panel.review_bundle.manifest_pin, old_bundle.manifest_pin)
+        self.assertEqual(panel.review_bundle.ci, old_bundle.ci)
+        self.assertIsNone(panel.assignment_handoff)
+        previous = {row["id"]: row for row in inspect_plan(source_plan)["tasks"]}
+        fresh = {row["id"]: row for row in inspect_plan(expected_plan)["tasks"]}
+        self.assertEqual((fresh["A"], fresh["D"]), (previous["A"], previous["D"]))
+        self.assertIsNotNone(fresh["B"]["input_revision"])
+        self.assertEqual((fresh["B"]["stage"], fresh["C"]["stage"]), ("ready", "blocked"))
+        self.assertIsNone(strict("B"))  # no new quality manifest entry yet
+        self.assertIsNone(strict("C"))
+        self.assertEqual(strict("D"), d)
+
+        # Existing PR227 operation, then an explicitly supplied independent fixture pin.
+        self._select_task_for_draft(panel, "B")
+        manifest = fixture.repo.root / "quality-B.json"
+        self.review_files["policy"] = str(fixture.policy)
+        panel.choose_manifest_source = Mock(return_value=True)
+        panel.choose_manifest_commit = Mock(return_value="")
+        panel.choose_manifest_files = Mock(side_effect=lambda files: tuple(files))
+        panel.choose_manifest_output = Mock(return_value=str(manifest))
+        panel.confirm_manifest_choice = Mock(return_value=True)
+        self.review_action("Подготовить комплект качества…")
+        self.review_action("Сохранить комплект качества")
+        expected_manifest = deepcopy(fixture.manifest)
+        expected_manifest["tasks"]["B"] = {"kind": changes.MODE, "policy": str(fixture.policy),
+                                           "result_commit": None, "selected_files": changes.FILES[:2]}
+        expected_bytes = (json.dumps(expected_manifest, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("ascii")
+        self.assertEqual(manifest.read_bytes(), expected_bytes)
+        self.assertIsNone(strict("B"))
+        self.review_files.update(plan=str(output), manifest=str(manifest))
+        self.review_pins.update(plan=sha(output.read_bytes()), manifest=sha(expected_bytes))
+        self.review_action("Комплект подтверждений…")
+        payload = strict("B")
+        self.assertIsNotNone(payload)
+        draft = json.loads(payload)
+        self.assertEqual(draft["quality_after_result"]["base_commit"], accepted_commit)
+        self.assertEqual(draft["input_revision"], fresh["B"]["input_revision"])
+        self.assertIsNone(strict("C"))
+        self.assertEqual(strict("D"), d)
+        self.window.clipboard_append.assert_not_called()
+
+        project_id = self.view.project.id
+        self.view, self.widgets, self.window = self.build()
+        self.drain()
+        self.view.project_tree.selection_set(project_id)
+        self.view.project_selected()
+        self.drain()
+        panel = self.view.tasks
+        self.assertIsNone(panel.review_bundle)
+        panel.choose_pin = lambda kind: self.review_pins[kind]
+        panel.choose_ci = lambda: True
+        self.review_action("Выбрать план…")
+        self.review_action("Комплект подтверждений…")
+        self.assertEqual(strict("B"), payload)
+        self.assertEqual(panel.observation.digest, self.review_pins["plan"])
+        self.assertIsNone(strict("C"))
+        self.assertEqual(strict("D"), d)
+        self.window.clipboard_append.assert_not_called()
+        self.assertEqual(self.store.conversations(project_id).items, ())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_base_binding_rejects_noncanonical_targets_and_unconfirmed_acceptance(self):
+        from project_controller.project_base_binding import (
+            preview_selected_base_binding,
+        )
+        fixture, panel, output = self.base_binding_fixture()
+        original = deepcopy(fixture.plan)
+        original_manifest = deepcopy(fixture.manifest)
+        original_ci = deepcopy(fixture.ci)
+        for path in (self.second / "outside.json", fixture.repo.root / "not-sibling.json", Path(panel.plan_path)):
+            with self.subTest(path=path.name), self.assertRaises((OSError, ValueError)):
+                preview_selected_base_binding(panel.review_bundle, "B", str(path))
+        for name, mutate in (
+            ("missing base", lambda a, b, c: b["inputs"].pop("quality_base_commit")),
+            ("known base", lambda a, b, c: b["inputs"].update(quality_base_commit=fixture.result)),
+            ("empty base", lambda a, b, c: b["inputs"].update(quality_base_commit="")),
+            ("other unknown", lambda a, b, c: b["inputs"].update(other=None)),
+            ("invalid policy", lambda a, b, c: b["inputs"].update(quality_policy="bad")),
+            ("legacy input", lambda a, b, c: b["inputs"].update(quality_original="a"*64)),
+            ("scope", lambda a, b, c: b.update(scope=changes.FILES[:1])),
+            ("multiple predecessors", lambda a, b, c: b.update(depends_on=["A", "D"])),
+            ("no predecessor", lambda a, b, c: b.update(depends_on=[])),
+            ("assigned B", lambda a, b, c: b.update(assignment_id="job-B")),
+            ("result B", lambda a, b, c: b.update(result=deepcopy(a["result"]))),
+            ("assigned C", lambda a, b, c: c.update(assignment_id="job-C")),
+            ("review C", lambda a, b, c: c.update(result=deepcopy(a["result"]), review=deepcopy(a["review"]))),
+            ("reviewed A", lambda a, b, c: a["review"].update(decision="reviewed")),
+        ):
+            with self.subTest(case=name):
+                fixture.plan = deepcopy(original)
+                mutate(*fixture.plan["tasks"][:3])
+                self._reload_review_inputs(fixture, panel)
+                self._select_task_for_draft(panel, "B")
+                self.assertFalse(panel._can_prepare_base_binding())
+                self.review_action("Закрепить базу по принятой задаче…")
+                self.assertFalse(output.exists())
+                if panel.review_bundle is not None:
+                    with self.assertRaises((OSError, ValueError)):
+                        preview_selected_base_binding(panel.review_bundle, "B", str(output))
+
+        # Declared-accepted plan is not a verified predecessor. Each issue
+        # must block before a new file can be written or a pin manufactured.
+        fixture.plan = deepcopy(original)
+        fixture.repo.git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "same tree another commit")
+        same_tree_commit = fixture.repo.git("rev-parse", "HEAD")
+        for name, mutate in (
+            ("missing A", lambda m, ci: m["tasks"].pop("A")),
+            ("same tree other commit", lambda m, ci: m["tasks"]["A"].update(result_commit=same_tree_commit)),
+            ("partial files", lambda m, ci: m["tasks"]["A"].update(selected_files=changes.FILES[:2])),
+            ("failed CI", lambda m, ci: ci["tasks"]["A"]["checks"].update(tests="failure")),
+            ("unknown CI", lambda m, ci: ci["tasks"].pop("A")),
+            ("malformed CI", lambda m, ci: ci.update(extra=True)),
+            ("extra manifest task", lambda m, ci: m["tasks"].update(unknown=None)),
+        ):
+            with self.subTest(case=name):
+                fixture.manifest, fixture.ci = deepcopy(original_manifest), deepcopy(original_ci)
+                mutate(fixture.manifest, fixture.ci)
+                self._reload_review_inputs(fixture, panel)
+                self._select_task_for_draft(panel, "B")
+                self.review_action("Закрепить базу по принятой задаче…")
+                self.assertIsNone(panel.base_binding_preview)
+                self.assertIn("RECHECK", panel.status.get())
+                self.assertFalse(output.exists())
+        fixture.manifest, fixture.ci = original_manifest, original_ci
+        self._reload_review_inputs(fixture, panel)
+        self._select_task_for_draft(panel, "B")
+        panel.choose_ci = lambda: False
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Закрепить базу по принятой задаче…")
+        self.assertIsNone(panel.base_binding_preview)
+        panel.choose_ci = lambda: True
+        self.review_pins["manifest"] = "0"*64
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Закрепить базу по принятой задаче…")
+        self.assertIsNone(panel.base_binding_preview)
+        self.review_pins["manifest"] = sha(Path(self.review_files["manifest"]).read_bytes())
+        self.review_action("Комплект подтверждений…")
+        trusted = fixture.policy.read_bytes()
+        fixture.policy.write_bytes(trusted + b" ")
+        self.review_action("Закрепить базу по принятой задаче…")
+        self.assertIsNone(panel.base_binding_preview)
+        self.assertFalse(output.exists())
+        # Correct identity and successful CI do not erase a real quality violation.
+        fixture.policy.write_bytes(trusted)
+        fixture.repo.put(changes.FILES[1], gate.FORBIDDEN)
+        fixture.repo.git("add", changes.FILES[1])
+        fixture.repo.git("commit", "--no-gpg-sign", "-qm", "violation under declared acceptance")
+        fixture.a = fixture.plan["tasks"][0]
+        fixture.entry = fixture.manifest["tasks"]["A"]
+        fixture.result = fixture.entry["result_commit"] = fixture.repo.git("rev-parse", "HEAD")
+        fixture.bind()
+        self._reload_review_inputs(fixture, panel)
+        self._select_task_for_draft(panel, "B")
+        self.review_action("Закрепить базу по принятой задаче…")
+        self.assertIsNone(panel.base_binding_preview)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_base_binding_stamps_no_clobber_and_uncertain_publication(self):
+        from project_controller import project_base_binding, project_plan_save
+        fixture, panel, output = self.base_binding_fixture()
+        from dataclasses import replace
+        panel.confirm_base_binding_choice.return_value = True
+        self.review_action("Закрепить базу по принятой задаче…")
+        preview = panel.base_binding_preview
+        alternate = output.with_name("not-confirmed.json")
+        with self.assertRaises((OSError, ValueError)):
+            project_base_binding.confirm_selected_base_binding(replace(preview, paths=replace(preview.paths, output=str(alternate))))
+        self.assertFalse(alternate.exists())
+        for path in (Path(self.review_files["plan"]), Path(self.review_files["manifest"]), fixture.policy,
+                     Path(self.review_files["ci"])):
+            with self.subTest(path=path.name):
+                self.review_action("Закрепить базу по принятой задаче…")
+                self.assertIsNotNone(panel.base_binding_preview)
+                replaced = path.with_name("replacement.json")
+                replaced.write_bytes(path.read_bytes())
+                replaced.replace(path)
+                self.review_action("Записать и открыть копию с базой")
+                self.assertIsNone(panel.base_binding_preview)
+                self.assertFalse(output.exists())
+                self.assertEqual(panel.plan_path, self.review_files["plan"])
+                panel.refresh_plan()
+                self.drain()
+                self.review_action("Комплект подтверждений…")
+                self._select_task_for_draft(panel, "B")
+        self.review_action("Закрепить базу по принятой задаче…")
+        output.write_bytes(b"untouched")
+        self.review_action("Записать и открыть копию с базой")
+        self.assertEqual(output.read_bytes(), b"untouched")
+        output.unlink()
+        self.review_action("Закрепить базу по принятой задаче…")
+        root = fixture.repo.root
+        moved = root.with_name(root.name + "-moved")
+        root.rename(moved)
+        root.mkdir()
+        try:
+            self.review_action("Записать и открыть копию с базой")
+            self.assertFalse((moved / "evidence" / output.name).exists())
+            self.assertFalse(output.exists())
+        finally:
+            root.rmdir()
+            moved.rename(root)
+        self.review_action("Закрепить базу по принятой задаче…")
+        preview = panel.base_binding_preview
+        self.assertIsNotNone(preview)
+        # Change pinned evidence after staging but before no-clobber publication.
+        write = project_plan_save._write_bytes
+        policy = fixture.policy.read_bytes()
+
+        def stage(fd, data):
+            write(fd, data)
+            fixture.policy.write_bytes(policy + b" ")
+
+        with patch.object(project_plan_save, "_write_bytes", side_effect=stage):
+            self.review_action("Записать и открыть копию с базой")
+        self.assertFalse(output.exists())
+        fixture.policy.write_bytes(policy)
+        self.review_action("Закрепить базу по принятой задаче…")
+        load = project_base_binding.load_plan
+
+        def replaced(project, path):
+            if path == str(output):
+                replacement = output.with_name("replacement.json")
+                replacement.write_bytes(output.read_bytes())
+                replacement.replace(output)
+            return load(project, path)
+
+        with patch.object(project_base_binding, "load_plan", side_effect=replaced):
+            self.review_action("Записать и открыть копию с базой")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+        self.assertIsNone(panel.base_binding_preview)
+        self.assertIn("могла быть создана", panel.status.get())
+        output.unlink()
+        self.review_action("Закрепить базу по принятой задаче…")
+
+        def evidence_replaced(project, path):
+            opened = load(project, path)
+            replacement = fixture.policy.with_name("policy-replacement.json")
+            replacement.write_bytes(fixture.policy.read_bytes())
+            replacement.replace(fixture.policy)
+            return opened
+
+        # The result file itself is genuine, but a source stamp changed
+        # while reopening it. Publication is uncertain; do not activate it.
+        with patch.object(project_base_binding, "load_plan", side_effect=evidence_replaced):
+            self.review_action("Записать и открыть копию с базой")
+        self.assertTrue(output.exists())
+        self.assertEqual(panel.plan_path, self.review_files["plan"])
+        self.assertIsNone(panel.base_binding_preview)
+        self.assertIn("могла быть создана", panel.status.get())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_base_binding_stale_picker_and_callbacks_do_not_activate_another_selection(self):
+        _, panel, output = self.base_binding_fixture()
+        project = panel.project
+
+        def switch():
+            self._select_task_for_draft(panel, "D")
+            return str(output)
+
+        with patch.object(panel, "choose_base_binding_output", side_effect=switch):
+            self.review_action("Закрепить базу по принятой задаче…")
+        self.assertIsNone(panel.base_binding_preview)
+        self.assertFalse(output.exists())
+        self._select_task_for_draft(panel, "B")
+        self.review_action("Закрепить базу по принятой задаче…")
+        self.assertIsNotNone(panel.base_binding_preview)
+        with patch.object(panel, "confirm_base_binding_choice", side_effect=lambda _: bool(switch())):
+            self.review_action("Записать и открыть копию с базой")
+        self.assertFalse(output.exists())
+        self._select_task_for_draft(panel, "B")
+        panel.prepare_base_binding()
+        panel.bind_project(None)
+        self.drain()
+        self.assertIsNone(panel.base_binding_preview)
+        self.assertFalse(output.exists())
+        panel.bind_project(project)
+        self.review_action("Выбрать план…")
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "B")
+        self.review_action("Закрепить базу по принятой задаче…")
+        panel.confirm_base_binding_choice.return_value = True
+        panel.confirm_base_binding()
+        panel.bind_project(None)
+        self.drain()
+        self.assertTrue(output.exists())  # confirmed write already happened
+        self.assertIsNone(panel.observation)
+        self.assertIsNone(panel.review_bundle)
+        self.assertIsNone(panel.base_binding_preview)
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_strict_workspace_draft_after_explicit_acceptance_includes_all_deferred_requirements(self):

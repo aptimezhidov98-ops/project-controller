@@ -19,6 +19,12 @@ from .project_assignment_view import (
     preview_selected_assignment,
     reconfirm_selected_handoff,
 )
+from .project_base_binding import (
+    BaseBindingPreview,
+    base_binding_preview_text,
+    confirm_selected_base_binding,
+    preview_selected_base_binding,
+)
 from .project_manifest_authoring import (
     ManifestPreview,
     ManifestSelection,
@@ -194,6 +200,8 @@ class ProjectTaskPanel:
         self._comparison_error = ""
         self._manifest_preview: ManifestPreview | None = None
         self._manifest_generation = -1
+        self._base_binding_preview: BaseBindingPreview | None = None
+        self._base_binding_generation = -1
         self._assignment_preview: AssignmentPreview | None = None
         self._assignment_handoff: AssignmentHandoff | None = None
         self._assignment_generation = -1
@@ -392,7 +400,7 @@ class ProjectTaskPanel:
                     "Отдельное подтверждение текущего результата в новой копии плана, "
                     "только при достаточных актуальных доказательствах.").grid(row=0, column=1, sticky="e")
         ttk.Button(self.review_stages[0], text="Черновик и копирование", command=self.toggle_draft).grid(
-            row=4, column=0, sticky="w", pady=2)
+            row=5, column=0, sticky="w", pady=2)
         self.review_history = ttk.Frame(controls, style="ProjectCard.TFrame", padding="12p")
         ttk.Label(self.review_history, text="История версий и сравнение планов",
                   style="ProjectCardTitle.TLabel").grid(sticky="w")
@@ -400,6 +408,10 @@ class ProjectTaskPanel:
         self.review_check = ttk.Button(self.review_header, text="Проверить план и результат", command=self.check_review)
         self.review_reset = ttk.Button(self.review_header, text="Отсоединить комплект", command=self.clear_review_bundle)
         self.review_details = ttk.Button(self.review_header, text="Показать точные отпечатки", command=self.toggle_review_details)
+        self.base_binding_prepare = ttk.Button(self.review_stages[0], text="Закрепить базу по принятой задаче…",
+                                               command=self.prepare_base_binding)
+        self.base_binding_confirm = ttk.Button(self.review_stages[0], text="Записать и открыть копию с базой",
+                                               command=self.confirm_base_binding)
         self.assignment_prepare = ttk.Button(self.review_stages[0], text="Подготовить назначение…", command=self.prepare_assignment)
         self.assignment_confirm = ttk.Button(self.review_stages[0], text="Записать и открыть назначение", command=self.confirm_assignment)
         self.receipt_prepare = ttk.Button(self.review_stages[1], text="Подготовить запись результата…", command=self.prepare_receipt)
@@ -439,7 +451,7 @@ class ProjectTaskPanel:
     def _layout_review_controls(self, *, wide: bool) -> None:
         actions = (
             (self.review_choose, self.review_check, self.review_reset, self.review_details),
-            (self.assignment_prepare, self.assignment_confirm),
+            (self.base_binding_prepare, self.base_binding_confirm, self.assignment_prepare, self.assignment_confirm),
             (self.manifest_prepare, self.manifest_save, self.receipt_prepare, self.receipt_confirm),
             (self.review_card_copy, self.review_receipt_prepare, self.review_receipt_confirm),
             (self.repair_prepare, self.repair_confirm, self.repair_copy, self.repaired_receipt_prepare,
@@ -701,6 +713,120 @@ class ProjectTaskPanel:
         if token == self._generation:
             self.acceptance_preview = self.result_observation = None
             self.status.set("RECHECK: Операция не подтверждена. Проверьте выбранное имя и обновите подтверждения.")
+            self._render()
+        self.changed()
+
+    def choose_base_binding_output(self, bundle: ReviewBundle) -> str:
+        from tkinter import filedialog
+
+        source = Path(bundle.project.path) / bundle.plan.relative_path
+        value = filedialog.asksaveasfilename(parent=self.root, initialdir=str(source.parent),
+                                            initialfile=source.stem + "-base.json", defaultextension=".json",
+                                            filetypes=(("JSON", "*.json"),),
+                                            title="Выберите отдельное имя копии с закреплённой базой")
+        return value if isinstance(value, str) else ""
+
+    def confirm_base_binding_choice(self, preview: BaseBindingPreview) -> bool:
+        from tkinter import messagebox
+
+        return messagebox.askyesno("Закрепить базу в новой копии", base_binding_preview_text(preview)
+                                   + "\nЗаписать и открыть новую копию без перезаписи?", parent=self.root)
+
+    @property
+    def base_binding_preview(self) -> BaseBindingPreview | None:
+        preview = self._base_binding_preview
+        if preview is None or not self._same_review(self._base_binding_generation, preview.bundle, preview.task_id):
+            return None
+        return preview
+
+    def _can_prepare_base_binding(self) -> bool:
+        bundle, task = self.review_bundle, self._selected()
+        return (self._ready and not self._acceptance_dialog_open and bundle is not None and task is not None
+                and task.base_binding_candidate and self._same_review(self._generation, bundle, task.id))
+
+    def prepare_base_binding(self) -> None:
+        bundle, task = self.review_bundle, self._selected()
+        if bundle is None or task is None or not self._can_prepare_base_binding():
+            return
+        self._generation += 1
+        token = self._generation
+        self._base_binding_preview = self._assignment_handoff = None
+        self.acceptance_preview = self.result_observation = self.draft = None
+        self.strict_draft = None
+        self.status.set("Предпросмотр базы сброшен; новый файл не записан.")
+        self._acceptance_dialog_open = True
+        self._render()
+        try:
+            output = self.choose_base_binding_output(bundle)
+        except Exception:  # noqa: BLE001 - picker failure never supplies a confirmation.
+            output = ""
+            if self._same_review(token, bundle, task.id):
+                self.status.set("Не удалось выбрать новое имя; файл не записан.")
+        finally:
+            self._acceptance_dialog_open = False
+            self._render()
+        if not output or not self._ready or not self._same_review(token, bundle, task.id):
+            return
+        self.status.set("Сверяю доказательства приёмки предшественника и точный коммит…")
+        self.start(partial(preview_selected_base_binding, bundle, task.id, output),
+                   partial(self._base_binding_prepared, token),
+                   failure=partial(self._base_binding_failed, token, False))
+
+    def _base_binding_prepared(self, token: int, preview: BaseBindingPreview) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            self._base_binding_preview = preview
+            self._base_binding_generation = token
+            self.status.set("Предпросмотр базы готов; файл ещё не записан.")
+            self._render()
+            self.review_text.see("end")
+        self.changed()
+
+    def confirm_base_binding(self) -> None:
+        preview = self.base_binding_preview
+        if preview is None or not self._can_prepare_base_binding():
+            return
+        token = self._generation
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            confirmed = self.confirm_base_binding_choice(preview)
+        except Exception:  # noqa: BLE001 - dialog failure never supplies a confirmation.
+            confirmed = False
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if not self._same_review(token, preview.bundle, preview.task_id) or self.base_binding_preview is not preview:
+            return
+        self._generation += 1
+        token = self._generation
+        self._base_binding_preview = None
+        if confirmed is not True or not self._ready:
+            self.status.set("Запись базы отменена. Новый файл не записан.")
+            self._render()
+            return
+        self.status.set("Повторно сверяю данные для новой копии с базой…")
+        self._render()
+        self.start(partial(confirm_selected_base_binding, preview),
+                   partial(self._base_binding_confirmed, token, preview),
+                   failure=partial(self._base_binding_failed, token, True))
+
+    def _base_binding_confirmed(self, token: int, preview: BaseBindingPreview, bundle: ReviewBundle) -> None:
+        if self._same_review(token, preview.bundle, preview.task_id):
+            self._clear_observation()
+            self.plan_path = preview.paths.output
+            self._populate_plan(bundle.plan, preview.task_id)
+            self.review_bundle = bundle
+            self.status.set("База закреплена в новой копии. Проверьте комплект качества выбранной задачи; "
+                            "готовность не подтверждена.")
+            self._render()
+        self.changed()
+
+    def _base_binding_failed(self, token: int, publishing: bool, _message: str) -> None:
+        if token == self._generation:
+            self._base_binding_preview = None
+            self.status.set("RECHECK: База не подтверждена. Исходный снимок остался выбранным."
+                            + (" Копия могла быть создана. Проверьте выбранное имя, не повторяйте запись наугад."
+                               if publishing else " Проверьте приёмку предшественника и текущие подтверждения."))
             self._render()
         self.changed()
 
@@ -1648,6 +1774,8 @@ class ProjectTaskPanel:
                     "приёмка новой копии требует отдельного подтверждения, а строгий черновик готовится в области «Показать черновик». "
                     "Сравнить два сохранённых плана можно отдельно, без комплекта подтверждений.")
         text += self._assignment_text() + self._receipt_text() + self._review_receipt_text() + self._repair_text()
+        if self.base_binding_preview is not None:
+            text += "\n\n" + base_binding_preview_text(self.base_binding_preview)
         if self.manifest_preview is not None:
             text += "\n\n" + manifest_preview_text(self.manifest_preview)
         if self.acceptance_preview is not None:
@@ -1709,7 +1837,7 @@ class ProjectTaskPanel:
         self._review_receipt_preview = None
         self._assignment_preview = self._assignment_handoff = None
         self._receipt_preview = None
-        self._manifest_preview = None
+        self._manifest_preview = self._base_binding_preview = None
         self.observation = self.quality = self.draft = None
         self.strict_draft = None
         self.review_bundle = self.result_observation = None
@@ -1737,7 +1865,7 @@ class ProjectTaskPanel:
         self._review_receipt_preview = None
         self._assignment_preview = self._assignment_handoff = None
         self._receipt_preview = None
-        self._manifest_preview = None
+        self._manifest_preview = self._base_binding_preview = None
         self.acceptance_preview = None
         self.strict_draft = None
         self._render()
@@ -2115,6 +2243,8 @@ class ProjectTaskPanel:
         self.review_reset.configure(state="normal" if enabled and self.review_bundle is not None else "disabled")
         self.manifest_prepare.configure(state="normal" if self._can_prepare_manifest() else "disabled")
         self.manifest_save.configure(state="normal" if self._can_prepare_manifest() and self.manifest_preview is not None else "disabled")
+        self.base_binding_prepare.configure(state="normal" if self._can_prepare_base_binding() else "disabled")
+        self.base_binding_confirm.configure(state="normal" if self._can_prepare_base_binding() and self.base_binding_preview is not None else "disabled")
         self.assignment_prepare.configure(state="normal" if self._can_prepare_assignment() else "disabled")
         self.assignment_confirm.configure(state="normal" if self._can_confirm_assignment() else "disabled")
         self.receipt_prepare.configure(state="normal" if self._can_prepare_receipt() else "disabled")
