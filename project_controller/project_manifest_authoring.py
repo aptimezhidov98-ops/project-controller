@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 
@@ -25,13 +25,21 @@ from .project_plan_view import (
 from .quality_manifest import (
     CHANGE_SET_MODE,
     ChangeSetFiles,
+    CheckEntry,
     decode_change_manifest,
+    read_change_manifest,
     requires_quality,
     valid_labels,
 )
 from .source_paths import permitted_manifest_path
 from .task_plan import MAX_BYTES, decode_snapshot, inspect_plan
 from .workspace_store import Project
+
+
+@dataclass(frozen=True)
+class ManifestSource:
+    path: str
+    pin: str
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,7 @@ class ManifestSelection:
     result_commit: str | None
     selected_files: tuple[str, ...]
     output: str
+    source: ManifestSource | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +64,9 @@ class ManifestPreview:
     policy_pin: str
     unselected: tuple[str, ...]
     missing_tasks: tuple[str, ...]
+    retained_tasks: tuple[str, ...]
+    omitted_tasks: tuple[str, ...]
+    replaces_task: bool
     stamps: EvidenceStamps
 
     @property
@@ -62,25 +74,42 @@ class ManifestPreview:
         return hashlib.sha256(self.data).hexdigest()
 
 
-def _manifest_data(document: dict, selection: ManifestSelection, request: ChangeSetRequest) -> tuple[bytes, tuple[str, ...]]:
-    tasks: dict[str, object] = {request.task: {
+def _source_entries(selection: ManifestSelection, output: Path, reader: ProjectEvidenceReader,
+                    project_id: str) -> dict[str, CheckEntry] | None:
+    source = selection.source
+    if source is None:
+        return None
+    relative = selected_project_path(selection.project, source.path)
+    if relative.as_posix().casefold() == output.as_posix().casefold():
+        raise PlanViewError("Исходный комплект нельзя выбрать как новый файл.")
+    return read_change_manifest(source.path, source.pin, project_id, reader=reader)
+
+
+def _manifest_data(document: dict, selection: ManifestSelection, request: ChangeSetRequest,
+                   previous: dict[str, CheckEntry] | None
+                   ) -> tuple[bytes, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    required = {task["id"]: requires_quality(task) for task in document["tasks"]}
+    tasks: dict[str, object]
+    if previous is None:
+        tasks = {key: None for key, needed in required.items() if not needed}
+    else:
+        if previous.keys() - required.keys():
+            raise PlanViewError("В исходном комплекте есть неизвестные задачи.")
+        tasks = {key: {"kind": CHANGE_SET_MODE, **asdict(entry)} if isinstance(entry, ChangeSetFiles) else entry
+                 for key, entry in previous.items()}
+    retained = tuple(sorted(previous.keys() - {request.task})) if previous is not None else ()
+    tasks[request.task] = {
         "kind": CHANGE_SET_MODE, "policy": selection.policy, "result_commit": selection.result_commit,
         "selected_files": sorted(selection.selected_files),
-    }}
-    missing = []
-    for task in document["tasks"]:
-        if task["id"] == request.task:
-            continue
-        if requires_quality(task):
-            missing.append(task["id"])
-        else:
-            tasks[task["id"]] = None
+    }
+    omitted = tuple(sorted(required.keys() - tasks.keys()))
+    missing = tuple(key for key in omitted if required[key])
     raw = (json.dumps({"schema_version": 2, "project": document["project"], "tasks": tasks},
                       ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("ascii")
     if len(raw) > MAX_BYTES:
         raise PlanViewError("Комплект превышает допустимый размер.")
     decode_change_manifest(raw, document["project"])
-    return raw, tuple(sorted(missing))
+    return raw, missing, retained, omitted
 
 
 def _observe(selection: ManifestSelection, *, expected: EvidenceStamps | None = None) -> ManifestPreview:
@@ -104,7 +133,8 @@ def _observe(selection: ManifestSelection, *, expected: EvidenceStamps | None = 
             raise PlanViewError("Задача отсутствует в наблюдаемом плане.")
         files = ChangeSetFiles(selection.policy, selection.result_commit, selection.selected_files)
         request = ChangeSetRequest.from_task(task, row, files)
-        data, missing = _manifest_data(document, selection, request)
+        previous = _source_entries(selection, output, reader, document["project"])
+        data, missing, retained, omitted = _manifest_data(document, selection, request, previous)
         repository = LocalGit(project.path, root_check=partial(require_project_available, project))
         # Verify the pinned base and policy using the existing pre-work contract.
         # This does not inspect a result for violations or declare a review.
@@ -114,7 +144,8 @@ def _observe(selection: ManifestSelection, *, expected: EvidenceStamps | None = 
         read_observed_plan(project, plan)
     require_project_available(project)
     return ManifestPreview(selection, data, request.base, rule["base_tree"], result_tree, request.policy_sha,
-                           tuple(sorted(set(request.scope) - set(files.selected_files))), missing, reader.snapshot())
+                           tuple(sorted(set(request.scope) - set(files.selected_files))), missing,
+                           retained, omitted, previous is not None and request.task in previous, reader.snapshot())
 
 
 def prepare_manifest_selection(selection: ManifestSelection) -> ManifestPreview:
@@ -138,9 +169,16 @@ def save_manifest_selection(preview: ManifestPreview) -> BoundPlanBytes:
     return publish_plan_bytes(selection.project, selection.output, preview.data, current=current, reopen=reopen)
 
 
+def _ids(keys: tuple[str, ...]) -> str:
+    return ", ".join(key if not looks_sensitive(key) else "скрытый ID" for key in keys) or "нет"
+
+
 def manifest_preview_text(preview: ManifestPreview) -> str:
     selection = preview.selection
-    missing = ", ".join(key if not looks_sensitive(key) else "скрытый ID" for key in preview.missing_tasks)
+    source = selection.source
+    provenance = ("С нуля, без переноса записей." if source is None else
+                  "Исходный комплект: " + selected_project_path(selection.project, source.path).as_posix()
+                  + "\nОжидаемый SHA-256 исходного комплекта: " + source.pin)
     return "\n".join((
         "Предварительный комплект качества · задача " + selection.task_id,
         "Исходный коммит: " + preview.base_commit,
@@ -148,7 +186,11 @@ def manifest_preview_text(preview: ManifestPreview) -> str:
         "Политика SHA-256 по плану: " + preview.policy_pin,
         "Выбраны для будущей проверки: " + (", ".join(selection.selected_files) or "нет"),
         "Остаётся непроверенным (не выбран): " + (", ".join(preview.unselected) or "нет"),
-        "Другие обязательные задачи без записей: " + (missing or "нет"),
+        provenance,
+        "Перенесены без проверки: " + _ids(preview.retained_tasks),
+        ("Будет заменена запись задачи: " if preview.replaces_task else "Будет добавлена запись задачи: ") + selection.task_id,
+        "Отсутствуют записи: " + _ids(preview.omitted_tasks),
+        "Другие обязательные задачи без записей: " + _ids(preview.missing_tasks),
         "Новое имя: " + Path(selection.output).name,
         "Наблюдаемый SHA-256 создаваемых байтов (не независимый пин): " + preview.digest,
         "Качество, ревью, CI и допуск не оценены. Комплект не подключается автоматически.",

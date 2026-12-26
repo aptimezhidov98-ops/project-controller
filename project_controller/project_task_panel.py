@@ -22,6 +22,7 @@ from .project_assignment_view import (
 from .project_manifest_authoring import (
     ManifestPreview,
     ManifestSelection,
+    ManifestSource,
     manifest_preview_text,
     prepare_manifest_selection,
     save_manifest_selection,
@@ -1360,6 +1361,17 @@ class ProjectTaskPanel:
         return ("\n\nСкопируйте карточку для отдельного проверяющего. Полученное от него JSON-заключение "
                 "сохраните внутри проекта и выберите для записи. Это ещё не приёмка.")
 
+    def choose_manifest_source(self) -> bool | None:
+        from tkinter import messagebox
+
+        return messagebox.askyesnocancel(
+            "Источник комплекта качества",
+            "Да — Продолжить из подключённого комплекта: сохранить остальные записи без проверки.\n"
+            "Нет — Создать новый с нуля, без переноса записей.\n"
+            "Отмена — ничего не создавать.",
+            parent=self.root,
+        )
+
     def choose_manifest_commit(self) -> str | None:
         from tkinter import simpledialog
 
@@ -1405,8 +1417,11 @@ class ProjectTaskPanel:
                                    parent=self.root)
 
     def _manifest_matches(self, token: int, selection: ManifestSelection) -> bool:
-        return (self._same_comparison(token, selection.project, selection.plan)
-                and self.task_id == selection.task_id)
+        if not self._same_comparison(token, selection.project, selection.plan) or self.task_id != selection.task_id:
+            return False
+        bundle, source = self.review_bundle, selection.source
+        return (source is None or (bundle is not None and self._same_review(token, bundle, selection.task_id)
+                                   and source == ManifestSource(bundle.manifest, bundle.manifest_pin)))
 
     @property
     def manifest_preview(self) -> ManifestPreview | None:
@@ -1423,19 +1438,35 @@ class ProjectTaskPanel:
 
     def _manifest_choice(self, token: int, project: Project, plan: PlanObservation,
                          task: TaskObservation) -> ManifestSelection | None:
+        bundle = self.review_bundle
+
+        def current() -> bool:
+            return (self._same_comparison(token, project, plan) and self.task_id == task.id
+                    and self.review_bundle == bundle and self._ready)
+
+        source = None
+        if bundle is not None:
+            if not self._same_review(token, bundle, task.id):
+                self.status.set("RECHECK: Подключённый комплект относится к другому снимку.")
+                return None
+            decision = self.choose_manifest_source()
+            if (decision is not True and decision is not False) or not current():
+                return None
+            if decision is True:
+                source = ManifestSource(bundle.manifest, bundle.manifest_pin)
         policy = self._choose("policy", token, project)
-        if not policy:
+        if not policy or not current():
             return None
         commit = self.choose_manifest_commit()
-        if commit is None or not self._same_comparison(token, project, plan) or not self._ready:
+        if commit is None or not current():
             return None
         files = self.choose_manifest_files(tuple(sorted(task.scope)))
-        if files is None or not self._same_comparison(token, project, plan) or not self._ready:
+        if files is None or not current():
             return None
         output = self.choose_manifest_output()
-        if not output:
+        if not output or not current():
             return None
-        return ManifestSelection(project, plan, task.id, policy, commit or None, files, output)
+        return ManifestSelection(project, plan, task.id, policy, commit or None, files, output, source)
 
     def prepare_manifest(self) -> None:
         project, plan, task = self.project, self.observation, self._selected()
@@ -1452,7 +1483,8 @@ class ProjectTaskPanel:
             selection = self._manifest_choice(token, project, plan, task)
         except Exception:  # noqa: BLE001 - picker failure never supplies a selection.
             selection = None
-            self.status.set("Не удалось выбрать данные комплекта.")
+            if self._same_comparison(token, project, plan) and self.task_id == task.id:
+                self.status.set("Не удалось выбрать данные комплекта.")
         finally:
             self._acceptance_dialog_open = False
             self._render()
