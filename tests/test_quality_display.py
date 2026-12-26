@@ -88,7 +88,7 @@ class QualityDisplayTests(unittest.TestCase):
             with self.subTest(candidate=candidate):
                 self.cli.fixture(original=original, candidate=candidate)
                 full = self.cli.invoke()
-                with patch.object(quality, "_check_files", wraps=quality._check_files) as observe:
+                with patch.object(quality, "evaluate_pinned_file", wraps=quality.evaluate_pinned_file) as observe:
                     code, text, errors = self.cli.invoke(extra=("--display", "compare"))
                 observe.assert_called_once()
                 self.assertEqual((code, errors), (status, ""))
@@ -111,7 +111,7 @@ class QualityDisplayTests(unittest.TestCase):
             finding("a", "pkg/x.py", None, 4), finding("b", "pkg/x.py", None, 5),
             finding("b", "pkg/y.py", None, 7), finding("a", "pkg/x.py", True, 1),
         ]
-        with patch.object(quality, "_check_files", return_value=full):
+        with patch.object(quality, "_report", return_value=full):
             code, out, err = self.cli.invoke(extra=("--display", "grouped"))
         self.assertEqual((code, err), (3, ""))
         grouped = json.loads(out)
@@ -130,7 +130,7 @@ class QualityDisplayTests(unittest.TestCase):
         ):
             for mode in ("full", "grouped", "compare"):
                 with self.subTest(invalid=invalid, mode=mode), patch.object(
-                    quality, "_check_files", return_value={**valid, **invalid}
+                    quality, "_report", return_value={**valid, **invalid}
                 ):
                     code, out, err = self.cli.invoke(extra=("--display", mode))
                     self.assertEqual((code, out), (4, ""))
@@ -139,7 +139,7 @@ class QualityDisplayTests(unittest.TestCase):
     def test_invalid_args_before_reads_and_bad_pins_return_original_error(self):
         self.cli.fixture()
         for flags in (("--display",), ("--display", "PRIVATE"), ("--display", "grouped", "--display", "compare")):
-            with self.subTest(flags=flags), patch.object(quality, "_trusted_inputs") as inputs:
+            with self.subTest(flags=flags), patch.object(quality, "read_snapshot") as inputs:
                 self.cli.assert_error(self.cli.invoke(extra=flags), code=2)
                 inputs.assert_not_called()
         for mode in ("grouped", "compare"):

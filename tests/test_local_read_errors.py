@@ -8,7 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import mock_open, patch
 
-from test_plan_local import run_cli
+from test_plan_local import run_cli, task
+
+from project_controller.task_plan import inspect_plan
 
 PLAN_REGULAR = "Expected a local regular plan file."
 PLAN_LIMIT = "Plan file exceeds the byte limit."
@@ -17,6 +19,9 @@ EVIDENCE_REGULAR = "Expected a local regular evidence file."
 EVIDENCE_BOUNDED = "Expected a local regular evidence file within the byte limit."
 EVIDENCE_CHANGED = "Evidence file exceeded its limit or changed during reading."
 PIN = "a" * 64
+TASK = {**task("t"), "scope": ["x.py"], "inputs": {"quality_policy": PIN, "quality_original": PIN}}
+PLAN = {"schema_version": 1, "project": "demo", "tasks": [TASK]}
+REVISION = inspect_plan(PLAN)["tasks"][0]["input_revision"]
 
 
 def observation(*, size=1, mtime=1, inode=1, mode=stat.S_IFREG):
@@ -24,7 +29,7 @@ def observation(*, size=1, mtime=1, inode=1, mode=stat.S_IFREG):
 
 
 def quality_flags(plan, policy):
-    return ("quality", "--plan", plan, "--task", "t", "--input-revision", PIN,
+    return ("quality", "--plan", plan, "--task", "t", "--input-revision", REVISION,
             "--policy", policy, "--label", "x.py", "--original", "original",
             "--candidate", "candidate", "--candidate-sha256", PIN)
 
@@ -34,8 +39,10 @@ def invoke(command, path):
         return run_cli("plan", "--file", path)
     # Isolate the first pinned evidence file. End-to-end trust order, real hash
     # failures and limits are exercised in test_quality_python.
-    with patch("project_controller.quality._trusted_inputs", return_value=(PIN, PIN)):
-        return run_cli(*quality_flags("plan", path))
+    with patch("project_controller.quality.read_snapshot", return_value=PLAN) as read:
+        result = run_cli(*quality_flags("plan", path))
+    read.assert_called_once_with("plan")
+    return result
 
 
 def error(message):
