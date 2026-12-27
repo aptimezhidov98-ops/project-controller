@@ -297,9 +297,20 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     if "--with-direct-imports" in supplied:
         parser.add_argument("--with-direct-imports", action="count", default=0,
                             help="include bounded literal Python import hints in context")
+    _add_changed_importer_option(parser, supplied)
     _add_direct_read_options(parser, supplied)
     add_advisory_options(parser, supplied)
     return parser
+
+
+def _add_changed_importer_option(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    flag = "--prefer-changed-importers"
+    if flag not in supplied:
+        return
+    allowed = {flag, "--repository", "--base", "--result", "--format", "--with-direct-imports", "--help"}
+    if any(arg.startswith("--") and arg not in allowed for arg in supplied):
+        parser.error("Use --prefer-changed-importers only with ordinary direct-import context.")
+    parser.add_argument(flag, action="count", help="selection: changed-first within each bounded importer group")
 
 
 def _add_assessment_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
@@ -360,6 +371,7 @@ class _ContextOptions:
     compare_parse: bool
     page: PageRequest | None
     focus: FocusRequest | None
+    prefer_changed_importers: bool
 
 
 def _manifest_page_flag(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
@@ -393,8 +405,12 @@ def _context_options(args: argparse.Namespace, parser: argparse.ArgumentParser, 
     if manifest and (manifest != 1 or not context or uses or compare):
         parser.error("Use --with-source-manifest once with --format context, without static calls or comparison.")
     parse_mode, compare_parse = _parse_reuse_flags(args, parser, allowed=imports and not (uses or compare or manifest))
+    prefer = getattr(args, "prefer_changed_importers", 0)
+    if prefer and (prefer != 1 or not imports):
+        parser.error("Use --prefer-changed-importers once with --format context --with-direct-imports.")
     return _ContextOptions(context, imports, mode, compare, bool(uses), bool(manifest), parse_mode, compare_parse,
-                           _manifest_page_flag(args, parser, manifest=bool(manifest)), focus_request(args, parser, imports=imports))
+                           _manifest_page_flag(args, parser, manifest=bool(manifest)), focus_request(args, parser, imports=imports),
+                           bool(prefer))
 
 
 def _arguments(
@@ -489,7 +505,8 @@ def _context_report(repository: LocalGit, pins: ContextPins, changes: list[Chang
         return render_source_manifest(repository, pins, changes, imports=options.imports, mode=options.mode), 0
     return render_change_context(repository, pins.base_commit, pins.result_commit, changes,
                                  import_tree=pins.result_tree if options.imports else None,
-                                 mode=options.mode, static_calls=options.static_calls, parse_mode=options.parse_mode), 0
+                                 mode=options.mode, static_calls=options.static_calls, parse_mode=options.parse_mode,
+                                 prefer_changed_importers=options.prefer_changed_importers), 0
 
 
 def _context_action(path: str, base: str, result: str, options: _ContextOptions) -> int | None:

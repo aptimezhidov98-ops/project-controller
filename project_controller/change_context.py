@@ -167,7 +167,7 @@ class ContextObservation:
 def observe_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
                            import_tree: str | None = None, mode: ReadMode = "auto",
                            static_calls: bool = False, parse_mode: ParseMode | None = None,
-                           focus_file: str | None = None) -> ContextObservation:
+                           focus_file: str | None = None, prefer_changed_importers: bool = False) -> ContextObservation:
     """List file changes and bounded Python definitions without printing or running source."""
     reuse = (ContextParseReuse(import_tree, parse_mode, repository.deadline)
              if parse_mode is not None and import_tree is not None else None)
@@ -186,8 +186,11 @@ def observe_change_context(repository: LocalGit, base: str, result: str, changes
     if import_tree is None:
         return ContextObservation(inventory, None, _bounded(header, _details(changes, files))[0], unverified)
     scan = locate_context_imports(repository, import_tree, list(files.values()), max_tokens=_MAX_SOURCE_TOKENS,
-                                  mode=mode, static_calls=static_calls, reuse=reuse, focus_file=focus_file)
+                                  mode=mode, static_calls=static_calls, reuse=reuse, focus_file=focus_file,
+                                  prefer_changed_importers=prefer_changed_importers)
     header.append(_hint_header(scan))
+    if prefer_changed_importers:
+        header.append("Import selection: changed-first.")
     if static_calls:
         header.append(_use_header(scan))
     return ContextObservation(inventory, scan, _bounded_with_hints(header, changes, files, scan), unverified,
@@ -197,6 +200,7 @@ def observe_change_context(repository: LocalGit, base: str, result: str, changes
 
 def render_change_context(repository: LocalGit, base: str, result: str, changes: list[ChangedPath], *,
                           import_tree: str | None = None, mode: ReadMode = "auto", static_calls: bool = False,
-                          parse_mode: ParseMode | None = None) -> str:
+                          parse_mode: ParseMode | None = None, prefer_changed_importers: bool = False) -> str:
     return observe_change_context(repository, base, result, changes, import_tree=import_tree, mode=mode,
-                                  static_calls=static_calls, parse_mode=parse_mode).brief
+                                  static_calls=static_calls, parse_mode=parse_mode,
+                                  prefer_changed_importers=prefer_changed_importers).brief
