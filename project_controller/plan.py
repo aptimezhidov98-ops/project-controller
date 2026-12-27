@@ -66,12 +66,26 @@ def _add_result_arguments(parser: _PlanParser, argv: list[str]) -> None:
             parser.add_argument(flag, action="append")
 
 
+def _add_ci_card_arguments(parser: _PlanParser, argv: list[str]) -> None:
+    present = {arg.partition("=")[0] for arg in argv}
+    flags = {"--ci-card", "--ci-check-id"}
+    if not flags & present:
+        return
+    allowed = flags | set(_QUALITY_DRAFT_FLAGS) | {"--file", "--input-revision", "--change-repository", "--help"}
+    if any(arg.startswith("--") and arg not in allowed for arg in present):
+        parser.error("CI card is a separate read-only mode")
+    parser.add_argument("--ci-card", action="append", required=True, metavar="TASK")
+    parser.add_argument("--ci-check-id", action="append", required=True, metavar="CHECK_ID",
+                        help="each exact required check ID, with no claimed conclusion")
+
+
 def _plan_parser(argv: list[str]) -> _PlanParser:
     parser = _PlanParser(prog="project_controller plan", allow_abbrev=False,
                          description="Inspect a local plan snapshot without executing or saving anything.")
     parser.add_argument("--file", metavar="PATH", required=True, action="append")
     # Keep the existing help and error usage unchanged for ordinary plan calls.
     parser.add_argument("--coordination", action="count", default=0, help=argparse.SUPPRESS)
+    _add_ci_card_arguments(parser, argv)
     _add_result_arguments(parser, argv)
     draft_flags = ("--draft-task", "--input-revision")
     if any(arg.partition("=")[0] in draft_flags for arg in argv):
@@ -102,6 +116,8 @@ def plan_command(argv: list[str]) -> int:
     if args.coordination > 1:
         parser.error("ambiguous coordination flag")
     change_repository = _change_request(args, parser)
+    if getattr(args, "ci_card", None) is not None:
+        return _ci_card_command(args, parser, change_repository)
     transition = _transition_command(args, parser, change_repository)
     if transition is not None:
         return transition
@@ -215,6 +231,31 @@ def _manual_repair_command(args: argparse.Namespace, parser: _PlanParser, change
         print("project-controller: interrupted", file=sys.stderr)
         return 130
     print(_compact_json(report))
+    return code
+
+
+def _ci_card_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
+    from .ci_admission import ci_policy_digest
+    from .manual_review import ReviewTarget, ci_card
+
+    tasks, revisions, ids = args.ci_card, getattr(args, "input_revision", None), args.ci_check_id
+    if (change_repository is None or len(tasks) != 1 or not is_task_id(tasks[0])
+            or revisions is None or len(revisions) != 1 or not is_input_revision(revisions[0])):
+        parser.error("CI card requires one task revision and repository")
+    pins = _strict_request(args, parser, enabled=True)
+    if pins is None:
+        parser.error("CI card requires pinned inputs")
+    try:
+        ci_policy_digest(ids)
+    except ValueError:
+        parser.error("CI card requires distinct exact check IDs")
+    target = ReviewTarget(args.file[0], tasks[0], revisions[0], *pins, change_repository, None)
+    try:
+        text, code = ci_card(target, ids)
+    except KeyboardInterrupt:
+        print("project-controller: interrupted", file=sys.stderr)
+        return 130
+    print(text)
     return code
 
 

@@ -163,6 +163,18 @@ def ci_policy_digest(ids: Sequence[str]) -> str:
     return hashlib.sha256(policy.encode("ascii")).hexdigest()
 
 
+def unknown_ci_request(task: dict, row: dict, identity: ChangeSetIdentity, ids: Sequence[str]) -> CIEvidence:
+    """Bind the caller's exact check IDs to an observed result, without observing CI."""
+    policy = ci_policy_digest(ids)
+    inputs, result = task["inputs"], task["result"]
+    proof = _parse_record({"repository": inputs.get("ci_repository"), "branch": inputs.get("ci_branch"),
+                           "commit": identity.result, "tree": identity.tree, "policy": policy,
+                           "input_revision": row["input_revision"], "assignment_id": result["assignment_id"],
+                           "artifact_sha256": identity.digest, "checks": dict.fromkeys(sorted(ids), "unknown")})
+    _bind_record(proof, task, row)
+    return proof
+
+
 def _valid_checks(value: object) -> bool:
     return (isinstance(value, dict) and 0 < len(value) <= 64
             and all(_valid_check_id(key) and isinstance(status, str) and status in _CONCLUSIONS

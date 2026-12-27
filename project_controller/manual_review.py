@@ -2,15 +2,18 @@
 
 import hashlib
 import json
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from functools import partial
 
 from .admission import ReviewedChecks, read_reviewed_checks
 from .change_set_report import empty_result_view, result_view
-from .ci_admission import CIProof
+from .ci_admission import CIProof, unknown_ci_request
+from .github import GitHubError
 from .handoff import looks_sensitive
 from .json_input import decode_local_json
+from .manual_draft import compact_json
 from .plan_transition_evidence import PinnedEvidenceReader, absolute_local_path
 from .project_plan_save import (
     PlanCopyPaths,
@@ -114,6 +117,7 @@ class _Observed:
     repository: DirectoryBinding
     reader: PinnedEvidenceReader
     template: dict
+    checks: ReviewedChecks
 
     def confirm(self, io: ReviewIO | None) -> None:
         self.reader.confirm()
@@ -192,18 +196,20 @@ def _observe(target: ReviewTarget, io: ReviewIO | None) -> tuple[dict[str, objec
         template = _response_template(document, checks, target)
         if template is None:
             return report, "result_identity_unconfirmed", None
-        observed = _Observed(document, source, repository, reader, template)
+        observed = _Observed(document, source, repository, reader, template, checks)
         observed.confirm(io)
         return report, "fresh_review_target", observed
     except (OSError, ValueError):
         return empty_result_view(), "pinned_inputs_unconfirmed", None
 
 
-def render_review_card(card: dict) -> str:
-    text = json.dumps(card, ensure_ascii=False, indent=2)
-    if len(text.encode("utf-8")) > MAX_CARD_BYTES:
+def render_review_card(card: dict, *, cli: bool = False) -> str:
+    # CI requests are printed as compact ASCII JSON; reserve the Windows CRLF as well.
+    limit = MAX_CARD_BYTES - (2 if cli else 0)
+    text = compact_json(card) if cli else json.dumps(card, ensure_ascii=False, indent=2)
+    if not cli and len(text.encode("utf-8")) > limit:
         text = json.dumps(card, ensure_ascii=False, separators=(",", ":"))
-    if len(text.encode("utf-8")) > MAX_CARD_BYTES:
+    if len(text.encode("utf-8")) > limit:
         raise ValueError("Review card exceeds its limit.")
     return text
 
@@ -228,6 +234,41 @@ def review_card(target: ReviewTarget, *, io: ReviewIO | None = None) -> tuple[di
             card = candidate
     report.update(review_card=card, review_card_reason=reason)
     return report, 0 if card is not None else 4
+
+
+def _ci_candidate(observed: _Observed, target: ReviewTarget, ids: Sequence[str]) -> dict:
+    checks = observed.checks
+    observation = checks.member(target.task, prework=False).observation
+    if observation is None or observation.identity is None:
+        raise ValueError("Result identity unavailable.")
+    request = unknown_ci_request(checks.tasks[target.task], checks.rows[target.task], observation.identity, ids)
+    labels = (request["repository"], request["branch"], *request["checks"])
+    if any(not label.isprintable() or looks_sensitive(label) for label in labels):
+        raise ValueError("Unconfirmed copyable CI labels.")
+    return {"project": observed.template["project"], "task": target.task, "plan_sha256": target.plan_pin,
+            "quality_manifest_sha256": target.manifest_pin, "request": request,
+            "instruction": ("This is a request, not CI evidence. Independently confirm the required checks, exact "
+                            "commit, tree, branch and current run attempts on GitHub. Return a separate schema 1 "
+                            "reviewed CI document and its independently supplied SHA-256. Do not infer success "
+                            "from this card or local quality observations.")}
+
+
+def ci_card(target: ReviewTarget, ids: Sequence[str]) -> tuple[str, int]:
+    """Print a bounded handoff request; neither a CI attestation nor a quality decision."""
+    shell = {"kind": "manual_ci_card_v1", "status": "unknown", "authority": "not_evaluated",
+             "acceptance": "not_evaluated", "authorization": "not_evaluated"}
+    _, reason, observed = _observe(target, None)
+    if observed is not None:
+        try:
+            candidate = _ci_candidate(observed, target, ids)
+        except (ValueError, GitHubError):
+            reason = "ci_request_unconfirmed"
+        else:
+            try:
+                return render_review_card({**shell, **candidate, "reason": "fresh_ci_request"}, cli=True), 0
+            except (ValueError, UnicodeError):
+                reason = "ci_card_limit"
+    return render_review_card({**shell, "reason": reason, "request": None}, cli=True), 4
 
 
 def _review_fields(data: bytes, template: dict) -> dict:
