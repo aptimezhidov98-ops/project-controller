@@ -140,6 +140,59 @@ def _repository_location(output: bytes) -> tuple[bytes, Path]:
     return bare, admin
 
 
+def _absolute_git_location(raw: bytes) -> Path:
+    if not raw or len(raw) > 4096:
+        raise InventoryError("Unconfirmed local Git location.")
+    value = raw.decode("utf-8")
+    validate_local_path(value)
+    path = Path(value)
+    if not path.is_absolute() or not value.isprintable() or ".." in path.parts:
+        raise InventoryError("Unconfirmed local Git location.")
+    try:
+        resolved = path.resolve(strict=False)
+    except RuntimeError as error:
+        raise InventoryError("Unconfirmed local Git location.") from error
+    validate_local_path(str(resolved))
+    if not str(resolved).isprintable():
+        raise InventoryError("Unconfirmed local Git location.")
+    return resolved
+
+
+def _worktree_location(record: bytes) -> Path:
+    fields = record.split(b"\0")
+    if len(fields) < 2 or not fields[0].startswith(b"worktree "):
+        raise InventoryError("Unconfirmed local worktree record.")
+    head = fields[1]
+    if head == b"bare":
+        if len(fields) != 2:
+            raise InventoryError("Unconfirmed local worktree record.")
+    else:
+        if not head.startswith(b"HEAD ") or len(fields) < 3:
+            raise InventoryError("Unconfirmed local worktree record.")
+        oid = head[5:].decode("ascii")
+        branch = fields[2]
+        if ((oid != _ZERO and not exact_oid(oid))
+                or (branch != b"detached" and not (branch.startswith(b"branch refs/heads/")
+                                                    and len(branch) > len(b"branch refs/heads/")))):
+            raise InventoryError("Unconfirmed local worktree record.")
+        if any(field not in (b"locked", b"prunable") and not field.startswith((b"locked ", b"prunable "))
+               for field in fields[3:]):
+            raise InventoryError("Unconfirmed local worktree record.")
+    return _absolute_git_location(fields[0][len(b"worktree "):])
+
+
+def _worktree_locations(data: bytes) -> tuple[Path, ...]:
+    if not data.endswith(b"\0\0"):
+        raise InventoryError("Unconfirmed local worktree inventory.")
+    records = data[:-2].split(b"\0\0")
+    if not 1 <= len(records) <= 128:
+        raise InventoryError("Local worktree inventory exceeds its limit.")
+    paths = tuple(_worktree_location(record) for record in records)
+    if len(set(paths)) != len(paths):
+        raise InventoryError("Unconfirmed local worktree inventory.")
+    return tuple(sorted(paths))
+
+
 class LocalGit:
     """Only fixed read-only plumbing commands, never repository hooks or filters."""
 
@@ -178,6 +231,32 @@ class LocalGit:
             raise InventoryError("Cannot resolve the selected local repository.") from error
         if expected_root != self.root:
             raise InventoryError("Select the root of an existing local Git repository.")
+
+    def repository_locations(self) -> tuple[Path, Path, tuple[Path, ...]]:
+        """Current Git admin, common admin and known worktree roots; no config or source reads."""
+        output = self._read(("rev-parse", "--path-format=absolute", "--is-bare-repository",
+                             "--absolute-git-dir", "--git-common-dir"), 16384)
+        rows = output.split(b"\n")
+        if len(rows) != 4 or rows[3]:
+            raise InventoryError("Unconfirmed local Git locations.")
+        bare, actual_raw, common_raw = rows[:3]
+        if all(row.endswith(b"\r") for row in rows[:3]):
+            bare, actual_raw, common_raw = bare[:-1], actual_raw[:-1], common_raw[:-1]
+        if bare not in (b"true", b"false"):
+            raise InventoryError("Unconfirmed local repository type.")
+        actual, common = _absolute_git_location(actual_raw), _absolute_git_location(common_raw)
+        selected = actual
+        if bare == b"false":
+            top = self._read(("rev-parse", "--show-toplevel"), 4098).split(b"\n")
+            if len(top) != 2 or top[1]:
+                raise InventoryError("Unconfirmed local worktree root.")
+            selected = _absolute_git_location(top[0].removesuffix(b"\r"))
+        if selected != self.root:
+            raise InventoryError("Selected local repository root changed.")
+        listed = _worktree_locations(self._read(("worktree", "list", "--porcelain", "-z"), _OUTPUT_BYTES))
+        # With --separate-git-dir Git may report the main admin path rather than
+        # the selected working root; both are independently known boundaries.
+        return actual, common, tuple(sorted(set(listed) | {selected}))
 
     def worktree_metadata(self) -> Path:
         """Resolve this working copy's own metadata, not the shared Git directory."""

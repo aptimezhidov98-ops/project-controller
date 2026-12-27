@@ -26,6 +26,7 @@ from .history import capture_baseline, compare_and_save
 from .history_attempts import ATTEMPT_DETAILS
 from .journal import journal_command
 from .json_input import unambiguous_loads
+from .lessons import lessons_command
 from .log_brief import log_brief_command
 from .next_action import next_action
 from .plan import plan_command
@@ -295,6 +296,7 @@ _LOCAL_COMMANDS = {
     "draft": draft_command,
     "gate": gate_command,
     "journal": journal_command,
+    "lessons": lessons_command,
     "log-brief": log_brief_command,
     "observe-added-python": observe_added_python_command,
     "plan": plan_command,
