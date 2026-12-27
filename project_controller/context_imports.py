@@ -147,7 +147,15 @@ def _inspect_file(read_blob: Callable[[str], bytes | None], file: TreePythonFile
         return missing
 
 
-def _select_scan_files(files: list[TreePythonFile]) -> list[TreePythonFile]:
+def _take_scan_group(group: list[TreePythonFile], slots: int, preferred_paths: frozenset[str]) -> list[TreePythonFile]:
+    if not preferred_paths or len(group) <= slots:
+        return group[:slots]
+    # The group is already in path order: stable sort breaks priority ties by full path.
+    ranked = sorted(group, key=lambda file: file.path not in preferred_paths)
+    return sorted(ranked[:slots], key=lambda file: file.path)
+
+
+def _select_scan_files(files: list[TreePythonFile], *, preferred_paths: frozenset[str] = frozenset()) -> list[TreePythonFile]:
     """Share limited slots without changing the order of reported hints."""
     tests: list[TreePythonFile] = []
     ordinary: list[TreePythonFile] = []
@@ -157,7 +165,8 @@ def _select_scan_files(files: list[TreePythonFile]) -> list[TreePythonFile]:
     # This is the subset from alternating tests and ordinary files, starting with a test.
     # Return it in the existing tests-first presentation order.
     test_count = min(len(tests), max((_MAX_SCAN_FILES + 1) // 2, _MAX_SCAN_FILES - len(ordinary)))
-    return tests[:test_count] + ordinary[:_MAX_SCAN_FILES - test_count]
+    return (_take_scan_group(tests, test_count, preferred_paths)
+            + _take_scan_group(ordinary, _MAX_SCAN_FILES - test_count, preferred_paths))
 
 
 def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile], *, mode: ReadMode,
@@ -178,7 +187,8 @@ def _selected_blob_reader(repository: LocalGit, selection: list[TreePythonFile],
 
 def locate_context_imports(repository: LocalGit, tree: str, changed: list[ComplexityFile], *,
                            max_tokens: int, mode: ReadMode = "auto", static_calls: bool = False,
-                           reuse: ContextParseReuse | None = None, focus_file: str | None = None) -> ContextImports:
+                           reuse: ContextParseReuse | None = None, focus_file: str | None = None,
+                           prefer_changed_importers: bool = False) -> ContextImports:
     try:
         files = repository.python_files(tree)
     except _UNAVAILABLE:
@@ -186,15 +196,21 @@ def locate_context_imports(repository: LocalGit, tree: str, changed: list[Comple
     targets, ambiguous, unavailable, focus = _targets(changed, files, focus_file=focus_file)
     if not targets:
         return ContextImports([], total=len(files), ambiguous=ambiguous, unavailable_targets=unavailable, focus=focus)
-    selection = _select_scan_files(files)
-    read_blob, route = _selected_blob_reader(repository, selection, mode=mode)
+    # These Python rows come from the pinned diff, including files with no resolved functions.
+    preferred = (frozenset(row["path"] for row in changed if permitted_manifest_path(row["path"]))
+                 if prefer_changed_importers else frozenset())
+    selection = _select_scan_files(files, preferred_paths=preferred)
+    # A filtered slot remains unverified, with no replacement or OID request in either read route.
+    scan_files = ([file if permitted_manifest_path(file.path) else TreePythonFile(file.path, None)
+                   for file in selection] if prefer_changed_importers else selection)
+    read_blob, route = _selected_blob_reader(repository, scan_files, mode=mode)
     hints: list[ImportHint] = []
     uses: list[UseHint] = []
     unverified = unknown_uses = 0
     inspected = 0
     deadline = repository.deadline if static_calls else None
     parse = partial(reuse.scan, tree) if reuse is not None else None
-    for file in selection:
+    for file in scan_files:
         if deadline is not None and monotonic() >= deadline:
             break
         inspected += 1
