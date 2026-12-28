@@ -7,7 +7,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
-from .ci_admission import CIProof
+from .ci_admission import CIProof, ci_policy_digest
 from .plan_authoring import PlanDraft, copy_plan
 from .project_assignment_view import (
     AssignedPlanOutcome,
@@ -74,6 +74,7 @@ from .project_review_receipt import (
     preview_selected_review,
     review_receipt_status,
     review_receipt_text,
+    selected_ci_card,
     selected_review_card,
 )
 from .project_review_view import (
@@ -425,6 +426,7 @@ class ProjectTaskPanel:
         self.repaired_receipt_prepare = ttk.Button(self.review_stages[3], text="Подготовить запись исправленного результата…",
                                                   command=partial(self.prepare_receipt, repaired=True))
         self.review_card_copy = ttk.Button(self.review_stages[2], text="Копировать карточку проверки", command=self.copy_review_card)
+        self.ci_card_copy = ttk.Button(self.review_stages[2], text="Копировать карточку CI…", command=self.copy_ci_card)
         self.review_receipt_prepare = ttk.Button(self.review_stages[2], text="Подготовить запись ревью…", command=self.prepare_review_receipt)
         self.review_receipt_confirm = ttk.Button(self.review_stages[2], text="Записать и открыть ревью", command=self.confirm_review_receipt)
         self.acceptance_prepare = ttk.Button(self.review_stages[3], text="Подготовить приёмку…", command=self.prepare_acceptance)
@@ -456,7 +458,7 @@ class ProjectTaskPanel:
             (self.review_choose, self.review_check, self.review_reset, self.review_details),
             (self.base_binding_prepare, self.base_binding_confirm, self.assignment_prepare, self.assignment_confirm),
             (self.manifest_prepare, self.manifest_save, self.receipt_prepare, self.receipt_confirm),
-            (self.review_card_copy, self.review_receipt_prepare, self.review_receipt_confirm),
+            (self.review_card_copy, self.ci_card_copy, self.review_receipt_prepare, self.review_receipt_confirm),
             (self.repair_prepare, self.repair_confirm, self.repair_copy, self.repaired_receipt_prepare,
              self.acceptance_prepare, self.acceptance_confirm),
             (self.compare_button, self.clear_comparison_button),
@@ -1360,15 +1362,91 @@ class ProjectTaskPanel:
         self.start(partial(selected_review_card, bundle, task.id), partial(self._review_card_copied, token),
                    failure=partial(self._review_receipt_failed, token))
 
-    def _review_card_copied(self, token: int, card: ReviewCard) -> None:
+    def _can_copy_ci_card(self) -> bool:
+        bundle, task = self.review_bundle, self._selected()
+        return (bundle is not None and bundle.ci is None and task is not None and task.ci_required
+                and self._can_prepare_review_receipt())
+
+    def choose_ci_check_ids(self) -> str | None:
+        from tkinter import simpledialog
+        from tkinter.scrolledtext import ScrolledText
+
+        ttk = self.ttk
+
+        class CheckIdsDialog(simpledialog.Dialog):
+            def body(self, master):
+                ttk.Label(master, text="Введите полный набор точных ID обязательных проверок CI, по одному в строке.\n"
+                          "От 1 до 64 ID; без пустых строк, внешних пробелов и повторов.",
+                          justify="left").pack(anchor="w", pady=(0, 6))
+                self.checks = ScrolledText(master, width=60, height=10, wrap="char")
+                self.checks.pack(fill="both", expand=True)
+                return self.checks
+
+            def buttonbox(self):
+                box = ttk.Frame(self)
+                ttk.Button(box, text="Скопировать", command=self.ok).pack(side="left", padx=4)
+                ttk.Button(box, text="Отмена", command=self.cancel).pack(side="left", padx=4)
+                self.bind("<Escape>", self.cancel)
+                box.pack(pady=5)
+
+            def apply(self):
+                self.result = self.checks.get("1.0", "end-1c")
+
+        dialog = CheckIdsDialog(self.root, title="Точные ID обязательных проверок CI")
+        return dialog.result if isinstance(dialog.result, str) else None
+
+    def copy_ci_card(self) -> None:
+        bundle, task = self.review_bundle, self._selected()
+        if bundle is None or task is None or not self._can_copy_ci_card():
+            return
+        token = self._generation
+        self._acceptance_dialog_open = True
+        self._render()
+        try:
+            value = self.choose_ci_check_ids()
+        except Exception:  # noqa: BLE001 - picker failure never supplies check IDs.
+            value = ""
+        finally:
+            self._acceptance_dialog_open = False
+            self._render()
+        if not self._ready or not self._same_review(token, bundle, task.id):
+            return
+        if value is None:
+            self.status.set("Копирование карточки CI отменено.")
+            self._render()
+            return
+        try:
+            ids = tuple(value.replace("\r\n", "\n").split("\n", 64))
+            ci_policy_digest(ids)
+        except ValueError:
+            self.status.set("RECHECK: Укажите точные ID проверок CI, по одному в строке, без повторов и внешних пробелов.")
+            self._render()
+            return
+        self._generation += 1
+        token = self._generation
+        self._review_receipt_preview = None
+        self.status.set("Сверяю точный результат и закреплённый набор проверок для карточки CI…")
+        self._render()
+        self.start(partial(selected_ci_card, bundle, task.id, ids), partial(self._review_card_copied, token, ci=True),
+                   failure=partial(self._ci_card_failed, token))
+
+    def _ci_card_failed(self, token: int, _message: str) -> None:
+        if token == self._generation:
+            self.status.set("RECHECK: Карточка CI не подтверждена. Проверьте точные ID, текущий результат и отпечатки комплекта.")
+            self._render()
+        self.changed()
+
+    def _review_card_copied(self, token: int, card: ReviewCard, *, ci: bool = False) -> None:
         if self._same_review(token, card.bundle, card.task_id):
             try:
                 self.root.clipboard_clear()
                 self.root.clipboard_append(card.text)
             except Exception:  # noqa: BLE001 - never claim a failed clipboard action succeeded.
-                self.status.set("Не удалось скопировать карточку проверки.")
+                self.status.set("Не удалось скопировать карточку CI." if ci else "Не удалось скопировать карточку проверки.")
             else:
-                self.status.set("Карточка скопирована. Проверьте её содержимое перед передачей проверяющему; "
+                self.status.set("Карточка CI скопирована. Все проверки unknown. Это не доказательство CI; "
+                                "нужен отдельный полученный документ подтверждений и независимо сообщённый SHA-256." if ci else
+                                "Карточка скопирована. Проверьте её содержимое перед передачей проверяющему; "
                                 "нужен его ответ JSON, а не самостоятельно заполненный шаблон.")
             self._render()
         self.changed()
@@ -1493,16 +1571,23 @@ class ProjectTaskPanel:
         self.changed()
 
     def _review_receipt_text(self) -> str:
-        task = self._selected()
+        task, bundle = self._selected(), self.review_bundle
         if task is None or not task.review_candidate:
             return ""
-        if self.review_bundle is None:
+        if bundle is None:
             return "\n\nДля записи полученного ревью выберите закреплённый комплект."
         preview = self.review_receipt_preview
         if preview is not None:
-            return "\n\n" + review_receipt_text(preview, detailed=self._review_detailed)
-        return ("\n\nСкопируйте карточку для отдельного проверяющего. Полученное от него JSON-заключение "
-                "сохраните внутри проекта и выберите для записи. Это ещё не приёмка.")
+            text = "\n\n" + review_receipt_text(preview, detailed=self._review_detailed)
+        else:
+            text = ("\n\nСкопируйте карточку для отдельного проверяющего. Полученное от него JSON-заключение "
+                    "сохраните внутри проекта и выберите для записи. Это ещё не приёмка.")
+        if task.ci_required:
+            if bundle.ci is not None:
+                text += "\n\nВыберите комплект без CI, чтобы скопировать новую карточку запроса CI. Текущий документ не отсоединяется автоматически."
+            else:
+                text += "\n\nКарточка CI — только запрос отдельного подтверждения. Все статусы unknown; доказательства нужно получить отдельно."
+        return text
 
     def choose_manifest_source(self) -> bool | None:
         from tkinter import messagebox
@@ -2275,6 +2360,7 @@ class ProjectTaskPanel:
         self.repair_copy.configure(state="normal" if self._can_prepare_repair(resume=True) else "disabled")
         self.repaired_receipt_prepare.configure(state="normal" if self._can_prepare_receipt(repaired=True) else "disabled")
         self.review_card_copy.configure(state="normal" if self._can_prepare_review_receipt() else "disabled")
+        self.ci_card_copy.configure(state="normal" if self._can_copy_ci_card() else "disabled")
         self.review_receipt_prepare.configure(state="normal" if self._can_prepare_review_receipt() else "disabled")
         self.review_receipt_confirm.configure(state="normal" if self._can_confirm_review_receipt() else "disabled")
         self.acceptance_prepare.configure(state="normal" if self._can_preview() else "disabled")

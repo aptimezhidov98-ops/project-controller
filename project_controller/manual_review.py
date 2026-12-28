@@ -265,11 +265,11 @@ def _ci_candidate(observed: _Observed, target: ReviewTarget, ids: Sequence[str])
                             "from this card or local quality observations.")}
 
 
-def ci_card(target: ReviewTarget, ids: Sequence[str]) -> tuple[str, int]:
+def ci_card(target: ReviewTarget, ids: Sequence[str], *, io: ReviewIO | None = None) -> tuple[str, int]:
     """Print a bounded handoff request; neither a CI attestation nor a quality decision."""
     shell = {"kind": "manual_ci_card_v1", "status": "unknown", "authority": "not_evaluated",
              "acceptance": "not_evaluated", "authorization": "not_evaluated"}
-    _, reason, observed = _observe(target, None)
+    _, reason, observed = _observe(target, io)
     if observed is not None:
         try:
             candidate = _ci_candidate(observed, target, ids)

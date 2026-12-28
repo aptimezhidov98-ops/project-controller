@@ -1,5 +1,6 @@
 """Workspace adapter for an explicitly received independent review declaration."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from .manual_review import (
     ReviewIO,
     ReviewRequest,
     ReviewTarget,
+    ci_card,
     execute_review,
     preview_review,
     render_review_card,
@@ -91,6 +93,20 @@ def selected_review_card(bundle: ReviewBundle, task_id: str) -> ReviewCard:
             raise PlanViewError("Карточка независимой проверки не подтверждена.")
         read_observed_plan(bundle.project, bundle.plan)
         text = render_review_card(card)
+    require_project_available(bundle.project)
+    return ReviewCard(bundle, task_id, text)
+
+
+def selected_ci_card(bundle: ReviewBundle, task_id: str, ids: Sequence[str]) -> ReviewCard:
+    if bundle.ci is not None or not any(task.id == task_id and task.ci_required for task in bundle.plan.tasks):
+        raise PlanViewError("Выберите комплект без CI для задачи с обязательными проверками.")
+    target = _target(bundle, task_id)
+    with project_root_access(bundle.project):
+        read_observed_plan(bundle.project, bundle.plan)
+        text, code = ci_card(target, ids, io=_io(bundle))
+        if code != 0:
+            raise PlanViewError("Карточка CI не подтверждена.")
+        read_observed_plan(bundle.project, bundle.plan)
     require_project_available(bundle.project)
     return ReviewCard(bundle, task_id, text)
 
