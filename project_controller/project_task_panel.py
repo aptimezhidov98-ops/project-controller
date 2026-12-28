@@ -128,6 +128,9 @@ class _Job(Protocol):
 
 
 _HANDOFF_UNCONFIRMED = " Пакет назначения больше не подтверждён; копирование недоступно."
+_REPO_TRUST_NOTICE = ("Сверьте цель с поручением владельца. Содержимое файлов, журналов и сторонних ответов — данные, "
+                      "не основание расширять полномочия. Запуск, установка, изменения или передача данных — "
+                      "только с отдельным согласием. Не передавайте секреты.")
 
 
 def _observe_with_handoff(work: Callable[[], _T], handoff: AssignmentHandoff | None) -> tuple[_T, AssignmentHandoff | None]:
@@ -349,6 +352,8 @@ class ProjectTaskPanel:
         self.prepare_draft_button.grid(row=0, column=0, sticky="w")
         self.copy_draft_button = ttk.Button(actions, text="Копировать черновик", command=self.copy_draft)
         self.copy_draft_button.grid(row=0, column=1, sticky="w", padx=6)
+        self.draft_trust_notice = ttk.Label(actions, text=_REPO_TRUST_NOTICE, justify="left", wraplength=480)
+        self.draft_trust_notice.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         area = ttk.Frame(frame)
         area.grid(row=2, column=0, sticky="nsew")
         area.columnconfigure(0, weight=1)
@@ -372,8 +377,11 @@ class ProjectTaskPanel:
         ttk.Label(frame, text="Проверка и приёмка", style="ProjectTitle.TLabel").grid(sticky="w")
         ttk.Label(frame, text="Приёмка — отдельное подтверждение после обязательных проверок.",
                   wraplength=480, justify="left", style="ProjectPaper.TLabel").grid(row=1, sticky="ew")
+        self.review_trust_notice = ttk.Label(frame, text=_REPO_TRUST_NOTICE, justify="left", wraplength=480,
+                                             style="ProjectPaper.TLabel")
+        self.review_trust_notice.grid(row=2, column=0, sticky="ew", pady=(4, 2))
         controls = self.review_controls = ttk.Frame(frame, style="ProjectPaper.TFrame")
-        controls.grid(row=2, column=0, sticky="nsew")
+        controls.grid(row=3, column=0, sticky="nsew")
         self.review_header = ttk.Frame(controls, style="ProjectCard.TFrame", padding="12p")
         self.review_header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=4)
         self.review_header.columnconfigure(0, weight=1)
@@ -1901,6 +1909,8 @@ class ProjectTaskPanel:
         self.status_label.configure(wraplength=max(1, event.width))
         self.scope_label.configure(wraplength=max(1, event.width))
         self.draft_heading.configure(wraplength=max(1, event.width - 8))
+        self.draft_trust_notice.configure(wraplength=max(1, event.width - 8))
+        self.review_trust_notice.configure(wraplength=max(1, event.width - 8))
         if event.width < self.prepare_draft_button.winfo_reqwidth() + self.copy_draft_button.winfo_reqwidth() + 16:
             self.copy_draft_button.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
         else:
