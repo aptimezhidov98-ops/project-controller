@@ -153,6 +153,80 @@ class CriteriaReviewCLITests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), original)
         return expected
 
+    def declare_from(self, source, output):
+        before = source.read_bytes()
+        flags = self.options(source, "--declare-repair")
+        preview = self.call(*flags, "--repair-preview", "--output-plan", output)
+        self.assertIsNone(preview["handoff"])
+        self.assertFalse(output.exists())
+        report = self.call(*flags, "--confirm-repair", preview["manual_repair"]["confirmation_sha256"],
+                           "--output-plan", output)
+        self.assertEqual(source.read_bytes(), before)
+        return report
+
+    def test_repair_handoff_includes_only_ordered_remaining_declared_indices_and_reopens(self):
+        self.f.a["criteria"] = ["First", "Second", "Third", "Fourth", "Fifth"]
+        self.f.bind()
+        self.f.a.pop("review")
+        self.flags = list(self.f.args())
+        statuses = ("unknown", "not_met", "met", "not_met", "unknown")
+        self.record(self.document(statuses, decision="changes_requested"))
+        output = self.f.evidence_dir / "repair.json"
+        report = self.declare_from(self.output, output)
+        self.assertEqual(report["previous_result"]["criteria_review"], summary("declared", list(statuses)))
+        context = report["handoff"]["draft"]["repair_context"]
+        self.assertEqual(context["reasons"], ["review_changes_requested"])
+        self.assertEqual(context.get("criteria_remaining"), {
+            "evidence": "reviewer_declared_not_verified", "not_met": [2, 4], "unknown": [1, 5],
+        })
+        reopened = self.call(*self.options(output, "--repair-handoff"))
+        self.assertEqual(reopened["manual_repair"]["status"], "observed")
+        self.assertEqual(reopened["handoff"], report["handoff"])
+
+    def test_all_met_explicit_reviewer_veto_preserves_empty_remaining_arrays(self):
+        self.record(self.document(("met", "met"), decision="changes_requested"))
+        report = self.declare_from(self.output, self.f.evidence_dir / "repair.json")
+        context = report["handoff"]["draft"]["repair_context"]
+        self.assertEqual(context["reasons"], ["review_changes_requested"])
+        self.assertEqual(context.get("criteria_remaining"), {
+            "evidence": "reviewer_declared_not_verified", "not_met": [], "unknown": [],
+        })
+
+    def test_not_received_marks_do_not_create_negative_or_appear_in_other_negative_handoff(self):
+        output = self.f.evidence_dir / "repair.json"
+        preview = self.call(*self.options(self.source, "--declare-repair"), "--repair-preview", "--output-plan", output, code=4)
+        self.assertEqual(preview["manual_repair"]["reason"], "confirmed_old_failure_required")
+        self.assertEqual(preview["previous_result"]["criteria_review"], summary("not_received", ["unknown", "unknown"]))
+        self.assertIsNone(preview["handoff"])
+        self.assertFalse(output.exists())
+        self.f.ci["tasks"]["A"]["checks"]["tests"] = "failure"
+        self.flags = list(self.f.args())
+        report = self.declare_from(self.source, output)
+        context = report["handoff"]["draft"]["repair_context"]
+        self.assertEqual(context["reasons"], ["mandatory_ci_failed"])
+        self.assertNotIn("criteria_remaining", context)
+        self.assertEqual(report["previous_result"]["criteria_review"], summary("not_received", ["unknown", "unknown"]))
+
+    def test_declared_remaining_marks_do_not_change_exhausted_repair_cap(self):
+        self.f.a["inputs"]["manual_repair_limit_v1"] = "0"
+        self.f.bind()
+        self.f.a.pop("review")
+        self.flags = list(self.f.args())
+        self.record(self.document(("not_met", "unknown"), decision="changes_requested"))
+        output = self.f.evidence_dir / "forbidden-repair.json"
+        flags = self.options(self.output, "--declare-repair")
+        for extra in (("--repair-preview",), ("--confirm-repair", "0" * 64)):
+            report = self.call(*flags, *extra, "--output-plan", output, code=4)
+            self.assertEqual(report["manual_repair"]["reason"], "repair_limit_exhausted")
+            self.assertEqual(report["manual_repair"]["status"], "blocked")
+            self.assertEqual(report["repair_budget"]["remaining"], 0)
+            self.assertEqual(report["previous_result"]["criteria_review"], summary("declared", ["not_met", "unknown"]))
+            self.assertEqual(report["repair_checkpoint"]["reasons"], ["review_changes_requested"])
+            self.assertNotIn("criteria_remaining", report["repair_checkpoint"])
+            self.assertIsNone(report["handoff"])
+            self.assertIsNone(report["manual_repair"]["confirmation_sha256"])
+            self.assertFalse(output.exists())
+
     def test_exact_two_criteria_template_and_complete_declared_review_separate_acceptance(self):
         report = self.call(*self.options(self.source, "--review-card"))
         template = report["review_card"]["response_template"]
@@ -242,6 +316,12 @@ class CriteriaReviewCLITests(unittest.TestCase):
         self.assertIn("rejected", [item["verdict"] for item in report["files"]])
         self.call(*self.options(self.output, "--assess-result"), "--acceptance-preview", "--output-plan",
                   self.f.evidence_dir / "forbidden-accept.json", code=3)
+        repair = self.declare_from(self.output, self.f.evidence_dir / "repair.json")
+        context = repair["handoff"]["draft"]["repair_context"]
+        self.assertEqual(context["reasons"], ["mandatory_quality_rejected", "mandatory_ci_failed"])
+        self.assertEqual(context.get("criteria_remaining"), {
+            "evidence": "reviewer_declared_not_verified", "not_met": [], "unknown": [],
+        })
 
     def test_new_repaired_result_clears_old_marks_and_restarts_checklist(self):
         self.record(self.document(("met", "not_met"), decision="changes_requested"))
@@ -274,6 +354,16 @@ class CriteriaReviewCLITests(unittest.TestCase):
         report = self.call(*self.options(received, "--review-card"))
         self.assertEqual(report["criteria_review"], summary("not_received", ["unknown", "unknown"]))
         self.assertEqual(report["review_card"]["response_template"]["criteria_checks"], marks(self.f.a["criteria"], (None, None)))
+        # A new current result with a confirmed negative CI report has no current
+        # review; the old declaration must not appear in its next repair handoff.
+        self.f.ci["tasks"]["A"]["checks"]["tests"] = "failure"
+        ci.write_bytes(raw(self.f.ci))
+        self.flags[self.flags.index("--reviewed-ci-sha256") + 1] = sha(ci.read_bytes())
+        repair = self.declare_from(received, self.f.evidence_dir / "repair-2.json")
+        self.assertEqual(repair["previous_result"]["criteria_review"], summary("not_received", ["unknown", "unknown"]))
+        context = repair["handoff"]["draft"]["repair_context"]
+        self.assertEqual(context["reasons"], ["mandatory_ci_failed"])
+        self.assertNotIn("criteria_remaining", context)
 
     def test_unflagged_legacy_template_report_and_receipt_stay_exact(self):
         self.f.a["inputs"].pop(_MODE)

@@ -93,6 +93,8 @@ class ManualRepairTests(unittest.TestCase):
         self.assertEqual(draft["input_revision"], row["input_revision"])
         self.assertNotEqual(draft["input_revision"], prior["tasks"][0]["result"]["input_revision"])
         context = draft["repair_context"]
+        self.assertEqual(set(context), {"assignment_id", "input_revision", "artifact_sha256", "tree", "base_commit",
+                                        "result_commit", "policy_sha256", "reasons", "files", "requires_new_tree", "review_comments"})
         self.assertEqual(set(context["reasons"]), {"mandatory_quality_rejected", "mandatory_ci_failed", "review_changes_requested"})
         self.assertEqual(context["files"], [{"file": changes.FILES[1], "lines": [1], "omitted": 0}])
         flags = self.options(self.output, "--repair-handoff")
