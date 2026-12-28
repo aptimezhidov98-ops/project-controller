@@ -5388,6 +5388,135 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertEqual(json.loads(panel.strict_draft.text)["id"], "T4")
         self.window.clipboard_append.assert_not_called()
 
+    def test_plan_editor_manual_options_use_current_generic_values_and_explicit_save(self):
+        self.add(self.first)
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "A")
+        action = "Настроить ручное ревью и лимит исправлений…"
+        generic = "other=literal\nquality_mode=" + changes.MODE
+        editor.inputs.content = generic
+        editor.goal.content = "Изменённая цель"
+        editor.criteria.content = "Первый\nВторой"
+        before = tuple(editor.tasks)
+        editor.choose_manual_review_options = Mock(return_value=None)
+        target = self.first / "manual-options.json"
+        editor.choose_path = Mock(return_value=str(target))
+        self.review_action(action)
+        editor.choose_manual_review_options.assert_called_once_with(None, False)
+        self.assertEqual(tuple(editor.tasks), before)
+        self.assertEqual(editor.inputs.content, generic)
+        self.assertFalse(target.exists())
+        editor.inputs.content += "\nmanual_repair_limit_v1=8\nmanual_criteria_review_v1=all"
+        editor.choose_manual_review_options.return_value = (0, True)
+        self.review_action(action)
+        editor.choose_manual_review_options.assert_called_with(8, True)
+        self.assertEqual(editor.inputs.content, generic + "\nmanual_repair_limit_v1=0\nmanual_criteria_review_v1=all")
+        self.assertEqual(editor.tasks[0].goal, "Изменённая цель")
+        self.assertEqual(editor.tasks[0].criteria, ("Первый", "Второй"))
+        editor.choose_manual_review_options.return_value = (None, False)
+        self.review_action(action)
+        editor.choose_manual_review_options.assert_called_with(0, True)
+        self.assertEqual(editor.inputs.content, generic)
+        editor.choose_manual_review_options.return_value = (8, True)
+        self.review_action(action)
+        editor.choose_manual_review_options.assert_called_with(None, False)
+        editor.choose_path.assert_not_called()
+        self.assertFalse(target.exists())
+        expected = editor.tasks[0].document()
+        self.assertEqual(expected["inputs"], {"other": "literal", "quality_mode": changes.MODE,
+                                              "manual_repair_limit_v1": "8", "manual_criteria_review_v1": "all"})
+        self.review_action("Сохранить новый файл…")
+        self.assertIsNone(panel.editor)
+        self.assertEqual(json.loads(target.read_bytes())["tasks"], [expected])
+
+    def test_plan_editor_manual_options_invalid_quality_cancel_and_switch_never_apply(self):
+        self.add(self.first)
+        panel = self.view.tasks
+        panel.create_plan()
+        editor = panel.editor
+        self.fill_plan_task(editor, "A")
+        editor.inputs.content = "declared=one"
+        action = "Настроить ручное ревью и лимит исправлений…"
+        editor.choose_manual_review_options = Mock(return_value=(0, True))
+        self.review_action(action)
+        self.assertIn("RECHECK", editor.status.get())
+        self.assertEqual(editor.inputs.content, "declared=one")
+        editor.choose_manual_review_options.return_value = None
+        self.review_action(action)
+        self.assertEqual(editor.inputs.content, "declared=one")
+        self.fill_plan_task(editor, "B")
+        editor.inputs.content = "other=literal"
+        editor.tree.selection_set("T1")
+        editor.task_selected()
+        before = tuple(editor.tasks)
+
+        def switch(*_):
+            editor.tree.selection_set("T2")
+            editor.task_selected()
+            return 8, False
+
+        editor.choose_manual_review_options.side_effect = switch
+        self.review_action(action)
+        self.assertEqual(editor.current, "T2")
+        self.assertEqual(editor.inputs.content, "other=literal")
+        self.assertEqual(tuple(editor.tasks), before)
+        editor.choose_manual_review_options.side_effect = None
+        editor.choose_manual_review_options.reset_mock()
+        editor.inputs.content = "other=literal\nmanual_repair_limit_v1=9"
+        self.review_action(action)
+        editor.choose_manual_review_options.assert_not_called()
+        self.assertIn("RECHECK", editor.status.get())
+        self.assertEqual(editor.inputs.content, "other=literal\nmanual_repair_limit_v1=9")
+        self.assertEqual(tuple(editor.tasks), before)
+        self.assertEqual(list(self.first.iterdir()), [])
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_manual_options_preserve_multiline_copy_and_historical_accepted_result(self):
+        def configure(fixture):
+            fixture.a["criteria"] = ["First\ncontinued", "Second"]
+            fixture.a["constraints"] = ["  literal  "]
+            fixture.a["inputs"].update(declared="version=one\ncontinued", manual_repair_limit_v1="1")
+            fixture.bind()
+
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True, configure=configure)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertEqual(panel.result_observation.result["verdict"], "verified_for_scope")
+        source = Path(self.review_files["plan"])
+        original = source.read_bytes()
+        readiness = run_cli(*self.review_arguments)
+        self.assertEqual((readiness[0], readiness[2]), (0, ""))
+        panel.edit_copy()
+        self.drain()
+        editor = panel.editor
+        self.assertIsNotNone(editor)
+        editor.choose_manual_review_options = Mock(return_value=(0, True))
+        self.review_action("Настроить ручное ревью и лимит исправлений…")
+        editor.choose_manual_review_options.assert_called_once_with(1, False)
+        self.assertEqual(editor.tasks[0].criteria, ("First\ncontinued", "Second"))
+        self.assertEqual(dict(editor.tasks[0].inputs)["declared"], "version=one\ncontinued")
+        output = fixture.repo.root / "new-definitions.json"
+        self.assertFalse(output.exists())
+        self.assertEqual(source.read_bytes(), original)
+        editor.choose_path = Mock(return_value=str(output))
+        self.review_action("Сохранить новый файл…")
+        self.assertTrue(output.exists(), editor.status.get())
+        saved = json.loads(output.read_bytes())
+        expected = json.loads(original)
+        for task in expected["tasks"]:
+            for field in ("assignment_id", "result", "review", "repair_history"):
+                task.pop(field, None)
+        expected["tasks"][0]["inputs"].update(manual_repair_limit_v1="0", manual_criteria_review_v1="all")
+        self.assertEqual(saved, expected)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(run_cli(*self.review_arguments), readiness)
+        self.assertIsNone(panel.editor)
+        self.assertIsNone(panel.review_bundle)
+        self.assertEqual(panel.observation.tasks[0].claimed_artifact, None)
+        self.assertEqual(fixture.a["review"]["decision"], "accepted")
+
     def test_plan_editor_ci_preview_cancel_conflict_and_stale_selection_never_apply(self):
         self.add(self.first)
         panel = self.view.tasks
