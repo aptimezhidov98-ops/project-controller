@@ -1581,6 +1581,165 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIsNone(panel.assignment_handoff)
         self.window.clipboard_append.assert_not_called()
 
+    def select_ci_card_fixture(self, *, with_ci=False, required=True, reviewed=False):
+        from test_manual_ci_card import policy_pin
+
+        ids = ("Build / Linux", "build / Linux", "тест")
+
+        def configure(fixture):
+            fixture.a.pop("review")
+            if required:
+                fixture.a["inputs"]["ci_policy"] = policy_pin(ids)
+            else:
+                for name in ("ci_repository", "ci_branch", "ci_policy"):
+                    fixture.a["inputs"].pop(name)
+            fixture.bind()
+            if reviewed:
+                fixture.a["review"]["decision"] = "reviewed"
+            else:
+                fixture.a.pop("review")
+            if required:
+                fixture.ci["tasks"]["A"].update(policy=policy_pin(ids), checks=dict.fromkeys(ids, "success"))
+
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True, configure=configure)
+        panel.choose_ci = lambda: with_ci
+        self.review_action("Комплект подтверждений…")
+        panel.choose_ci_check_ids = Mock(return_value="\r\n".join(reversed(ids)))
+        return fixture, panel, ids
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_ci_card_copy_matches_cli_and_keeps_ci_unconfirmed(self):
+        fixture, panel, ids = self.select_ci_card_fixture()
+        self.assertTrue(getattr(panel._selected(), "ci_required", False))
+        panel.ci_card_copy.configure.assert_called_with(state="normal")
+        bundle = panel.review_bundle
+        self.assertIsNone(bundle.ci)
+        before = {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()}
+        self.review_action("Проверить план и результат")
+        self.assertEqual(panel.result_observation.result["ci"]["status"], "recheck")
+        self.assertFalse(panel._can_preview())
+        self.review_action("Копировать карточку CI…")
+        panel.choose_ci_check_ids.assert_called_once_with()
+        self.window.clipboard_clear.assert_called_once_with()
+        self.window.clipboard_append.assert_called_once()
+        copied = self.window.clipboard_append.call_args.args[0]
+        code, out, err = run_cli("plan", "--file", self.review_files["plan"], "--reviewed-plan-sha256", self.review_pins["plan"],
+                                 "--required-quality", self.review_files["manifest"], "--required-quality-sha256", self.review_pins["manifest"],
+                                 "--change-repository", fixture.repo.root, "--ci-card", "A", "--input-revision", panel._selected().input_revision,
+                                 *(arg for check in ids for arg in ("--ci-check-id", check)))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(copied, out.removesuffix("\n"))
+        card = json.loads(copied)
+        self.assertEqual(card["kind"], "manual_ci_card_v1")
+        self.assertEqual(card["status"], "unknown")
+        self.assertEqual(card["request"], {**fixture.ci["tasks"]["A"], "checks": dict.fromkeys(ids, "unknown")})
+        for field in ("authority", "authorization", "acceptance"):
+            self.assertEqual(card[field], "not_evaluated")
+        self.assertNotIn("schema_version", card)
+        self.assertLessEqual(len((copied + "\r\n").encode("utf-8")), 16 * 1024)
+        self.assertIn("Карточка CI скопирована", panel.status.get())
+        self.assertIn("unknown", panel.status.get())
+        self.assertIn("не доказательство", panel.status.get())
+        self.assertEqual(panel.review_bundle, bundle)
+        self.assertIsNone(panel.review_bundle.ci)
+        self.review_action("Проверить план и результат")
+        self.assertEqual(panel.result_observation.result["ci"]["status"], "recheck")
+        self.assertFalse(panel._can_preview())
+        self.assertEqual(before, {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()})
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_ci_card_cancel_and_invalid_exact_ids_never_copy(self):
+        fixture, panel, ids = self.select_ci_card_fixture()
+        before = {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()}
+        panel.choose_ci_check_ids.return_value = None
+        with patch.object(panel, "start") as worker:
+            self.review_action("Копировать карточку CI…")
+        worker.assert_not_called()
+        self.window.clipboard_append.assert_not_called()
+        panel.choose_ci_check_ids.return_value = "\n".join(ids[:-1])
+        self.review_action("Копировать карточку CI…")
+        self.assertIn("RECHECK", panel.status.get())
+        self.window.clipboard_append.assert_not_called()
+        for raw_ids in ("", "\n".join((*ids, ids[0])), "\n".join((" " + ids[0], *ids[1:])),
+                        "\n".join((ids[0].upper(), *ids[1:])), "\n".join(ids) + "\n",
+                        "\n".join(str(i) for i in range(65))):
+            with self.subTest(raw_ids=raw_ids):
+                panel.choose_ci_check_ids.return_value = raw_ids
+                self.review_action("Копировать карточку CI…")
+                self.assertIn("RECHECK", panel.status.get())
+                self.window.clipboard_clear.assert_not_called()
+                self.window.clipboard_append.assert_not_called()
+        self.assertEqual(before, {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()})
+        self.assertIsNone(panel.review_bundle.ci)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_ci_card_attached_proof_requires_explicit_bundle_without_ci(self):
+        fixture, panel, _ = self.select_ci_card_fixture(with_ci=True)
+        before = {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()}
+        bundle = panel.review_bundle
+        self.assertIsNotNone(bundle.ci)
+        panel.ci_card_copy.configure.assert_called_with(state="disabled")
+        self.assertIn("Выберите комплект без CI", panel.review_text.content)
+        self.review_action("Копировать карточку CI…")
+        panel.choose_ci_check_ids.assert_not_called()
+        self.window.clipboard_append.assert_not_called()
+        self.assertEqual(panel.review_bundle, bundle)
+        panel.choose_ci = lambda: False
+        self.review_action("Комплект подтверждений…")
+        self.assertIsNone(panel.review_bundle.ci)
+        panel.ci_card_copy.configure.assert_called_with(state="normal")
+        self.review_action("Копировать карточку CI…")
+        self.window.clipboard_append.assert_called_once()
+        self.assertEqual(before, {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()})
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_ci_card_requires_ci_declaration_and_unreviewed_produced_task(self):
+        for required, reviewed in ((False, False), (True, True)):
+            with self.subTest(required=required, reviewed=reviewed):
+                _, panel, _ = self.select_ci_card_fixture(required=required, reviewed=reviewed)
+                self.assertEqual(getattr(panel._selected(), "ci_required", None), required)
+                self.assertEqual(panel._selected().review_candidate, not reviewed)
+                panel.ci_card_copy.configure.assert_called_with(state="disabled")
+                self.review_action("Копировать карточку CI…")
+                panel.choose_ci_check_ids.assert_not_called()
+                self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_ci_card_stale_picker_pins_and_late_worker_do_not_copy(self):
+        fixture, panel, ids = self.select_ci_card_fixture()
+        def switch_task():
+            panel.tree.selection_set("B")
+            panel.task_selected()
+            return "\n".join(ids)
+
+        panel.choose_ci_check_ids.side_effect = switch_task
+        with patch.object(panel, "start") as worker:
+            self.review_action("Копировать карточку CI…")
+        worker.assert_not_called()
+        self.window.clipboard_append.assert_not_called()
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        panel.choose_ci_check_ids.side_effect = None
+        source = Path(self.review_files["plan"])
+        original = source.read_bytes()
+        source.write_bytes(original + b"\n")
+        before = {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()}
+        self.review_action("Копировать карточку CI…")
+        self.assertIn("RECHECK", panel.status.get())
+        self.window.clipboard_append.assert_not_called()
+        self.assertEqual(before, {p.name: p.read_bytes() for p in fixture.evidence_dir.iterdir()})
+        source.write_bytes(original)
+        panel.refresh_plan()
+        self.drain()
+        self.review_action("Комплект подтверждений…")
+        buttons = {call.kwargs["text"]: call.kwargs.get("command") for call in self.widgets.Button.call_args_list}
+        buttons["Копировать карточку CI…"]()
+        self.assertTrue(self.view._busy)
+        panel.bind_project(None)
+        self.drain()
+        self.window.clipboard_clear.assert_not_called()
+        self.window.clipboard_append.assert_not_called()
+
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_received_review_completes_manual_result_cycle(self):
         from test_manual_review import received_response

@@ -90,6 +90,7 @@ class TaskObservation:
     repair_candidate: bool = False
     repair_assignment: str | None = None
     base_binding_candidate: bool = False
+    ci_required: bool = False
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -451,6 +452,7 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
             repair_source_candidate(task, row),
             task["assignment_id"] if repair_attempt_candidate(plan["project"], task, row) else None,
             base_binding_target(row["id"], tasks, rows) is not None,
+            requires_ci(task),
         ))
     return tuple(observations)
 
