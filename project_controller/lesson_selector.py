@@ -264,9 +264,12 @@ def suggest(binding: registry._Binding, repository: LocalGit, scope: LessonGitSc
         return _failure(revision, "registry_unconfirmed")
     conflict, capped = bool(counts["conflict_subjects"]), bool(evaluated["omitted_checks"])
     issue = "conflict_and_evidence_cap" if conflict and capped else "conflicting_subjects" if conflict else "evidence_cap" if capped else None
-    return {"status": "incomplete" if issue else "observed", "integrity": "confirmed", "issue": issue,
-            "revision": revision, "tree": tree, "project_sha256": header.digest,
-            "counts": {"entries": len(listing.names), **counts, **evaluated}, "suggestions": eligible}
+    result = {"status": "incomplete" if issue else "observed", "integrity": "confirmed", "issue": issue,
+              "revision": revision, "tree": tree, "project_sha256": header.digest,
+              "counts": {"entries": len(listing.names), **counts, **evaluated}, "suggestions": eligible}
+    if counts["candidates"] == _MAX_CARDS:
+        result["capacity_warning"] = {"scope": "suggest_cards", "status": "limit_reached", "limit": _MAX_CARDS}
+    return result
 
 
 def _output_size(report: dict, result: dict) -> int:
