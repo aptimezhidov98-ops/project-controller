@@ -25,7 +25,27 @@ if TYPE_CHECKING:
 _POLICY_LIMIT = 64 * 1024
 _BOUNDARY = ("Все суммы — условные единицы. Отдельная оценка ревью не включена. "
              "Разрешение на исполнение не оценено; ничего не резервируется и не запускается.")
+_PAIRED_BOUNDARY = ("Все суммы — условные оценки из конфигурации политики; реальные расходы не оценены. "
+                    "Независимость ревью не оценена. Доступность провайдера не оценена. "
+                    "Разрешение на исполнение не оценено; ничего не резервируется и не запускается.")
+_MANUAL_MODE = "Одна модель (ручной выбор)"
+_PAIRED_MODE = "Работа + независимое ревью (оценка)"
+_MANUAL_FIELDS = frozenset(("model", "effort", "journal_project", "journal_task", "journal_period"))
 _SCOPES = {"task": "Задача", "project": "Проект", "period": "Период"}
+_PAIRED_REASON = {
+    "Lowest configured cost for each role; the combined estimate fits all three reported balances.":
+        "Наименее затратные пары по политике; совместная оценка укладывается во все три заявленных остатка.",
+    "No declared available worker pair meets the minimum effort.":
+        "Нет заявленной доступной пары для работы с нужным уровнем.",
+    "No declared available review pair meets the minimum effort.":
+        "Нет заявленной доступной пары для ревью с нужным уровнем.",
+    "Reported spending is unknown; the remaining budget cannot be determined.":
+        "Указанный расход неизвестен; расчётный остаток не определён.",
+    "Reported spending is unknown for these scopes: ": "Указанный расход неизвестен для областей: ",
+    "Reported spending exceeds the total budget for these scopes: ": "Указанный расход превышает лимит областей: ",
+    "The combined configured estimate exceeds the remaining budget for: ":
+        "Совместная оценка превышает расчётный остаток для областей: ",
+}
 _POLICY_STATUS = {"within_policy": "Соответствует заявленной политике",
                   "outside_policy": "Не соответствует заявленной политике",
                   "insufficient_data": "Недостаточно данных"}
@@ -51,7 +71,9 @@ _LEDGER_REASON = {
     "three_observed_balances_cover_estimate": "Три наблюдённых остатка покрывают текущую оценку.",
 }
 _FIELDS = (
+    ("mode", "Режим оценки", _MANUAL_MODE, (_MANUAL_MODE, _PAIRED_MODE)),
     ("risk", "Тип задачи", "development", tuple(TASK_MINIMUM)),
+    ("review_minimum_effort", "Минимальный уровень ревью", "high", tuple(EFFORT_ORDER)),
     ("model", "Имя модели из политики", "", ()),
     ("effort", "Уровень рассуждения", "medium", tuple(EFFORT_ORDER)),
     ("spent", "Расход задачи (число или неизвестно)", "неизвестно", ()),
@@ -66,9 +88,10 @@ class ResourceRequest:
     project: Project
     policy_path: str
     task_type: str
-    choice: ManualChoice
+    choice: ManualChoice | None
     spent: int | None
     snapshot: SnapshotSelection | None
+    review_minimum_effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,18 +110,24 @@ def _spent(value: str) -> int | None:
 
 
 def observe_resources(request: ResourceRequest) -> ResourceObservation:
-    """Reuse the manual CLI's policy evaluation and existing single ledger snapshot."""
+    """Reuse the CLI's policy evaluation, with an optional ledger only for manual choice."""
     require_project_available(request.project)
     path = request.policy_path
     if not Path(path).is_absolute() or request.task_type not in TASK_MINIMUM:
         raise ValueError("Expected an explicit local policy and task type.")
     snapshot = request.snapshot
+    minimum = request.review_minimum_effort
+    if minimum is not None:
+        if not isinstance(minimum, str) or minimum not in EFFORT_ORDER or request.choice is not None or snapshot is not None:
+            raise ValueError("Invalid paired resource selection.")
+    elif not isinstance(request.choice, ManualChoice):
+        raise ValueError("Expected a manual model choice.")
     if snapshot is not None and (not Path(snapshot.directory).is_absolute()
                                  or not all(map(is_task_id, (snapshot.project, snapshot.task, snapshot.period)))):
         raise ValueError("Invalid selected ledger scope.")
     policy = decode_local_json(read_local_bytes(path, _POLICY_LIMIT), max_depth=32)
     checked = evaluate_policy(request.task_type, policy, spent=request.spent, all_budgets=True,
-                              check_pair=request.choice)
+                              check_pair=request.choice, review_minimum_effort=minimum)
     report = dict(checked.report)
     if snapshot is not None:
         report["reservation_snapshot"] = observe_snapshot(snapshot, checked)
@@ -113,11 +142,14 @@ def _amount(value: object) -> str:
 def _policy_text(report: dict[str, object]) -> str:
     status = _POLICY_STATUS[str(report["status"])]
     reason = str(report["reason"])
-    text = (f"Проверка политики · {status}\n"
+    return (f"Проверка политики · {status}\n"
             f"{report['model']} / {report['effort']} · минимум {report['minimum_effort']}\n"
             f"Оценка пары: {_amount(report['cost'])}\n"
-            f"{_POLICY_REASON.get(reason, reason)}\n\n"
-            "Лимиты и указанный расход (из политики и введённого значения)\n")
+            f"{_POLICY_REASON.get(reason, reason)}\n\n" + _budgets_text(report))
+
+
+def _budgets_text(report: dict[str, object]) -> str:
+    text = "Лимиты и указанный расход (из политики и введённого значения)\n"
     budgets = report["budgets"]
     if isinstance(budgets, dict):
         for key, label in _SCOPES.items():
@@ -126,6 +158,28 @@ def _policy_text(report: dict[str, object]) -> str:
                      f"Указанный расход: {_amount(scope['spent'])}; "
                      f"расчётный остаток {_amount(scope['remaining_budget'])}.\n")
     return text + f"Наименьший расчётный остаток: {_amount(report['effective_remaining_budget'])}.\n"
+
+
+def _paired_text(report: dict[str, object]) -> str:
+    suggested = report["status"] == "suggested"
+    status = "Совместная оценка укладывается в заявленные остатки" if suggested else "Требуется ручное решение"
+    text = (f"Работа и ревью · {status}\n"
+            f"Минимум работы: {report['worker_minimum_effort']}; "
+            f"запрошенный минимум ревью: {report['requested_review_minimum_effort']}; "
+            f"применённый минимум ревью: {report['review_minimum_effort']}.\n")
+    worker, reviewer = report["worker"], report["reviewer"]
+    if suggested and isinstance(worker, dict) and isinstance(reviewer, dict):
+        for label, pair in (("Работа", worker), ("Ревью", reviewer)):
+            text += f"{label}: {pair['model']} / {pair['effort']} · оценка {_amount(pair['estimated_cost'])}\n"
+    else:
+        text += "Пары не предложены.\n"
+    reason = str(report["reason"])
+    for original, translated in _PAIRED_REASON.items():
+        reason = reason.replace(original, translated)
+    for key, label in _SCOPES.items():
+        reason = reason.replace(key, label.lower())
+    return (text + f"Минимальная совместная оценка: {_amount(report['minimum_combined_estimated_cost'])}\n"
+            + reason + "\n\n" + _budgets_text(report))
 
 
 def _ledger_text(report: dict[str, object]) -> str:
@@ -141,8 +195,11 @@ def _ledger_text(report: dict[str, object]) -> str:
 
 
 def resource_text(value: ResourceObservation) -> str:
-    return (f"Снимок на {value.observed_at}; изменения не отслеживаются.\n\n"
-            + _policy_text(value.report) + "\n" + _ledger_text(value.report) + "\n\n" + _BOUNDARY)
+    header = f"Снимок на {value.observed_at}; изменения не отслеживаются.\n\n"
+    if value.request.review_minimum_effort is not None:
+        return (header + _paired_text(value.report) + "\nЖурнал не используется в этом режиме; "
+                "показаны только заявленные остатки.\n\n" + _PAIRED_BOUNDARY)
+    return header + _policy_text(value.report) + "\n" + _ledger_text(value.report) + "\n\n" + _BOUNDARY
 
 
 class ProjectResourcePanel:
@@ -161,7 +218,7 @@ class ProjectResourcePanel:
         self.fields = {key: tk.StringVar(value=default) for key, _, default, _ in _FIELDS}
         self.policy_label = tk.StringVar(value="Политика не выбрана")
         self.ledger_label = tk.StringVar(value="Журнал не выбран")
-        self.controls: list[tuple[ttk.Entry, bool]] = []
+        self.controls: dict[str, tuple[ttk.Entry, bool]] = {}
         self._build(tk, ttk, parent)
         for field in self.fields.values():
             field.trace_add("write", self._edited)
@@ -172,7 +229,8 @@ class ProjectResourcePanel:
         frame.rowconfigure(2, weight=1)
         ttk.Label(frame, text="Лимиты (оценка)", style="ProjectTitle.TLabel").grid(sticky="w")
         hint_button(tk, ttk, frame, self.root, "Лимиты (оценка)",
-                    "Условная оценка по локальной политике, введённому расходу и необязательному журналу. "
+                    "Условная оценка по локальной политике и указанному расходу: одна выбранная модель "
+                    "с необязательным журналом или работа вместе с ревью по заявленным остаткам. "
                     "Неизвестный расход не равен нулю. Реальные тарифы и разрешение на запуск не оцениваются.").grid(
             row=0, column=1, sticky="e")
         ttk.Label(frame, text="Это условные единицы, не деньги и не фактический остаток тарифа.",
@@ -214,7 +272,7 @@ class ProjectResourcePanel:
             else:
                 field = ttk.Entry(frame, textvariable=self.fields[key], width=1)
             field.grid(row=row + 1, column=0, sticky="ew")
-            self.controls.append((field, bool(values)))
+            self.controls[key] = (field, bool(values))
         row = 6 + 2 * len(_FIELDS)
         self.check_button = ttk.Button(frame, text="Проверить условные ресурсы", style="ProjectPrimary.TButton", command=self.check)
         self.check_button.grid(row=row, column=0, sticky="w", pady=8)
@@ -238,20 +296,29 @@ class ProjectResourcePanel:
         self.conditions_card.grid(row=0, column=0, sticky="ew", padx=4, pady=4)
         self.result_card.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
 
+    def _paired(self) -> bool:
+        return self.fields["mode"].get() == _PAIRED_MODE
+
     def refresh(self, ready: bool) -> None:
         self._ready = ready and self.project is not None
         enabled = self._ready and not self._picking
-        for control, readonly in self.controls:
-            control.configure(state=("readonly" if readonly else "normal") if enabled else "disabled")
-        for button, allowed in ((self.policy_button, enabled), (self.ledger_button, enabled),
-                                (self.clear_button, enabled and bool(self.ledger_path)),
+        paired = self._paired()
+        for key, (control, readonly) in self.controls.items():
+            allowed = enabled and (key not in _MANUAL_FIELDS if paired else key != "review_minimum_effort")
+            control.configure(state=("readonly" if readonly else "normal") if allowed else "disabled")
+        ledger_enabled = enabled and not paired
+        for button, allowed in ((self.policy_button, enabled), (self.ledger_button, ledger_enabled),
+                                (self.clear_button, ledger_enabled and bool(self.ledger_path)),
                                 (self.check_button, enabled and bool(self.policy_path))):
             button.configure(state="normal" if allowed else "disabled")
 
     def _render(self, message: str = "") -> None:
-        text = message or (resource_text(self.observation) if self.observation is not None else
-                           "Выберите локальную политику, пару модели и при желании существующий журнал. "
-                           "Снимок не создаётся автоматически.\n\n" + _BOUNDARY)
+        default = ("Выберите локальную политику, тип задачи и минимальный уровень ревью. "
+                   "Журнал не используется в этом режиме; учитываются только заявленные остатки. "
+                   "Снимок не создаётся автоматически.\n\n" + _PAIRED_BOUNDARY if self._paired() else
+                   "Выберите локальную политику, пару модели и при желании существующий журнал. "
+                   "Снимок не создаётся автоматически.\n\n" + _BOUNDARY)
+        text = message or (resource_text(self.observation) if self.observation is not None else default)
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
         self.details.insert("1.0", text)
@@ -286,7 +353,7 @@ class ProjectResourcePanel:
         return value if isinstance(value, str) else ""
 
     def _choose(self, policy: bool) -> None:
-        if not self._ready or self._picking:
+        if not self._ready or self._picking or (not policy and self._paired()):
             return
         generation = self._generation
         self._picking = True
@@ -309,13 +376,20 @@ class ProjectResourcePanel:
         self._edited()
 
     def clear_ledger(self) -> None:
-        if self._ready and not self._picking:
+        if self._ready and not self._picking and not self._paired():
             self.ledger_path = ""
             self.ledger_label.set("Журнал не выбран")
             self._edited()
 
     def _request(self, project: Project) -> ResourceRequest:
         values = {key: field.get().strip() for key, field in self.fields.items()}
+        if values["mode"] == _PAIRED_MODE:
+            minimum = values["review_minimum_effort"]
+            if minimum not in EFFORT_ORDER:
+                raise ValueError("Invalid review minimum effort.")
+            return ResourceRequest(project, self.policy_path, values["risk"], None, _spent(values["spent"]), None, minimum)
+        if values["mode"] != _MANUAL_MODE:
+            raise ValueError("Invalid resource mode.")
         snapshot = SnapshotSelection(self.ledger_path, values["journal_project"], values["journal_task"],
                                      values["journal_period"]) if self.ledger_path else None
         return ResourceRequest(project, self.policy_path, values["risk"], ManualChoice(values["model"], values["effort"]),
@@ -330,9 +404,11 @@ class ProjectResourcePanel:
         try:
             request = self._request(self.project)
         except ValueError:
-            self._render("Не удалось проверить ввод. Укажите модель, уровень и расход (число или «неизвестно»).")
+            self._render("Не удалось проверить ввод. Укажите минимальный уровень ревью и расход (число или «неизвестно»)."
+                         if self._paired() else "Не удалось проверить ввод. Укажите модель, уровень и расход (число или «неизвестно»).")
             return
-        self._render("Читаю текущую политику и выбранный журнал…")
+        self._render("Читаю текущую политику для совместной оценки…" if self._paired() else
+                     "Читаю текущую политику и выбранный журнал…")
         self.start(partial(observe_resources, request), partial(self._finished, generation),
                    failure=partial(self._failed, generation))
 
@@ -344,6 +420,7 @@ class ProjectResourcePanel:
 
     def _failed(self, generation: int, _message: str) -> None:
         if generation == self._generation:
-            self._render("Не удалось подтвердить локальную проверку. Проверьте политику, формат суммы "
+            self._render("Не удалось подтвердить локальную проверку. Проверьте политику и формат суммы.\n\n" + _PAIRED_BOUNDARY
+                         if self._paired() else "Не удалось подтвердить локальную проверку. Проверьте политику, формат суммы "
                          "и ID журнала.\n\n" + _BOUNDARY)
         self.changed()

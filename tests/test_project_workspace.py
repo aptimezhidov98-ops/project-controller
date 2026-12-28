@@ -206,6 +206,211 @@ class WorkspaceViewTests(unittest.TestCase):
             request = Reservation(project, task, "dec", "one", units, budgets)
             self.assertEqual(reserve_locally(str(directory), request)["status"], "reserved")
 
+    def select_paired_resource_fixture(self, *, ledger=True):
+        panel, policy, directory, check = self.select_resource_fixture(estimate=25, ledger=ledger)
+        document = json.loads(policy.read_bytes())
+        document.update(project_budget={"budget": 70, "spent": 5}, period_budget={"budget": 70, "spent": 10})
+        document["models"] += [
+            {"model": "worker-low", "effort": "low", "available": True, "cost": 20},
+            {"model": "review-high", "effort": "high", "available": True, "cost": 30},
+        ]
+        policy.write_bytes(raw(document))
+        self.assertEqual(panel.fields["mode"].get() if "mode" in panel.fields else None, "Одна модель (ручной выбор)")
+        self.assertEqual(panel.fields["review_minimum_effort"].get(), "high")
+        panel.controls["review_minimum_effort"][0].configure.assert_called_with(state="disabled")
+        panel.fields["risk"].set("routine")
+        panel.fields["mode"].set("Работа + независимое ревью (оценка)")
+        return panel, policy, directory, check
+
+    def assert_paired_resource_cli(self, panel, policy, *, task="routine", spent="0", review="high"):
+        code, out, err = run_cli("recommend", task, "--policy", policy, "--all-budgets", "--spent", spent,
+                                 "--review-minimum-effort", review)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIsNotNone(panel.observation)
+        actual = panel.observation.report
+        self.assertEqual(actual, json.loads(out))
+        self.assertEqual(actual["mode"], "work_and_review")
+        self.assertIsNone(panel.observation.request.choice)
+        self.assertIsNone(panel.observation.request.snapshot)
+        self.assertEqual(panel.observation.request.review_minimum_effort, review)
+        self.assertNotIn("reservation_snapshot", actual)
+        for field in ("execution_authorization", "independent_review", "provider_availability"):
+            self.assertEqual(actual[field], "not_evaluated")
+        return actual
+
+    def test_resource_panel_paired_balance_parity_and_selected_ledger_not_read(self):
+        panel, policy, directory, check = self.select_paired_resource_fixture()
+        self.seed_resource_journal(directory, beta=True)
+        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        policy_before = policy.read_bytes()
+        for key in ("model", "effort", "journal_project", "journal_task", "journal_period"):
+            panel.controls[key][0].configure.assert_called_with(state="disabled")
+        for key in ("mode", "risk", "review_minimum_effort"):
+            panel.controls[key][0].configure.assert_called_with(state="readonly")
+        panel.controls["spent"][0].configure.assert_called_with(state="normal")
+        for button in (panel.ledger_button, panel.clear_button):
+            button.configure.assert_called_with(state="disabled")
+        panel.pick_ledger = Mock(return_value=str(self.root / "another-journal"))
+        self.review_action("Выбрать существующий журнал…")
+        self.review_action("Отсоединить журнал")
+        panel.pick_ledger.assert_not_called()
+        self.assertEqual(panel.ledger_path, str(directory))
+        # The retained manual selection must not participate in paired advice.
+        with patch("project_controller.project_resources.observe_snapshot") as ledger_read:
+            check()
+            self.drain()
+        ledger_read.assert_not_called()
+        report = self.assert_paired_resource_cli(panel, policy)
+        self.assertEqual(report["status"], "suggested")
+        self.assertEqual((report["worker"], report["reviewer"], report["minimum_combined_estimated_cost"]),
+                         ({"model": "worker-low", "effort": "low", "estimated_cost": 20},
+                          {"model": "review-high", "effort": "high", "estimated_cost": 30}, 50))
+        for phrase in ("Работа: worker-low / low", "Ревью: review-high / high", "оценка 20", "оценка 30",
+                       "Минимум работы: low", "запрошенный минимум ревью: high", "применённый минимум ревью: high",
+                       "Минимальная совместная оценка: 50", "Задача: лимит 70; Указанный расход: 0; расчётный остаток 70",
+                       "Проект: лимит 70; Указанный расход: 5; расчётный остаток 65",
+                       "Период: лимит 70; Указанный расход: 10; расчётный остаток 60",
+                       "Журнал не используется в этом режиме", "Независимость ревью не оценена",
+                       "Доступность провайдера не оценена", "Разрешение на исполнение не оценено"):
+            self.assertIn(phrase, panel.details.content)
+        self.assertNotIn("Новый условный резерв", panel.details.content)
+        self.assertNotIn("Отдельная оценка ревью не включена", panel.details.content)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
+        self.assertEqual(policy.read_bytes(), policy_before)
+        self.assertEqual(self.store.conversations(self.view.project.id).items, ())
+        self.window.clipboard_append.assert_not_called()
+        # Manual mode restores the selected model, effort and the same journal.
+        panel.fields["mode"].set("Одна модель (ручной выбор)")
+        self.assertIsNone(panel.observation)
+        self.assertEqual((panel.fields["model"].get(), panel.fields["effort"].get()), ("chosen", "medium"))
+        self.assertEqual((panel.fields["journal_project"].get(), panel.fields["journal_task"].get(),
+                          panel.fields["journal_period"].get()), ("beta", "B", "dec"))
+        panel.fields["risk"].set("development")
+        panel.controls["review_minimum_effort"][0].configure.assert_called_with(state="disabled")
+        panel.controls["effort"][0].configure.assert_called_with(state="readonly")
+        for key in ("model", "journal_project", "journal_task", "journal_period"):
+            panel.controls[key][0].configure.assert_called_with(state="normal")
+        for button in (panel.ledger_button, panel.clear_button):
+            button.configure.assert_called_with(state="normal")
+        check()
+        self.drain()
+        code, out, err = run_cli("recommend", "development", "--policy", policy, "--all-budgets", "--spent", "0",
+                                 "--check-pair", "chosen", "medium", "--reservation-snapshot", directory, "beta", "B", "dec")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertIsNone(panel.observation.request.review_minimum_effort)
+        self.assertIn("Отдельная оценка ревью не включена", panel.details.content)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
+
+    def test_resource_panel_paired_insufficiency_unknown_and_missing_reviewer_no_partial(self):
+        panel, policy, directory, check = self.select_paired_resource_fixture(ledger=False)
+        document = json.loads(policy.read_bytes())
+        document["period_budget"]["spent"] = 30
+        policy.write_bytes(raw(document))
+        # Each proposed role fits the period balance of 40 alone, but not together.
+        check()
+        self.drain()
+        report = self.assert_paired_resource_cli(panel, policy)
+        self.assertEqual((report["status"], report["worker"], report["reviewer"], report["minimum_combined_estimated_cost"]),
+                         ("manual", None, None, 50))
+        self.assertIn("расчётный остаток 40", panel.details.content)
+        self.assertIn("Минимальная совместная оценка: 50", panel.details.content)
+        self.assertIn("Пары не предложены", panel.details.content)
+        self.assertNotIn("worker-low", panel.details.content)
+        self.assertNotIn("review-high", panel.details.content)
+        document["period_budget"]["spent"] = 10
+        policy.write_bytes(raw(document))
+        panel.fields["spent"].set("unknown")
+        check()
+        self.drain()
+        report = self.assert_paired_resource_cli(panel, policy, spent="unknown")
+        self.assertEqual((report["status"], report["worker"], report["reviewer"], report["minimum_combined_estimated_cost"]),
+                         ("manual", None, None, 50))
+        self.assertIn("Указанный расход: неизвестно", panel.details.content)
+        self.assertIn("Пары не предложены", panel.details.content)
+        self.assertNotIn("worker-low", panel.details.content)
+        self.assertNotIn("review-high", panel.details.content)
+        document["models"] = [item for item in document["models"] if item["effort"] != "high"]
+        policy.write_bytes(raw(document))
+        panel.fields["spent"].set("0")
+        check()
+        self.drain()
+        report = self.assert_paired_resource_cli(panel, policy)
+        self.assertEqual((report["status"], report["worker"], report["reviewer"], report["minimum_combined_estimated_cost"]),
+                         ("manual", None, None, None))
+        self.assertIn("Минимальная совместная оценка: неизвестно", panel.details.content)
+        self.assertIn("Пары не предложены", panel.details.content)
+        self.assertNotIn("worker-low", panel.details.content)
+        self.assertFalse(directory.exists())
+
+    def test_resource_panel_paired_review_floor_uses_risk_not_manual_fields(self):
+        panel, policy, _, check = self.select_paired_resource_fixture(ledger=False)
+        panel.fields["model"].set("")
+        panel.fields["risk"].set("high-risk")
+        panel.fields["review_minimum_effort"].set("low")
+        check()
+        self.drain()
+        report = self.assert_paired_resource_cli(panel, policy, task="high-risk", review="low")
+        self.assertEqual((report["worker_minimum_effort"], report["requested_review_minimum_effort"],
+                          report["review_minimum_effort"], report["minimum_combined_estimated_cost"]), ("high", "low", "high", 60))
+        self.assertEqual(report["worker"], report["reviewer"])
+        self.assertEqual(report["status"], "suggested")
+        for phrase in ("Минимум работы: high", "запрошенный минимум ревью: low", "применённый минимум ревью: high",
+                       "Работа: review-high / high", "Ревью: review-high / high", "Минимальная совместная оценка: 60",
+                       "Независимость ревью не оценена"):
+            self.assertIn(phrase, panel.details.content)
+
+    def test_resource_panel_paired_input_edit_mode_change_and_project_switch_discard_late_results(self):
+        panel, _, _, check = self.select_paired_resource_fixture(ledger=False)
+        check()
+        self.drain()
+        self.assertIsNotNone(panel.observation)
+        panel.fields["review_minimum_effort"].set("medium")
+        self.assertIsNone(panel.observation)
+        check()
+        self.assertTrue(self.view._busy)
+        panel.fields["review_minimum_effort"].set("low")
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertNotIn("worker-low", panel.details.content)
+        check()
+        self.assertTrue(self.view._busy)
+        panel.fields["mode"].set("Одна модель (ручной выбор)")
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertNotIn("worker-low", panel.details.content)
+        self.add(self.second)
+        self.assertEqual(panel.fields["mode"].get(), "Одна модель (ручной выбор)")
+        self.assertEqual(panel.fields["review_minimum_effort"].get(), "high")
+        self.assertEqual((panel.policy_path, panel.ledger_path), ("", ""))
+        panel, _, _, check = self.select_paired_resource_fixture(ledger=False)
+        check()
+        self.assertTrue(self.view._busy)
+        panel.bind_project(next(p for p in self.store.projects().items if p.path == str(self.second)))
+        self.drain()
+        self.assertIsNone(panel.observation)
+        self.assertEqual(panel.fields["mode"].get(), "Одна модель (ручной выбор)")
+        self.assertEqual(panel.fields["review_minimum_effort"].get(), "high")
+        self.assertNotIn("worker-low", panel.details.content)
+
+    def test_resource_request_paired_manual_and_snapshot_modes_are_exclusive(self):
+        from project_controller.project_resources import (
+            ResourceRequest,
+            observe_resources,
+        )
+        from project_controller.recommendation import ManualChoice
+        from project_controller.reservation_snapshot import SnapshotSelection
+
+        _, policy, directory, _ = self.select_resource_fixture(ledger=False)
+        choice = ManualChoice("chosen", "medium")
+        snapshot = SnapshotSelection(str(directory), "beta", "B", "dec")
+        for manual, ledger, minimum in ((choice, None, "high"), (None, snapshot, "high"), (None, None, None)):
+            with self.subTest(manual=manual, ledger=ledger, minimum=minimum):
+                request = ResourceRequest(self.view.project, str(policy), "routine", manual, 0, ledger, minimum)
+                with patch("project_controller.project_resources.read_local_bytes") as read, self.assertRaises(ValueError):
+                    observe_resources(request)
+                read.assert_not_called()
+        self.assertFalse(directory.exists())
+
     def test_resource_panel_matches_cli_and_keeps_confirmed_shortfall_separate(self):
         panel, policy, directory, check = self.select_resource_fixture()
         self.seed_resource_journal(directory)
