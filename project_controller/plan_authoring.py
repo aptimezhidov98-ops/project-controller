@@ -8,7 +8,10 @@ from dataclasses import dataclass, replace
 from .ci_admission import ci_policy_digest
 from .github import GitHubError, is_literal_branch_ref, validate_repository
 from .project_plan_view import PlanObservation, PlanViewError, read_observed_plan
+from .quality_manifest import CHANGE_SET_MODE
 from .task_plan import (
+    MANUAL_CRITERIA_REVIEW,
+    MANUAL_REPAIR_LIMIT,
     MAX_BYTES,
     MAX_ENTRIES,
     MAX_TASKS,
@@ -119,6 +122,27 @@ def declare_ci_requirements(task: TaskDefinition, repository: str, branch: str,
     amended = replace(task, inputs=task.inputs + (
         ("ci_repository", repository), ("ci_branch", branch), ("ci_policy", policy),
     ))
+    validate_definition(amended)
+    return amended
+
+
+def configure_manual_review_options(task: TaskDefinition, repair_limit: int | None, all_criteria: bool) -> TaskDefinition:
+    """Edit only declared options for a new definition, not an existing result or history."""
+    validate_definition(task)
+    if repair_limit is not None and (type(repair_limit) is not int or not 0 <= repair_limit <= 8):
+        raise PlanViewError("Лимит ручных исправлений: не задан или целое число от 0 до 8.")
+    if type(all_criteria) is not bool:
+        raise PlanViewError("Выберите режим ручного ревью критериев.")
+    inputs = dict(task.inputs)
+    if all_criteria and inputs.get("quality_mode") != CHANGE_SET_MODE:
+        raise PlanViewError("Обязательные отметки всех критериев требуют режима многофайловой проверки Python.")
+    for key, value in ((MANUAL_REPAIR_LIMIT, None if repair_limit is None else str(repair_limit)),
+                       (MANUAL_CRITERIA_REVIEW, "all" if all_criteria else None)):
+        if value is None:
+            inputs.pop(key, None)
+        else:
+            inputs[key] = value
+    amended = replace(task, inputs=tuple(inputs.items()))
     validate_definition(amended)
     return amended
 

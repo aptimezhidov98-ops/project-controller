@@ -110,6 +110,68 @@ class PlanAuthoringTests(unittest.TestCase):
         self.assertEqual(self.a.inputs, ())
         self.assertFalse(self.target.exists())
 
+    def test_manual_review_options_exact_limits_and_reserved_keys_preserve_definitions(self):
+        from project_controller.plan_authoring import configure_manual_review_options
+        from project_controller.task_plan import repair_budget
+
+        open_task = replace(self.a, inputs=(("quality_mode", "python_regular_change_set_v1"),
+                                            ("declared", "version=one\ncontinued"), ("unknown", None)))
+        zero = configure_manual_review_options(open_task, 0, True)
+        self.assertEqual(zero, replace(open_task, inputs=open_task.inputs + (
+            ("manual_repair_limit_v1", "0"), ("manual_criteria_review_v1", "all"))))
+        eight = configure_manual_review_options(zero, 8, True)
+        self.assertEqual(eight.inputs, open_task.inputs + (("manual_repair_limit_v1", "8"), ("manual_criteria_review_v1", "all")))
+        self.assertEqual(configure_manual_review_options(eight, None, False), open_task)
+        self.assertEqual(configure_manual_review_options(open_task, None, False), open_task)
+        interleaved = replace(open_task, inputs=(("manual_repair_limit_v1", "1"), open_task.inputs[0],
+                                                 ("manual_criteria_review_v1", "all"), *open_task.inputs[1:]))
+        self.assertEqual(configure_manual_review_options(interleaved, 8, True).inputs,
+                         (("manual_repair_limit_v1", "8"), open_task.inputs[0], ("manual_criteria_review_v1", "all"), *open_task.inputs[1:]))
+        self.assertEqual(configure_manual_review_options(interleaved, None, False), open_task)
+        self.assertEqual(open_task.inputs, (("quality_mode", "python_regular_change_set_v1"),
+                                            ("declared", "version=one\ncontinued"), ("unknown", None)))
+        for amended, limit in ((zero, 0), (eight, 8)):
+            document = json.loads(serialize_plan(replace(self.draft, tasks=(amended, self.b))))
+            inspect_plan(document)
+            self.assertEqual(document["tasks"][0], amended.document())
+            self.assertEqual(repair_budget(document["tasks"][0]), {"limit": limit, "used": 0, "remaining": limit,
+                             "scope": "selected_plan_lineage_only", "global_attempts": "not_evaluated"})
+        ordinary = configure_manual_review_options(self.a, 0, False)
+        self.assertEqual(ordinary.inputs, (("manual_repair_limit_v1", "0"),))
+        inspect_plan(json.loads(serialize_plan(replace(self.draft, tasks=(ordinary, self.b)))))
+        self.assertFalse(self.target.exists())
+
+    def test_manual_review_options_refuse_invalid_values_quality_prerequisite_and_full_inputs(self):
+        from project_controller.plan_authoring import configure_manual_review_options
+        from project_controller.task_plan import MAX_ENTRIES
+
+        regular = replace(self.a, inputs=(("quality_mode", "python_regular_change_set_v1"),))
+        for limit in (-1, 9, True, 1.0, "1"):
+            with self.subTest(limit=limit), self.assertRaises(PlanViewError):
+                configure_manual_review_options(regular, limit, False)
+        for all_criteria in (None, "all", 1):
+            with self.subTest(all_criteria=all_criteria), self.assertRaises(PlanViewError):
+                configure_manual_review_options(regular, None, all_criteria)
+        for task in (self.a, replace(self.a, inputs=(("quality_mode", "legacy"),)), replace(regular, criteria=()),
+                     replace(regular, inputs=regular.inputs + regular.inputs)):
+            with self.subTest(task=task), self.assertRaises(PlanViewError):
+                configure_manual_review_options(task, 1, True)
+        full = replace(regular, inputs=regular.inputs + tuple((f"v{i}", "known") for i in range(MAX_ENTRIES - 1)))
+        self.assertEqual(configure_manual_review_options(full, None, False), full)
+        with self.assertRaises(PlanViewError):
+            configure_manual_review_options(full, 0, False)
+        room = replace(full, inputs=full.inputs[:-1])
+        with self.assertRaises(PlanViewError):
+            configure_manual_review_options(room, 0, True)
+        limited = configure_manual_review_options(room, 0, False)
+        self.assertEqual(len(limited.inputs), MAX_ENTRIES)
+        self.assertEqual(configure_manual_review_options(limited, 8, False).inputs,
+                         room.inputs + (("manual_repair_limit_v1", "8"),))
+        self.assertEqual(configure_manual_review_options(limited, None, True).inputs,
+                         room.inputs + (("manual_criteria_review_v1", "all"),))
+        self.assertEqual(full.inputs[-1], (f"v{MAX_ENTRIES - 2}", "known"))
+        self.assertFalse(self.target.exists())
+
     def test_invalid_definitions_rejected_before_temp_or_target_write(self):
         cases = (
             replace(self.draft, tasks=()), replace(self.draft, logical_project='не ASCII'),

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from .plan_authoring import (
     PlanDraft,
     TaskDefinition,
+    configure_manual_review_options,
     declare_ci_requirements,
     serialize_plan,
     validate_definition,
@@ -22,7 +23,7 @@ from .project_quality_authoring import (
     quality_authoring_text,
     validate_quality_authoring_target,
 )
-from .task_plan import MAX_TASKS
+from .task_plan import MANUAL_CRITERIA_REVIEW, MANUAL_REPAIR_LIMIT, MAX_TASKS
 from .workspace_presentation import hint_button, scroll_surface
 from .workspace_store import Project
 
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
     import tkinter
 
 _UNKNOWN = " — неизвестно"
+_MANUAL_LIMIT_UNSET = "Не задан"
+_CRITERIA_DEFAULT = "Обычное ревью"
+_CRITERIA_ALL = "Требовать отметки всех критериев"
 _FormContext = tuple[int, str, tuple[TaskDefinition, ...], TaskDefinition]
 _COPY = ("Копия для нового планирования: прежние назначения, результаты и ревью не переносятся. "
          "Исходный файл остаётся неизменным. Неизменённые многострочные записи сохраняются "
@@ -81,6 +85,17 @@ def _inputs(field: tkinter.Text, original: tuple[tuple[str, str | None], ...]) -
         else:
             raise PlanViewError("Входные данные: удалите пустые строки.")
     return tuple(values)
+
+
+def _current_manual_review_options(task: TaskDefinition) -> tuple[int | None, bool]:
+    validate_definition(task)
+    inputs = dict(task.inputs)
+    limit = inputs.get(MANUAL_REPAIR_LIMIT)
+    if MANUAL_REPAIR_LIMIT in inputs and (not isinstance(limit, str) or len(limit) != 1 or limit not in "012345678"):
+        raise PlanViewError("Исправьте или удалите некорректный manual_repair_limit_v1 в поле входных данных.")
+    if MANUAL_CRITERIA_REVIEW in inputs and inputs[MANUAL_CRITERIA_REVIEW] != "all":
+        raise PlanViewError("Исправьте или удалите некорректный manual_criteria_review_v1 в поле входных данных.")
+    return int(limit) if isinstance(limit, str) else None, inputs.get(MANUAL_CRITERIA_REVIEW) == "all"
 
 
 def _field_label(tk, ttk, parent, label: str, explanation: str, row: int) -> None:
@@ -263,6 +278,9 @@ class PlanEditor:
         self.quality_apply = ttk.Button(main, text="Применить требования качества", command=self.apply_quality_authoring)
         self.quality_apply.grid(row=19, column=0, sticky="w", pady=(2, 6))
         ci_details = self._build_ci_fields(tk, ttk, main)
+        self.manual_options = ttk.Button(main, text="Настроить ручное ревью и лимит исправлений…",
+                                         command=self.edit_manual_review_options)
+        self.manual_options.grid(row=31, column=0, sticky="w", pady=(6, 2))
         main.bind("<Configure>", lambda event: self._wrap(event.width, details, ci_details), add="+")
         self.fields = (self.goal, self.criteria, self.scope, self.constraints, self.inputs, self.role_box, self.dependencies)
 
@@ -369,6 +387,7 @@ class PlanEditor:
         self.ci_prepare.configure(state="normal" if ready and self.current is not None else "disabled")
         self.ci_apply.configure(state="normal" if ready and self.ci_preview is not None else "disabled")
         self.ci_cancel.configure(state="normal" if ready and self.current is not None else "disabled")
+        self.manual_options.configure(state="normal" if ready and self.current is not None else "disabled")
 
     def _commit_or_message(self) -> bool:
         try:
@@ -591,6 +610,88 @@ class PlanEditor:
             return
         self._clear_ci_preview()
         self.status.set("Настройка CI отменена. Введённые поля остаются в редакторе; черновик не изменён.")
+        self._states()
+
+    def choose_manual_review_options(self, repair_limit: int | None, all_criteria: bool) -> tuple[int | None, bool] | None:
+        from tkinter import StringVar, simpledialog, ttk
+
+        class OptionsDialog(simpledialog.Dialog):
+            def body(self, master):
+                master.columnconfigure(0, weight=1)
+                ttk.Label(master, text="Предел новых ручных исправлений одной цепочки").grid(row=0, column=0, sticky="w")
+                self.limit = StringVar(master=master, value=_MANUAL_LIMIT_UNSET if repair_limit is None else str(repair_limit))
+                limit_box = ttk.Combobox(master, textvariable=self.limit, state="readonly",
+                                         values=(_MANUAL_LIMIT_UNSET, *map(str, range(9))))
+                limit_box.grid(row=1, column=0, sticky="ew", pady=(2, 4))
+                ttk.Label(master, text="Не задан — прежний режим без этого входа. 0 — запрет новых ручных исправлений; "
+                          "1–8 — предел новых объявлений, без первого назначения. Это не глобальный счётчик запусков или расходов.",
+                          justify="left", wraplength=430).grid(row=2, column=0, sticky="ew", pady=(0, 8))
+                ttk.Label(master, text="Ручное подтверждение критериев").grid(row=3, column=0, sticky="w")
+                self.criteria_mode = StringVar(master=master, value=_CRITERIA_ALL if all_criteria else _CRITERIA_DEFAULT)
+                ttk.Combobox(master, textvariable=self.criteria_mode, state="readonly",
+                             values=(_CRITERIA_DEFAULT, _CRITERIA_ALL)).grid(row=4, column=0, sticky="ew", pady=(2, 4))
+                ttk.Label(master, text="Обязательные отметки всех критериев доступны для многофайловой проверки Python. "
+                          "Это отдельные заявления проверяющего, а не машинно подтверждённое выполнение требований. "
+                          "Обязательные проверки и ручная приёмка остаются необходимыми.",
+                          justify="left", wraplength=430).grid(row=5, column=0, sticky="ew")
+                return limit_box
+
+            def buttonbox(self):
+                box = ttk.Frame(self)
+                ttk.Button(box, text="Применить в черновике", command=self.ok).pack(side="left", padx=4)
+                ttk.Button(box, text="Отмена", command=self.cancel).pack(side="left", padx=4)
+                self.bind("<Escape>", self.cancel)
+                box.pack(pady=5)
+
+            def apply(self):
+                limit = self.limit.get()
+                self.result = (None if limit == _MANUAL_LIMIT_UNSET else int(limit), self.criteria_mode.get() == _CRITERIA_ALL)
+
+        try:
+            dialog = OptionsDialog(self.window, title="Ручное ревью и лимит исправлений")
+        finally:
+            if not self._closed:
+                self.window.grab_set()
+        result = dialog.result
+        return (result[0], result[1]) if isinstance(result, tuple) and len(result) == 2 else None
+
+    def _manual_options_failed(self, message: str) -> None:
+        if not self._closed:
+            self.status.set("RECHECK: " + message + " Черновик не изменён настройкой.")
+
+    def edit_manual_review_options(self) -> None:
+        if self.saving or self.quality_busy or self._closed:
+            return
+        context = self._form_context()
+        if context is None:
+            self._manual_options_failed("Выбор или поля задачи не подтверждены.")
+            return
+        try:
+            choice = self.choose_manual_review_options(*_current_manual_review_options(context[-1]))
+        except PlanViewError as error:
+            self._manual_options_failed(str(error))
+            return
+        except Exception:  # noqa: BLE001 - picker failure never changes the definition.
+            self._manual_options_failed("Не удалось открыть настройку.")
+            return
+        if context != self._form_context():
+            self._manual_options_failed("Выбор или поля задачи изменились. Откройте настройки заново.")
+            return
+        if choice is None:
+            self.status.set("Настройка отменена. Черновик не изменён.")
+            return
+        task = self._selected()
+        if task is None:
+            return
+        try:
+            amended = configure_manual_review_options(context[-1], *choice)
+        except PlanViewError as error:
+            self._manual_options_failed(str(error))
+            return
+        self._apply_definition(task, amended)
+        self._clear_quality_preview()
+        self._clear_ci_preview()
+        self.status.set("Настройки применены только в черновике. Файл ещё не записан.")
         self._states()
 
     def choose_path(self) -> str:
