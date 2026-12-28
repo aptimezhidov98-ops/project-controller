@@ -52,6 +52,14 @@ def _index(document, *, checkpoint):
     return indexed
 
 
+def index_resume_snapshot(document, *, checkpoint: bool) -> dict:
+    """Validate one supplied side of a resume comparison without inventing the other."""
+    indexed = _index(document, checkpoint=checkpoint)
+    if checkpoint:
+        dependency_order(indexed)
+    return indexed
+
+
 def _conflicting_observations(observed):
     heads_by_target = defaultdict(set)
     evidence_by_run = defaultdict(set)
