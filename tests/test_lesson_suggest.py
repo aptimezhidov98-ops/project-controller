@@ -47,6 +47,12 @@ class LessonSuggestTests(unittest.TestCase):
                 path.chmod(0o600)
         return card
 
+    def clone_pending(self, original, card_id):
+        card = self.clone_reviewed(original, card_id)
+        # Construct a never-reviewed synthetic candidate in the temporary fixture.
+        (self.f.state / f"lesson-{card_id}.review.json").unlink()
+        return card
+
     def flags(self, revision=None, *, topic=None, path=None, include=False):
         flags = self.f.flags("suggest", "--revision", revision or self.revision)
         if topic is not None:
@@ -177,6 +183,120 @@ class LessonSuggestTests(unittest.TestCase):
         for i in range(257):
             (self.f.state / f"unrelated-{i:03}.txt").write_bytes(b"not a lesson")
         self.assertEqual(self.report(code=4)["suggestions"], [])
+
+    def test_capacity_warning_only_at_exact_confirmed_card_limit_even_without_matches(self):
+        original = self.reviewed("a-reviewed")
+        retired = self.clone_reviewed(original, "retired-card")
+        self.f.call("retire", *self.c.pinned(retired), "--reason", "Superseded.", "--confirm-retire")
+        for i in range(60):
+            self.clone_pending(original, f"pending-{i:02}")
+        # One original fixture candidate + one reviewed + one retired + 60 pending.
+        below = self.report(topic="no-match")
+        self.assertEqual((below["status"], below["integrity"], below["issue"], below["suggestions"]),
+                         ("observed", "confirmed", None, []))
+        self.assertEqual(tuple(below["counts"][key] for key in ("candidates", "reviewed", "retired", "pending", "matched")),
+                         (63, 1, 1, 61, 0))
+        self.assertNotIn("capacity_warning", below)
+        at = {**original, "id": "at-limit", "subject": "at-limit"}
+        added = self.f.call("add", *self.f.add_flags(at))
+        self.assertNotIn("capacity_warning", added)
+        with self.subTest(candidates=64):
+            result = self.report(topic="no-match")
+            self.assertEqual((result["status"], result["integrity"], result["issue"], result["suggestions"]),
+                             ("observed", "confirmed", None, []))
+            self.assertEqual(tuple(result["counts"][key] for key in ("candidates", "reviewed", "retired", "pending", "matched")),
+                             (64, 1, 1, 62, 0))
+            self.assertEqual(result.get("capacity_warning"), {"scope": "suggest_cards", "status": "limit_reached", "limit": 64})
+            fresh = self.f.process(self.flags(topic="no-match"))
+            self.assertEqual((fresh.returncode, fresh.stderr), (0, b""))
+            self.assertEqual(json.loads(fresh.stdout), result)
+        # This is not a storage/write cap: a 65th candidate can still be added,
+        # inspected individually, and not selected by the bounded suggest command.
+        over = {**original, "id": "over-limit", "subject": "over-limit"}
+        added = self.f.call("add", *self.f.add_flags(over))
+        self.assertEqual(added["status"], "candidate")
+        self.assertNotIn("capacity_warning", added)
+        status = self.f.call("status", *self.c.pinned(over))
+        self.assertEqual(status["status"], "candidate")
+        self.assertNotIn("capacity_warning", status)
+        shown = self.f.call("show", "--id", over["id"])
+        self.assertEqual(shown["card"], over)
+        self.assertNotIn("capacity_warning", shown)
+        before = {p.name: p.read_bytes() for p in self.f.state.iterdir()}
+        failed = self.report(topic="no-match", code=4)
+        self.assertEqual((failed["status"], failed["integrity"], failed["issue"], failed["counts"], failed["suggestions"]),
+                         ("unconfirmed", "unconfirmed", "candidate_cap", None, []))
+        self.assertNotIn("capacity_warning", failed)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.f.state.iterdir()})
+
+    def test_exact_capacity_warning_coexists_with_conflict_and_evidence_cap_and_output_bounds(self):
+        text = {"condition": "c" * 240, "action": "a" * 240, "exception": "e" * 120, "invalidate_on": "i" * 240}
+        original = self.reviewed("a-first", **text)
+        conflict = self.clone_reviewed(original, "b-conflict", subject=original["subject"])
+        for i in range(13):
+            self.clone_reviewed(original, f"case-{i:02}")
+        self.clone_reviewed(original, "unicode-case", topic="unicode", condition="я" * 240, action="😀" * 240,
+                            exception="у" * 120, invalidate_on="ы" * 240)
+        for i in range(47):
+            self.clone_pending(original, f"pending-{i:02}")
+        warning = {"scope": "suggest_cards", "status": "limit_reached", "limit": 64}
+        result = self.report(code=4)
+        self.assertEqual((result["status"], result["integrity"], result["issue"]), ("incomplete", "confirmed", "conflict_and_evidence_cap"))
+        self.assertEqual(tuple(result["counts"][key] for key in ("candidates", "conflict_subjects", "conflict_claims", "checked", "omitted_checks")),
+                         (64, 1, 2, 12, 2))
+        self.assertEqual(self.ids(result), ["case-00", "case-01", "case-02"])
+        self.assertTrue(all("text" not in item for item in result["suggestions"]))
+        with self.subTest(issue="conflict_and_evidence_cap"):
+            self.assertEqual(result.get("capacity_warning"), warning)
+        shown = self.report(topic="local-io", include=True, code=4)
+        self.assertEqual(self.ids(shown), ["case-00"])
+        self.assertEqual(shown["suggestions"][0]["text"], text)
+        self.assertEqual(shown["counts"]["omitted_suggestions"], 11)
+        self.assertLessEqual(sum(len(value) for item in shown["suggestions"] for value in item["text"].values()), 1500)
+        with self.subTest(issue="text_limit"):
+            self.assertEqual(shown.get("capacity_warning"), warning)
+        bounded = self.report(topic="unicode", include=True, code=4)
+        self.assertEqual(bounded["issue"], "conflicting_subjects")
+        self.assertEqual((bounded["counts"]["eligible"], bounded["counts"]["omitted_suggestions"], bounded["suggestions"]), (1, 1, []))
+        with self.subTest(issue="conflict_only_with_byte_limit"):
+            self.assertEqual(bounded.get("capacity_warning"), warning)
+        self.f.call("retire", *self.c.pinned(conflict), "--reason", "Superseded.", "--confirm-retire")
+        capped = self.report(code=4)
+        self.assertEqual((capped["issue"], capped["counts"]["candidates"], capped["counts"]["conflict_subjects"]),
+                         ("evidence_cap", 64, 0))
+        self.assertEqual(self.ids(capped), ["a-first", "case-00", "case-01"])
+        with self.subTest(issue="evidence_cap_only"):
+            self.assertEqual(capped.get("capacity_warning"), warning)
+
+    def test_exact_card_count_with_invalid_member_or_changed_listing_never_warns(self):
+        original = self.reviewed("a-first")
+        for i in range(62):
+            self.clone_pending(original, f"pending-{i:02}")
+        confirmed = self.report()
+        self.assertEqual((confirmed["counts"]["candidates"], self.ids(confirmed)), (64, ["a-first"]))
+        member = self.f.state / "lesson-a-first.review.json"
+        prior = member.read_bytes()
+        member.write_bytes(b"not a review")
+        try:
+            failed = self.report(code=4)
+            self.assertEqual((failed["status"], failed["integrity"], failed["counts"], failed["suggestions"]),
+                             ("unconfirmed", "unconfirmed", None, []))
+            self.assertNotIn("capacity_warning", failed)
+        finally:
+            member.write_bytes(prior)
+        confirm = lesson_selector._confirm_scan
+        ordinary = self.f.state / "new-note.txt"
+
+        def changed(*args):
+            ordinary.write_bytes(b"ordinary new note while reading")
+            return confirm(*args)
+
+        with patch.object(lesson_selector, "_confirm_scan", side_effect=changed) as traced:
+            failed = self.report(code=4)
+        traced.assert_called_once()
+        self.assertEqual((failed["issue"], failed["integrity"], failed["counts"], failed["suggestions"]),
+                         ("registry_changed", "unconfirmed", None, []))
+        self.assertNotIn("capacity_warning", failed)
 
     def test_orphan_corrupt_pending_and_unconfirmed_evidence_never_return_partial_suggestions(self):
         a = self.reviewed("a-good")
