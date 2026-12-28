@@ -16,7 +16,7 @@ def _epoch(value):
     return type(value) is int and 0 <= value <= _MAX_EPOCH
 
 
-def _epoch_argument(text):
+def parse_activity_time(text: str) -> int:
     if not text.isascii() or not text.isdecimal():
         raise ValueError("Expected unsigned decimal seconds.")
     digits = text.lstrip("0") or "0"
@@ -91,7 +91,7 @@ def activity_command(argv):
     parser = _ActivityParser(prog="project_controller activity", allow_abbrev=False,
                              description="Report observed local task activity without running any task.")
     parser.add_argument("--file", metavar="SNAPSHOT", required=True, action="append")
-    parser.add_argument("--as-of", metavar="UNIX_SECONDS", type=_epoch_argument,
+    parser.add_argument("--as-of", metavar="UNIX_SECONDS", type=parse_activity_time,
                         required=True, action="append")
     try:
         args = parser.parse_args(argv)

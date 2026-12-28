@@ -13,7 +13,7 @@ from .dispatch import inspect_dispatch
 from .history_lock import history_lock
 from .json_input import decode_local_json
 from .local_file import is_windows_reserved, read_local_bytes, validate_local_path
-from .task_plan import inspect_plan, is_task_id, read_snapshot
+from .task_plan import inspect_plan, is_input_revision, is_task_id, read_snapshot
 
 _PHASES = ("unknown", "sent", "accepted", "result_received")
 _MAX_BYTES = 256 * 1024
@@ -93,7 +93,7 @@ def _check_lock_path(directory):
                 raise ValueError("Invalid journal lock path.")
 
 
-def _read_journal(path, *, allow_missing=False):
+def _read_journal(path, *, allow_missing=False, expected_sha256=None):
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -104,8 +104,16 @@ def _read_journal(path, *, allow_missing=False):
         raise ValueError("Expected a regular journal file with a single link.")
     if os.name == "nt" and os.path.normcase(str(path.resolve(strict=True))) != os.path.normcase(str(path)):
         raise ValueError("Expected the canonical Windows journal file name.")
-    raw = read_local_bytes(str(path), _MAX_BYTES)
+    raw = read_local_bytes(str(path), _MAX_BYTES, expected_sha256=expected_sha256)
     return _inspect_journal(decode_local_json(raw, max_depth=_MAX_DEPTH))
+
+
+def read_journal_observation(path: str, *, expected_sha256: str) -> dict:
+    """One read-only pinned observation of an existing simulation, never a lock or advance."""
+    if not is_input_revision(expected_sha256):
+        raise ValueError("Invalid journal pin.")
+    report, _ = _read_journal(_journal_path(path), expected_sha256=expected_sha256)
+    return report
 
 
 def _write_journal(path, data):

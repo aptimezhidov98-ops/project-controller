@@ -38,6 +38,7 @@ from .recommendation import (
     evaluate_policy,
     recommend,
 )
+from .recovery_view import recovery_view_command
 from .reservation_snapshot import SnapshotSelection, observe_snapshot
 from .resume import resume_command
 from .summary import summarize_runs
@@ -334,6 +335,7 @@ _LOCAL_COMMANDS = {
     "plan": plan_command,
     "quality": quality_command,
     "recommend": recommend_command,
+    "recovery-view": recovery_view_command,
     "resume": resume_command,
     "symbol-source": symbol_source_command,
 }
