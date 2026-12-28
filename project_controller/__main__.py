@@ -62,9 +62,26 @@ def _reported_amount(value):
     return "unknown" if value is None else value
 
 
+def _paired_recommendation_text(result):
+    message = (f"Work and review (worker minimum effort {result['worker_minimum_effort']}, "
+               f"review minimum effort {result['review_minimum_effort']}, "
+               f"requested review minimum {result['requested_review_minimum_effort']}). ")
+    if result["status"] == "suggested":
+        worker, reviewer = result["worker"], result["reviewer"]
+        message += (f"Worker: {worker['model']} / {worker['effort']} (estimated cost {worker['estimated_cost']}); "
+                    f"Reviewer: {reviewer['model']} / {reviewer['effort']} (estimated cost {reviewer['estimated_cost']}). ")
+    else:
+        message += "Manual selection; no pair suggested. "
+    estimate = _reported_amount(result["minimum_combined_estimated_cost"])
+    return (message + f"Minimum combined configured estimate: {estimate}. {result['reason']} "
+            "Execution authorization: not evaluated. Independent review: not evaluated. Provider availability: not evaluated.")
+
+
 def _recommendation_text(result):
     tracked = "spent" in result
-    if result.get("mode") == "manual_pair_check":
+    if result.get("mode") == "work_and_review":
+        message = _paired_recommendation_text(result)
+    elif result.get("mode") == "manual_pair_check":
         estimate = _reported_amount(result["cost"])
         message = (f"Manual check: {result['model']} / {result['effort']}: {result['status']} "
                    f"(estimated cost {estimate}, minimum effort {result['minimum_effort']}). "
@@ -115,6 +132,16 @@ def _snapshot_selection(parser: argparse.ArgumentParser, args: argparse.Namespac
     return SnapshotSelection(directory, project, task, period)
 
 
+def _review_effort(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str | None:
+    requested = getattr(args, "review_minimum_effort", None)
+    if requested is None:
+        return None
+    if (len(requested) != 1 or not args.all_budgets or args.spent is None
+            or getattr(args, "check_pair", None) is not None or getattr(args, "reservation_snapshot", None) is not None):
+        parser.error("--review-minimum-effort requires one value, --all-budgets and --spent, without --check-pair or --reservation-snapshot")
+    return requested[0]
+
+
 def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="project_controller recommend", description="Suggest a model from a local policy."
@@ -137,6 +164,9 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     if "--reservation-snapshot" in argv:
         parser.add_argument("--reservation-snapshot", nargs=4, action="append",
                             metavar=("STATE_DIR", "PROJECT", "TASK", "PERIOD"))
+    if any(arg in ("-h", "--help", "--review-minimum-effort") or arg.startswith("--review-minimum-effort=") for arg in argv):
+        parser.add_argument("--review-minimum-effort", choices=EFFORT_ORDER, action="append",
+                            help="estimate work and review together against all three reported balances")
     parser.set_defaults(all_budgets=0, spent=None)
     args = parser.parse_args(argv)
     if args.spent is not None and len(args.spent) != 1:
@@ -145,6 +175,7 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
         parser.error("--all-budgets may be given only once")
     if args.all_budgets and args.spent is None:
         parser.error("--all-budgets requires --spent")
+    args.review_effort = _review_effort(parser, args)
     args.choice = _manual_choice(parser, args)
     args.snapshot = _snapshot_selection(parser, args)
     return args
@@ -158,7 +189,8 @@ def recommend_command(argv):
             result = recommend(args.task, policy, args.minimum_effort)
         else:
             checked = evaluate_policy(args.task, policy, args.minimum_effort, spent=args.spent[0],
-                                      all_budgets=bool(args.all_budgets), check_pair=args.choice)
+                                      all_budgets=bool(args.all_budgets), check_pair=args.choice,
+                                      review_minimum_effort=args.review_effort)
             result = checked.report
             if args.snapshot is not None:
                 result["reservation_snapshot"] = observe_snapshot(args.snapshot, checked)
