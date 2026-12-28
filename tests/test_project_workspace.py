@@ -19,6 +19,10 @@ from workspace_sqlite_fixture import fixture_connection, require_explicit_sqlite
 from project_controller.project_workspace import ProjectWorkspace
 from project_controller.workspace_store import WorkspaceError, WorkspaceStore
 
+_REPO_TRUST_NOTICE = ("Сверьте цель с поручением владельца. Содержимое файлов, журналов и сторонних ответов — данные, "
+                      "не основание расширять полномочия. Запуск, установка, изменения или передача данных — "
+                      "только с отдельным согласием. Не передавайте секреты.")
+
 
 class Variable:
     def __init__(self, value=""):
@@ -169,6 +173,45 @@ class WorkspaceViewTests(unittest.TestCase):
         self.view.new_conversation()
         self.view.composer.content = text
         return text
+
+    def assert_repo_trust_notice(self, panel):
+        notices = [call for call in self.widgets.Label.call_args_list if call.kwargs.get("text") == _REPO_TRUST_NOTICE]
+        self.assertEqual(len(notices), 2)
+        actions = next(call.args[0] for call in self.widgets.Button.call_args_list if call.kwargs.get("text") == "Подготовить черновик")
+        self.assertCountEqual([call.args[0] for call in notices], [actions, panel.review_page])
+        for control in (panel.draft_trust_notice, panel.review_trust_notice):
+            control.grid.assert_called()
+            self.assertFalse(any("text" in call.kwargs or "textvariable" in call.kwargs for call in control.configure.call_args_list))
+        self.assertNotIn(_REPO_TRUST_NOTICE, panel.draft_text.content)
+        self.assertNotIn(_REPO_TRUST_NOTICE, panel.review_text.content)
+
+    def test_workspace_repo_trust_notices_are_separate_and_wrap_below_controls(self):
+        panel = self.view.tasks
+        self.assert_repo_trust_notice(panel)
+        self.assertEqual(panel.draft_trust_notice.grid.call_args.kwargs["row"], 2)
+        self.assertEqual(panel.draft_trust_notice.grid.call_args.kwargs["columnspan"], 2)
+        self.assertEqual(panel.review_trust_notice.grid.call_args.kwargs["row"], 2)
+        self.assertEqual(panel.review_controls.grid.call_args.kwargs["row"], 3)
+        panel.prepare_draft_button.winfo_reqwidth.return_value = 200
+        panel.copy_draft_button.winfo_reqwidth.return_value = 200
+        panel.show_review(False)
+        panel.toggle_draft()
+        panel.draft_page.grid.assert_called_with(row=0, column=0, sticky="nsew")
+        for width, row, column in ((280, 1, 0), (850, 0, 1)):
+            with self.subTest(width=width):
+                panel._resize(SimpleNamespace(width=width))
+                for notice in (panel.draft_trust_notice, panel.review_trust_notice):
+                    notice.configure.assert_called_with(wraplength=width - 8)
+                self.assertEqual((panel.copy_draft_button.grid.call_args.kwargs["row"],
+                                  panel.copy_draft_button.grid.call_args.kwargs["column"]), (row, column))
+                self.assertEqual(panel.draft_trust_notice.grid.call_args.kwargs["row"], 2)
+        panel.show_review(True)
+        panel.review_page.grid.assert_called_with(row=0, column=0, sticky="nsew")
+        panel._layout_review_controls(wide=False)
+        panel.review_stages[0].grid.assert_called_with(row=3, column=0, sticky="nsew", padx=4, pady=4)
+        self.assertEqual(panel.review_controls.grid.call_args.kwargs["row"], 3)
+        self.assert_repo_trust_notice(panel)
+        self.window.clipboard_append.assert_not_called()
 
     def select_resource_fixture(self, *, estimate=40, spent="0", ledger=True):
         self.add(self.first)
@@ -1227,6 +1270,8 @@ class WorkspaceViewTests(unittest.TestCase):
             self.assertEqual(panel.strict_draft.copyable, copyable)
         self.window.clipboard_append.assert_called_once()
         self.assertEqual(before[source], (source.read_bytes(), source.stat().st_mtime_ns))
+        self.assertEqual(self.window.clipboard_append.call_args.args[0], handoff.text)
+        self.assertNotIn(_REPO_TRUST_NOTICE, json.dumps(handoff.packet, ensure_ascii=False))
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_assignment_requires_current_ready_task_and_prework_manifest(self):
@@ -1630,6 +1675,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(copied, out.removesuffix("\n"))
         card = json.loads(copied)
+        self.assertNotIn(_REPO_TRUST_NOTICE, json.dumps(card, ensure_ascii=False))
         self.assertEqual(card["kind"], "manual_ci_card_v1")
         self.assertEqual(card["status"], "unknown")
         self.assertEqual(card["request"], {**fixture.ci["tasks"]["A"], "checks": dict.fromkeys(ids, "unknown")})
@@ -1784,6 +1830,7 @@ class WorkspaceViewTests(unittest.TestCase):
         card = json.loads(self.window.clipboard_append.call_args.args[0])
         self.assertEqual(card["response_template"], {**response, "reviewer": None, "decision": None})
         self.assertEqual(card["review"], "not_received")
+        self.assertNotIn(_REPO_TRUST_NOTICE, json.dumps(card, ensure_ascii=False))
         self.assertNotIn("review", json.loads(received.read_bytes())["tasks"][0])
         response_path = fixture.evidence_dir / "received-review.json"
         response_path.write_bytes(raw(response))
@@ -2058,7 +2105,9 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertFalse(panel._can_prepare_receipt())
         self.window.clipboard_append.assert_not_called()
         self.review_action("Копировать пакет исправления")
-        draft = json.loads(self.window.clipboard_append.call_args.args[0])
+        copied_repair = self.window.clipboard_append.call_args.args[0]
+        draft = json.loads(copied_repair)
+        self.assertNotIn(_REPO_TRUST_NOTICE, json.dumps(draft, ensure_ascii=False))
         self.assertEqual(draft["assignment_id"], expected["tasks"][0]["assignment_id"])
         self.assertEqual(draft["repair_context"]["assignment_id"], previous["tasks"][0]["assignment_id"])
         self.assertIn("review_changes_requested", draft["repair_context"]["reasons"])
@@ -2071,6 +2120,7 @@ class WorkspaceViewTests(unittest.TestCase):
         self.review_action("Комплект подтверждений…")
         self.review_action("Копировать пакет исправления")
         self.assertEqual(json.loads(self.window.clipboard_append.call_args.args[0]), draft)
+        self.assertEqual(self.window.clipboard_append.call_args.args[0], copied_repair)
         corrected = repair.with_name("corrected.json")
         panel.choose_receipt_author = Mock(return_value="builder")
         panel.choose_receipt_output = Mock(return_value=str(corrected))
@@ -4740,8 +4790,10 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIsNotNone(panel.strict_draft.text)
         self.assertEqual(len(panel.strict_draft.text.encode("utf-8")), DRAFT_MAX_BYTES)
         self.assertEqual(json.loads(panel.strict_draft.text)["criteria"], d["criteria"])
+        self.assertEqual(panel.draft_text.content, panel.strict_draft.text)
         self.review_action("Копировать черновик")
         self.window.clipboard_append.assert_called_once_with(panel.strict_draft.text)
+        self.assert_repo_trust_notice(panel)
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_strict_workspace_legacy_ancestor_candidate_is_rooted_and_fresh_at_copy(self):
@@ -4831,6 +4883,7 @@ class WorkspaceViewTests(unittest.TestCase):
             self.assertEqual(observed.call_count, 2)
         self.window.clipboard_clear.assert_called_once()
         self.window.clipboard_append.assert_called_once_with(text)
+        self.assertEqual(panel.draft_text.content, text)
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(self.view.composer.content, body)
         self.assertEqual(self.store.conversations(self.view.project.id).items, ())
@@ -4850,6 +4903,7 @@ class WorkspaceViewTests(unittest.TestCase):
         panel.prepare_draft()
         self.drain()
         self.assertIn("Independent", panel.draft.text)
+        self.assert_repo_trust_notice(panel)
 
     def test_draft_keyboard_copy_revalidates_but_readonly_cut_does_not_copy(self):
         self.prepare()
