@@ -4,7 +4,7 @@ from .admission import ReviewedChecks, read_reviewed_checks
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
 from .quality_manifest import CHANGE_SET_MODE
-from .task_plan import inspect_plan, read_snapshot
+from .task_plan import inspect_plan, read_snapshot, repair_budget
 
 
 def empty_result_view() -> dict[str, object]:
@@ -21,6 +21,9 @@ def result_view(checks: ReviewedChecks, task_id: str, revision: str, plan_pin: s
     if (looks_sensitive(task_id) or task_id not in checks.tasks or checks.rows[task_id]["input_revision"] != revision
             or checks.tasks[task_id]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
         return view, 4
+    budget = repair_budget(checks.tasks[task_id])
+    if budget is not None:
+        view["repair_budget"] = budget
     member = checks.member(task_id, prework=False)
     view.update(task=task_id, input_revision=revision, reason=member.quality[1])
     if checks.ci_document_issue is not None:

@@ -12,12 +12,15 @@ MAX_BYTES = 256 * 1024
 MAX_DEPTH = 64
 MAX_TASKS = 128
 MAX_ENTRIES = 32
+MANUAL_REPAIR_LIMIT = "manual_repair_limit_v1"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TREE = re.compile(r"[0-9a-f]{40}")
 _DEFINITION = {"id", "goal", "criteria", "role", "inputs", "depends_on", "scope", "constraints"}
 _PINS = {"input_revision", "assignment_id", "artifact_sha256", "tree"}
 _DECISIONS = ("reviewed", "accepted", "changes_requested")
+_REPAIR_FIELDS = {"from_assignment_id", "from_definition_revision", "from_input_revision",
+                  "from_artifact_sha256", "from_tree", "next_assignment_id"}
 
 
 class _OptionalIssueFields(TypedDict, total=False):
@@ -107,8 +110,58 @@ def _validate_pins(row):
              and _matches(_SHA256, row["artifact_sha256"]) and _matches(_TREE, row["tree"]))
 
 
-def _validate_task(task):
-    _shape(task, _DEFINITION, {"assignment_id", "result", "review"})
+def repair_assignment_id(project: str, task_id: str, assignment: str, revision: str, artifact: str, tree: str) -> str:
+    fields = ["manual-repair-assignment-v1", project, task_id, assignment, revision, artifact, tree]
+    encoded = json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return "repair-" + hashlib.sha256(encoded).hexdigest()[:56]
+
+
+def _repair_limit(inputs: dict) -> int | None:
+    if MANUAL_REPAIR_LIMIT not in inputs:
+        return None
+    value = inputs[MANUAL_REPAIR_LIMIT]
+    _require(isinstance(value, str) and len(value) == 1 and value in "012345678")
+    return int(value)
+
+
+def repair_budget(task: dict) -> dict[str, object] | None:
+    """Facts of an inspected selected lineage, not a global execution counter."""
+    limit = _repair_limit(task["inputs"])
+    if limit is None:
+        return None
+    used = len(task.get("repair_history", []))
+    return {"limit": limit, "used": used, "remaining": limit - used,
+            "scope": "selected_plan_lineage_only", "global_attempts": "not_evaluated"}
+
+
+def _validate_repair_history(project, task):
+    limit = _repair_limit(task["inputs"])
+    if "repair_history" not in task:
+        return
+    history = task["repair_history"]
+    _require(limit is not None and isinstance(history, list) and 1 <= len(history) <= limit
+             and "assignment_id" in task and "result" in task)
+    seen: set[str] = set()
+    previous = None
+    for entry in history:
+        _shape(entry, _REPAIR_FIELDS)
+        origin, successor = entry["from_assignment_id"], entry["next_assignment_id"]
+        _require(is_task_id(origin) and is_task_id(successor) and is_input_revision(entry["from_definition_revision"])
+                 and is_input_revision(entry["from_input_revision"]) and is_input_revision(entry["from_artifact_sha256"])
+                 and is_tree_sha(entry["from_tree"]))
+        if previous is None:
+            seen.add(origin)
+        else:
+            _require(origin == previous)
+        _require(successor not in seen and successor == repair_assignment_id(project, task["id"], origin,
+                 entry["from_input_revision"], entry["from_artifact_sha256"], entry["from_tree"]))
+        seen.add(successor)
+        previous = successor
+    _require(previous == task["assignment_id"])
+
+
+def _validate_task(project, task):
+    _shape(task, _DEFINITION, {"assignment_id", "result", "review", "repair_history"})
     _require(is_task_id(task["id"]) and is_task_id(task["role"]) and _text(task["goal"]))
     _require(_list(task["criteria"], _text, minimum=1)
              and _list(task["scope"], _text) and _list(task["constraints"], _text))
@@ -131,6 +184,7 @@ def _validate_task(task):
         _shape(review, _PINS | {"reviewer", "decision"})
         _validate_pins(review)
         _require(is_task_id(review["reviewer"]) and review["decision"] in _DECISIONS)
+    _validate_repair_history(project, task)
 
 
 def dependency_order(tasks: dict[str, dict]) -> list[str]:
@@ -173,6 +227,7 @@ def _inspect_task(project, task, tasks, inspected: dict[str, PlanRow]) -> PlanRo
         fields = {key: task[key] for key in _DEFINITION}
         fields["depends_on"] = {key: inspected[key]["definition_revision"] for key in dependencies}
         fields["assignment_id"] = task.get("assignment_id")
+        fields.update({"repair_history": task.get("repair_history", [])} if MANUAL_REPAIR_LIMIT in task["inputs"] else {})
         definition = _revision(["plan-definition-v1", project, fields])
 
     inputs = None
@@ -212,7 +267,7 @@ def inspect_plan(value):
              and len(value["tasks"]) <= MAX_TASKS)
     tasks = {}
     for task in value["tasks"]:
-        _validate_task(task)
+        _validate_task(value["project"], task)
         if task["id"] in tasks:
             raise PlanError("Plan contains duplicate task IDs.")
         tasks[task["id"]] = task
