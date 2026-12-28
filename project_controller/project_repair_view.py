@@ -26,11 +26,13 @@ from .project_review_view import (
     ReviewBundle,
     describe_admission,
     observe_review,
+    repair_budget_exhausted,
+    repair_budget_lines,
     result_observation_lines,
 )
 from .project_strict_draft import render_manual_payload
 from .source_paths import permitted_manifest_path
-from .task_plan import is_input_revision
+from .task_plan import is_input_revision, is_task_id, is_tree_sha
 
 
 @dataclass(frozen=True)
@@ -168,9 +170,42 @@ def selected_repair_handoff(bundle: ReviewBundle, task_id: str) -> RepairHandoff
     return RepairHandoff(bundle, task_id, text)
 
 
+def repair_limit_exhausted(report: dict[str, object]) -> bool:
+    manual = _manual_fields(report)
+    checkpoint = report.get("repair_checkpoint")
+    return (manual.get("status") == "blocked" and manual.get("reason") == "repair_limit_exhausted"
+            and repair_budget_exhausted(report) and isinstance(checkpoint, dict)
+            and is_input_revision(checkpoint.get("source_plan_sha256"))
+            and checkpoint["source_plan_sha256"] == manual.get("source_pin")
+            and all(is_task_id(checkpoint.get(key)) and not looks_sensitive(checkpoint[key]) for key in ("task", "assignment_id")))
+
+
+def _checkpoint_lines(report: dict[str, object], *, detailed: bool) -> list[str]:
+    checkpoint = report["repair_checkpoint"]
+    assert isinstance(checkpoint, dict)
+    lines = ["Точка продолжения для решения владельца (существующий результат, не новое задание):",
+             "  SHA-256 исходного плана: " + checkpoint["source_plan_sha256"],
+             f"  Задача: {checkpoint['task']}; назначение: {checkpoint['assignment_id']}"]
+    if detailed:
+        for key, title, valid in (("definition_revision", "Ревизия определения", is_input_revision),
+                                  ("input_revision", "Ревизия входа", is_input_revision),
+                                  ("artifact_sha256", "Агрегат результата", is_input_revision),
+                                  ("tree", "Дерево результата", is_tree_sha),
+                                  ("base_commit", "Исходный коммит", is_tree_sha),
+                                  ("result_commit", "Коммит результата", is_tree_sha),
+                                  ("policy_sha256", "Политика", is_input_revision)):
+            value = checkpoint.get(key)
+            if valid(value):
+                lines.append(f"  {title}: {value}")
+    return lines
+
+
 def repair_preview_text(preview: RepairPreview, *, detailed: bool = False) -> str:
     manual = _manual_fields(preview.report)
-    if preview.confirmation is None:
+    exhausted = repair_limit_exhausted(preview.report)
+    if exhausted:
+        lines = ["Лимит ручных исправлений исчерпан; новая попытка не объявлена, файл не создан."]
+    elif preview.confirmation is None:
         lines = ["Попытка исправления не подтверждена; файл не создан.",
                  "Нужны точный прежний результат, подтверждённый отказ и актуальные условия подготовки."]
     else:
@@ -184,9 +219,16 @@ def repair_preview_text(preview: RepairPreview, *, detailed: bool = False) -> st
     previous = preview.report.get("previous_result")
     if isinstance(previous, dict):
         lines.extend(result_observation_lines(previous, detailed=detailed))
+    elif exhausted:
+        lines.extend(repair_budget_lines(preview.report))
     preparation = preview.report.get("preparation")
     if isinstance(preparation, dict):
         lines.extend(describe_admission(preparation))
-    lines.append("Для повторной проверки CI той же версии обновите её подтверждения, не объявляя исправление. "
-                 "Для исправления нужен новый результат с другим деревом; запуск не выполняется.")
+    if exhausted:
+        lines.extend(_checkpoint_lines(preview.report, detailed=detailed))
+        lines.append("Сохраните точку продолжения и закреплённый план для решения владельца. "
+                     "Повторная сверка CI той же версии не объявляет новую попытку.")
+    else:
+        lines.append("Для повторной проверки CI той же версии обновите её подтверждения, не объявляя исправление. "
+                     "Для исправления нужен новый результат с другим деревом; запуск не выполняется.")
     return "\n".join(lines)

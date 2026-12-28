@@ -167,11 +167,20 @@ def confirm_selected_review(preview: ReviewReceiptPreview, *, attested_source: b
         raise
 
 
+def criteria_review_incomplete(report: dict[str, object]) -> bool:
+    manual = _manual_fields(report)
+    return manual.get("status") == "incomplete" and manual.get("reason") == "criteria_review_incomplete"
+
+
 def review_receipt_text(preview: ReviewReceiptPreview, *, detailed: bool = False) -> str:
     manual, report = _manual_fields(preview.report), preview.report
     if preview.confirmation is None:
-        lines = ["Заключение не подтверждено; файл не создан.",
-                 "Нужны полученное заключение, точный текущий результат и совпадающие отпечатки."]
+        if criteria_review_incomplete(report):
+            lines = ["Неполное заключение: для reviewed все критерии должны быть отмечены met.",
+                     "Дополните ответ к тому же текущему результату. Заключение не записано, файл не создан."]
+        else:
+            lines = ["Заключение не подтверждено; файл не создан.",
+                     "Нужны полученное заключение, точный текущий результат и совпадающие отпечатки."]
     else:
         decision = "Проверено (reviewed)" if manual.get("decision") == "reviewed" else "Требуются исправления (changes_requested)"
         lines = ["Предпросмотр записи полученного ревью · задача " + preview.task_id,

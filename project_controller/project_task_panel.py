@@ -52,6 +52,7 @@ from .project_repair_view import (
     RepairPreview,
     confirm_selected_repair,
     preview_selected_repair,
+    repair_limit_exhausted,
     repair_preview_text,
     repair_status,
     selected_repair_handoff,
@@ -69,6 +70,7 @@ from .project_review_receipt import (
     ReviewedPlanOutcome,
     ReviewReceiptPreview,
     confirm_selected_review,
+    criteria_review_incomplete,
     preview_selected_review,
     review_receipt_status,
     review_receipt_text,
@@ -85,6 +87,7 @@ from .project_review_view import (
     confirm_selected_acceptance,
     observe_review,
     preview_selected_acceptance,
+    repair_budget_exhausted,
     review_text,
 )
 from .project_strict_draft import StrictDraftObservation, prepare_strict_observed_draft
@@ -1166,8 +1169,11 @@ class ProjectTaskPanel:
 
     def _can_prepare_repair(self, *, resume: bool = False) -> bool:
         bundle, task = self.review_bundle, self._selected()
+        preview = self.repair_preview
+        exhausted = (preview is not None and preview.code == 4 and preview.confirmation is None
+                     and repair_limit_exhausted(preview.report))
         return (self._ready and not self._acceptance_dialog_open and bundle is not None and task is not None
-                and self._same_review(self._generation, bundle, task.id)
+                and self._same_review(self._generation, bundle, task.id) and (resume or not exhausted)
                 and (task.repair_assignment is not None if resume else task.repair_candidate))
 
     def choose_repair_output(self, bundle: ReviewBundle) -> str:
@@ -1219,8 +1225,11 @@ class ProjectTaskPanel:
         if self._same_review(token, preview.bundle, preview.task_id):
             self._repair_preview = preview
             self._repair_generation = token
-            self.status.set("Предпросмотр исправления готов; файл ещё не записан." if preview.confirmation else
-                            "RECHECK: Попытка исправления не подтверждена.")
+            if repair_limit_exhausted(preview.report):
+                self.status.set("STOP: Лимит ручных исправлений исчерпан. Точка продолжения показана.")
+            else:
+                self.status.set("Предпросмотр исправления готов; файл ещё не записан." if preview.confirmation else
+                                "RECHECK: Попытка исправления не подтверждена.")
             self._render()
             self.review_text.see("end")
         self.changed()
@@ -1318,6 +1327,11 @@ class ProjectTaskPanel:
             preview = self.repair_preview
             if preview is not None:
                 return "\n\n" + repair_preview_text(preview, detailed=self._review_detailed)
+            value = self.result_observation
+            if (value is not None and value.result is not None and self._same_review(self._generation, value.bundle, value.task_id)
+                    and repair_budget_exhausted(value.result)):
+                return ("\n\nПо выбранной цепочке нет остатка для нового объявления. "
+                        "Сверьте причину остановки и точку продолжения без записи.")
             return ("\n\nПри подтверждённом отказе можно подготовить новую попытку исправления. "
                     "Для повторного CI той же версии обновите подтверждения без новой попытки.")
         return ""
@@ -1411,8 +1425,11 @@ class ProjectTaskPanel:
         if self._same_review(token, preview.bundle, preview.task_id):
             self._review_receipt_preview = preview
             self._review_receipt_generation = token
-            self.status.set("Предпросмотр ревью готов; файл ещё не записан." if preview.confirmation else
-                            "RECHECK: Полученное заключение не подтверждено.")
+            if criteria_review_incomplete(preview.report):
+                self.status.set("RECHECK: Неполное заключение по критериям. Дополните ответ; файл не записан.")
+            else:
+                self.status.set("Предпросмотр ревью готов; файл ещё не записан." if preview.confirmation else
+                                "RECHECK: Полученное заключение не подтверждено.")
             self._render()
             self.review_text.see("end")
         self.changed()

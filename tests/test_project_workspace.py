@@ -1565,6 +1565,107 @@ class WorkspaceViewTests(unittest.TestCase):
         self.window.clipboard_append.assert_not_called()
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_exhausted_repair_shows_checkpoint_and_disables_current_new_attempt(self):
+        def configure(fixture):
+            fixture.a["inputs"]["manual_repair_limit_v1"] = "0"
+            fixture.bind(verdict="failure")
+            fixture.a["review"]["decision"] = "changes_requested"
+
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:2], configure=configure)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("Использовано 0 из 0; осталось 0", panel.review_text.content)
+        self.assertNotIn("Исправьте указанные строки", panel.review_text.content)
+        self.assertNotIn("можно подготовить новую попытку", panel.review_text.content)
+        # Only the actual core preview can establish the exhausted checkpoint.
+        self.assertTrue(panel._can_prepare_repair())
+        output = fixture.evidence_dir / "repair.json"
+        panel.choose_repair_output = Mock(return_value=str(output))
+        panel.confirm_repair_choice = Mock(return_value=True)
+        self.review_action("Подготовить исправление…")
+        preview = panel.repair_preview
+        self.assertEqual(preview.code, 4)
+        self.assertIsNone(preview.confirmation)
+        self.assertEqual(preview.report["manual_repair"]["reason"], "repair_limit_exhausted")
+        self.assertIn("Лимит ручных исправлений исчерпан", panel.status.get())
+        self.assertIn("Точка продолжения", panel.review_text.content)
+        checkpoint = preview.report["repair_checkpoint"]
+        self.assertIn(checkpoint["source_plan_sha256"], panel.review_text.content)
+        self.assertIn(checkpoint["assignment_id"], panel.review_text.content)
+        self.assertFalse(panel._can_prepare_repair())
+        self.assertEqual(panel.repair_prepare.configure.call_args.kwargs["state"], "disabled")
+        self.review_action("Показать точные отпечатки")
+        self.assertIn(checkpoint["artifact_sha256"], panel.review_text.content)
+        self.assertIn(checkpoint["tree"], panel.review_text.content)
+        panel.choose_repair_output.reset_mock()
+        self.review_action("Подготовить исправление…")
+        self.review_action("Записать и открыть попытку исправления")
+        panel.choose_repair_output.assert_not_called()
+        panel.confirm_repair_choice.assert_not_called()
+        self.assertFalse(output.exists())
+        self.window.clipboard_append.assert_not_called()
+        # A new selection no longer carries the observed stop as current evidence.
+        panel.tree.selection_set("B")
+        panel.task_selected()
+        self.assertIsNone(panel.repair_preview)
+        self.assertNotIn("Точка продолжения", panel.review_text.content)
+        panel.tree.selection_set("A")
+        panel.task_selected()
+        self.assertTrue(panel._can_prepare_repair())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_criteria_receipt_shows_incomplete_marks_then_declared_counts(self):
+        def configure(fixture):
+            fixture.a.pop("review")
+            fixture.a["inputs"]["manual_criteria_review_v1"] = "all"
+            fixture.a["criteria"] = ["First criterion", "Second criterion", "Third criterion"]
+            fixture.bind(verdict="success")
+            fixture.a.pop("review")
+
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True, configure=configure)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        self.assertIn("Актуальное заключение не получено", panel.review_text.content)
+        self.review_action("Копировать карточку проверки")
+        card = json.loads(self.window.clipboard_append.call_args.args[0])
+        response = card["response_template"]
+        response.update(reviewer="reviewer", decision="reviewed")
+        for mark, status in zip(response["criteria_checks"], ("met", "not_met", "unknown")):
+            mark.update(status=status, evidence_note=None if status == "unknown" else "PRIVATE-proof")
+        response_path = fixture.evidence_dir / "response.json"
+        response_path.write_bytes(raw(response))
+        self.review_files["review-response"] = str(response_path)
+        output = fixture.evidence_dir / "reviewed.json"
+        panel.choose_review_receipt_output = Mock(return_value=str(output))
+        panel.confirm_review_receipt_choice = Mock(return_value=True)
+        self.review_action("Подготовить запись ревью…")
+        preview = panel.review_receipt_preview
+        self.assertEqual(preview.code, 4)
+        self.assertEqual(preview.report["manual_review"]["reason"], "criteria_review_incomplete")
+        self.assertIsNone(preview.confirmation)
+        text = panel.review_text.content
+        self.assertIn("Неполное заключение", panel.status.get())
+        self.assertIn("выполнено 1, не выполнено 1, неизвестно 1", text)
+        self.assertIn("Критерий №2: не выполнен (not_met)", text)
+        self.assertIn("Критерий №3: неизвестно (unknown)", text)
+        self.assertNotIn("совпадающие отпечатки", text)
+        self.assertNotIn("PRIVATE-proof", text)
+        self.review_action("Записать и открыть ревью")
+        panel.confirm_review_receipt_choice.assert_not_called()
+        self.assertFalse(output.exists())
+        for mark in response["criteria_checks"]:
+            mark.update(status="met", evidence_note="PRIVATE-proof")
+        response_path.write_bytes(raw(response))
+        self.review_action("Подготовить запись ревью…")
+        self.assertIsNotNone(panel.review_receipt_preview.confirmation)
+        self.review_action("Записать и открыть ревью")
+        self.assertTrue(output.exists())
+        self.assertIn("Заявлено проверяющим", panel.review_text.content)
+        self.assertIn("выполнено 3, не выполнено 0, неизвестно 0", panel.review_text.content)
+        self.assertNotIn("PRIVATE-proof", panel.review_text.content)
+        self.assertEqual(self.window.clipboard_append.call_count, 1)  # only explicit original card copy
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_repair_restart_corrected_receipt_review_acceptance(self):
         from test_manual_repair import repair_id
         from test_manual_review import received_response

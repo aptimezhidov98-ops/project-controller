@@ -366,10 +366,67 @@ def _row_text(row) -> str:
     return f"{_id(row['id'])}: {state} — {_reason(row['reason'])}"
 
 
+def _repair_budget_values(result: dict[str, object]) -> tuple[int, int, int] | None:
+    value = result.get("repair_budget")
+    if not isinstance(value, dict) or value.get("scope") != "selected_plan_lineage_only":
+        return None
+    limit, used, remaining = (value.get(key) for key in ("limit", "used", "remaining"))
+    if type(limit) is int and type(used) is int and type(remaining) is int:
+        if 0 <= used <= limit and remaining == limit - used:
+            return limit, used, remaining
+    return None
+
+
+def repair_budget_exhausted(result: dict[str, object]) -> bool:
+    values = _repair_budget_values(result)
+    return values is not None and values[2] == 0
+
+
+def repair_budget_lines(result: dict[str, object]) -> list[str]:
+    values = _repair_budget_values(result)
+    if values is None:
+        return []
+    limit, used, remaining = values
+    return [f"Лимит ручных исправлений выбранной цепочки. Использовано {used} из {limit}; осталось {remaining}. "
+            "Глобальное число попыток не оценено."]
+
+
+_CRITERIA_OBSERVATION = {
+    "not_received": "Актуальное заключение не получено либо не подтверждено для текущего результата; актуальных отметок нет.",
+    "response_observed": "Полученный ответ наблюдался; это ещё не записанное ревью.",
+    "declared": "Заявлено проверяющим для текущего результата; выполнение автоматически не удостоверено.",
+}
+_CRITERION_STATUS = {"met": "выполнен (met)", "not_met": "не выполнен (not_met)", "unknown": "неизвестно (unknown)"}
+
+
+def _criteria_lines(result: dict[str, object]) -> list[str]:
+    summary = result.get("criteria_review")
+    if not isinstance(summary, dict) or not isinstance(summary.get("status"), str):
+        return []
+    status = summary["status"]
+    if status not in _CRITERIA_OBSERVATION or not all(type(summary.get(key)) is int for key in ("total", "met", "not_met", "unknown")):
+        return []
+    lines = [_CRITERIA_OBSERVATION[status],
+             f"Критерии: всего {summary['total']}, выполнено {summary['met']}, не выполнено {summary['not_met']}, неизвестно {summary['unknown']}."]
+    checks = summary.get("checks")
+    if isinstance(checks, list):
+        for mark in checks:
+            if not isinstance(mark, dict) or type(mark.get("index")) is not int or not isinstance(mark.get("status"), str):
+                continue
+            label = _CRITERION_STATUS.get(mark["status"])
+            if label is not None:
+                if status == "not_received" and mark["status"] == "unknown":
+                    label = "нет актуальной отметки (unknown)"
+                lines.append(f"Критерий №{mark['index']}: {label}")
+    return lines
+
+
 def result_observation_lines(result: dict[str, object], *, detailed: bool) -> list[str]:
     verdict = {"blocked": "остановлено", "recheck": "требуется перепроверка", "verified_for_scope": "подтверждено для области"}
     parts = ["", "Выбранный многофайловый результат: " + verdict[str(result["verdict"])], _reason(str(result["reason"])),
              _REVIEW.get(str(result["review_status"]), "Ревью не подтверждено")]
+    parts.extend(_criteria_lines(result))
+    parts.extend(repair_budget_lines(result))
     ci = result["ci"]
     if isinstance(ci, dict):
         parts.append("CI: " + _CI.get(ci["status"], "не подтверждено"))
@@ -388,7 +445,7 @@ def result_observation_lines(result: dict[str, object], *, detailed: bool) -> li
             if detailed:
                 parts.append("  SHA-256 исходника: " + (file["original_sha256"] or "не подтверждено"))
                 parts.append("  SHA-256 результата: " + (file["candidate_sha256"] or "не подтверждено"))
-    if result["repair_draft"] is not None:
+    if result["repair_draft"] is not None and not repair_budget_exhausted(result):
         parts.append("Исправьте указанные строки; затем перепроверьте всё изменение и получите свежее ревью.")
     return parts
 
