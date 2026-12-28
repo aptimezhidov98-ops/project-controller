@@ -25,14 +25,21 @@ from .project_plan_view import (
     selected_project_path,
 )
 from .quality_manifest import CHANGE_SET_MODE
-from .repair_state import RepairContext, declare_repair, reconstruct_repair
+from .repair_state import (
+    RepairContext,
+    declare_repair,
+    reconstruct_repair,
+    select_repair_source,
+)
 from .source_paths import permitted_manifest_path
 from .task_plan import (
     MAX_BYTES,
+    PlanRow,
     decode_snapshot,
     inspect_plan,
     is_input_revision,
     is_task_id,
+    repair_budget,
 )
 from .workspace_store import DirectoryBinding, Project, bind_local_directory
 
@@ -176,6 +183,53 @@ def _project_handoff(context: RepairContext, target: RepairTarget, deferred: dic
             "source_input_revision": context.previous_row["input_revision"], "draft": draft}
 
 
+@dataclass(frozen=True)
+class _SelectedPlan:
+    previous: dict
+    previous_row: PlanRow
+    budget: dict[str, object] | None
+    context: RepairContext | None
+
+
+def _select_plan(document: dict, target: RepairTarget, resume: bool) -> _SelectedPlan:
+    if resume:
+        context = reconstruct_repair(document, target.task, target.revision)
+        current = next(task for task in document["tasks"] if task["id"] == target.task)
+        return _SelectedPlan(context.previous, context.previous_row, repair_budget(current), context)
+    old, row = select_repair_source(document, target.task, target.revision)
+    budget = repair_budget(old)
+    if budget is not None:
+        # Do not construct a prospective new assignment until canonical negative
+        # evidence and prerequisites are confirmed, including an exhausted cap.
+        return _SelectedPlan(document, row, budget, None)
+    context = declare_repair(document, target.task, target.revision)
+    return _SelectedPlan(context.previous, context.previous_row, None, context)
+
+
+def _previous_view(checks: ReviewedChecks, target: RepairTarget, revision: str, resume: bool) -> dict:
+    previous, _ = result_view(checks, target.task, revision, target.plan_pin)
+    if resume:
+        # The old context is reconstructed, not a byte-identical old plan file.
+        repair = previous.get("repair_draft")
+        if isinstance(repair, dict):
+            previous["repair_draft"] = {key: value for key, value in repair.items() if key != "reviewed_plan_sha256"}
+    return previous
+
+
+def _confirm_observation(target: RepairTarget, io: RepairIO | None, source: _Source,
+                         repository: DirectoryBinding, reader: PinnedEvidenceReader) -> None:
+    reader.confirm()
+    require_project_available(repository)
+    if _source(target, io) != source:
+        raise ValueError("Selected repair source changed.")
+
+
+def _checkpoint(source: _Source, target: RepairTarget, row: PlanRow, negative: dict) -> dict:
+    return {"source_plan_sha256": source.observation.digest, "task": target.task, "definition_revision": row["definition_revision"],
+            **{key: negative[key] for key in ("assignment_id", "input_revision", "artifact_sha256", "tree", "base_commit",
+                                             "result_commit", "policy_sha256", "reasons")}}
+
+
 def _observe(target: RepairTarget, *, resume: bool, io: RepairIO | None) -> tuple[dict[str, object], str, _Prepared | None]:
     report = _report(target)
     try:
@@ -183,23 +237,19 @@ def _observe(target: RepairTarget, *, resume: bool, io: RepairIO | None) -> tupl
             raise ValueError("Invalid selected repair task.")
         source = _source(target, io)
         document = decode_snapshot(source.observation.data)
-        context = (reconstruct_repair(document, target.task, target.revision) if resume else
-                   declare_repair(document, target.task, target.revision))
+        selected = _select_plan(document, target, resume)
+        if selected.budget is not None:
+            report["repair_budget"] = selected.budget
         repository = _repository(target, io)
         reader = PinnedEvidenceReader(io.project if io is not None else None)
-        checks = read_reviewed_checks(context.previous, inspect_plan(context.previous), target.manifest, target.manifest_pin,
+        checks = read_reviewed_checks(selected.previous, inspect_plan(selected.previous), target.manifest, target.manifest_pin,
                                       target.ci, change_repository=repository.path, reader=reader,
                                       root_check=partial(require_project_available, io.project if io is not None else repository))
-        old_revision = context.previous_row["input_revision"]
+        old_revision = selected.previous_row["input_revision"]
         if old_revision is None:
             raise ValueError("Prior repair revision is unconfirmed.")
-        previous, _ = result_view(checks, target.task, old_revision, target.plan_pin)
+        previous = _previous_view(checks, target, old_revision, resume)
         negative = _negative(checks, target.task, previous)
-        if resume:
-            # The old context is reconstructed, not a byte-identical old plan file.
-            repair = previous.get("repair_draft")
-            if isinstance(repair, dict):
-                previous["repair_draft"] = {key: value for key, value in repair.items() if key != "reviewed_plan_sha256"}
         report["previous_result"] = previous
         report["previous_context"] = "reconstructed" if resume else "selected_source"
         if negative is None:
@@ -213,14 +263,16 @@ def _observe(target: RepairTarget, *, resume: bool, io: RepairIO | None) -> tupl
         if (admission["status"] != "no_local_veto" or checks.ci_document_issue is not None
                 or deferred is None or deferred.get("kind") != CHANGE_SET_MODE):
             return report, "repair_prerequisites_unconfirmed", None
+        if not resume and selected.budget is not None and selected.budget["remaining"] == 0:
+            _confirm_observation(target, io, source, repository, reader)
+            report["repair_checkpoint"] = _checkpoint(source, target, selected.previous_row, negative)
+            return report, "repair_limit_exhausted", None
+        context = selected.context or declare_repair(document, target.task, target.revision)
         handoff = _project_handoff(context, target, dict(deferred), negative)
         data = (compact_json(context.current) + "\n").encode("ascii")
         if len(data) > MAX_BYTES:
             raise ValueError("Prospective repair plan exceeds the existing limit.")
-        reader.confirm()
-        require_project_available(repository)
-        if _source(target, io) != source:
-            raise ValueError("Selected repair source changed.")
+        _confirm_observation(target, io, source, repository, reader)
         return report, "fresh_repair_observation", _Prepared(source, repository, reader, data, handoff)
     except (OSError, ValueError):
         return report, "repair_context_unconfirmed", None
@@ -248,6 +300,8 @@ def _prepare(request: RepairRequest, *, absent: bool, io: RepairIO | None) -> tu
 
 def _manual(report: dict[str, object], target: RepairTarget, status: str, reason: str,
             pending: _Pending | None = None, *, published: BoundPlanBytes | None = None) -> None:
+    if reason == "repair_limit_exhausted":
+        status = "blocked"
     handoff = pending.handoff if pending is not None else {}
     draft = handoff.get("draft")
     report["manual_repair"] = {"status": status, "reason": reason, "source_pin": target.plan_pin,
