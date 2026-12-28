@@ -330,6 +330,24 @@ class LocalGit:
             raise InventoryError("Expected a regular tracked file.")
         return file.blob
 
+    def normal_blob_or_missing(self, tree: str, path: str) -> str | None:
+        """One exact literal entry: normal 100644 blob, or confirmed absence/other type."""
+        output = self._literal_entry(tree, path)
+        if not output:
+            return None
+        row, separator, extra = output.partition(b"\0")
+        meta, tab, raw_path = row.partition(b"\t")
+        fields = meta.decode("ascii").split(" ")
+        if (not separator or extra or not tab or len(fields) != 3 or not exact_oid(fields[2])
+                or raw_path.decode("utf-8") != path):
+            raise InventoryError("Unconfirmed literal tree entry.")
+        mode, kind, oid = fields
+        if (mode, kind) == ("100644", "blob"):
+            return oid
+        if (mode, kind) in (("100755", "blob"), ("120000", "blob"), ("160000", "commit"), ("040000", "tree")):
+            return None
+        raise InventoryError("Unconfirmed literal tree mode or type.")
+
     def python_files(self, tree: str) -> list[TreePythonFile]:
         """List bounded Python paths as stored in one exact tree, including unsupported modes."""
         if not exact_oid(tree):

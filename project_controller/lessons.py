@@ -234,8 +234,10 @@ class _Candidate:
         return _sha(_canonical(self.card))
 
 
-def _read_candidate(binding: _Binding, card_id: str, pin: str | None = None) -> _Candidate:
-    header = _read_header(binding)
+def _read_candidate(binding: _Binding, card_id: str, pin: str | None = None, *,
+                    header: BoundPlanBytes | None = None) -> _Candidate:
+    if header is None:
+        header = _read_header(binding)
     observed = _read_private(binding.state, _name(card_id), _MAX_STORED)
     wrapper = decode_local_json(observed.data, max_depth=6)
     card = _card(wrapper.get("card") if isinstance(wrapper, dict) else None)
@@ -551,6 +553,25 @@ def _claim_arguments(args: argparse.Namespace, parser: _Parser) -> None:
         parser.error("Expected one explicit retirement reason and confirmation.")
 
 
+def _suggest_path(value: str) -> bool:
+    if not value.endswith("/"):
+        return _python_path(value)
+    prefix = value[:-1]
+    return (len(prefix) <= 160 and permitted_manifest_path(prefix)
+            and all(is_module_component(part) and not is_windows_reserved(part) for part in prefix.split("/")))
+
+
+def _suggest_arguments(args: argparse.Namespace, parser: _Parser) -> None:
+    if args.operation != "suggest":
+        return
+    if len(args.revision) != 1 or not exact_oid(args.revision[0]) or args.include_text > 1:
+        parser.error("Expected one exact target revision.")
+    if args.topic is not None and (len(args.topic) != 1 or not _label(args.topic[0])):
+        parser.error("Expected one exact topic.")
+    if args.path is not None and (len(args.path) != 1 or not _suggest_path(args.path[0])):
+        parser.error("Expected a safe exact Python path or directory prefix.")
+
+
 def _arguments(argv: list[str]) -> argparse.Namespace:
     parser = _Parser(prog="project_controller lessons", allow_abbrev=False,
                      description="Store owner-local regression candidates without creating approvals.")
@@ -565,6 +586,11 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
     show = modes.add_parser("show", allow_abbrev=False)
     show.add_argument("--id", action="append", required=True)
     _claim_modes(modes)
+    suggest = modes.add_parser("suggest", allow_abbrev=False)
+    suggest.add_argument("--revision", action="append", required=True)
+    suggest.add_argument("--topic", action="append")
+    suggest.add_argument("--path", action="append")
+    suggest.add_argument("--include-text", action="count", default=0)
     args = parser.parse_args(argv)
     if any(len(values) != 1 for values in (args.state_dir, args.repository, args.repo)):
         parser.error("Expected one explicit binding.")
@@ -580,6 +606,7 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
         if args.operation == "show" and (len(args.id) != 1 or not _lesson_id(args.id[0])):
             parser.error("Expected one candidate ID.")
         _claim_arguments(args, parser)
+        _suggest_arguments(args, parser)
     except (ValueError, GitHubError):
         parser.error("Invalid explicit binding or input.")
     return args
@@ -596,6 +623,9 @@ def _execute(args: argparse.Namespace, binding: _Binding, repository: LocalGit, 
         return _review(binding, repository, scope, args)
     if args.operation == "retire":
         return _retire(binding, scope, args)
+    if args.operation == "suggest":
+        from .lesson_selector import suggest
+        return suggest(binding, repository, scope, args)
     return _status(binding, scope, args)
 
 
@@ -603,7 +633,7 @@ def lessons_command(argv: list[str]) -> int:
     args = _arguments(argv)
     report = {"kind": "lesson_registry_v1", "operation": args.operation, "evidence": "unverified",
               "authority": "not_evaluated", "acceptance": "not_evaluated", "authorization": "not_evaluated"}
-    if args.operation in _CLAIM_MODES:
+    if args.operation in _CLAIM_MODES or args.operation == "suggest":
         report.update(integrity="unconfirmed", freshness="not_evaluated", reviewer_identity="declared_not_authenticated",
                       test_execution="not_observed")
     try:
@@ -617,8 +647,17 @@ def lessons_command(argv: list[str]) -> int:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
     else:
-        code = 4 if result.get("integrity") == "unconfirmed" else 0
+        code = 4 if (result.get("integrity") == "unconfirmed"
+                     or (args.operation == "suggest" and result.get("status") != "observed")) else 0
     if args.operation in _CLAIM_MODES:
         result.setdefault("test_definition_observed", None)
+    if args.operation == "suggest":
+        from .lesson_selector import bound_suggestions
+        result.setdefault("revision", args.revision[0])
+        result.setdefault("tree", None)
+        result.setdefault("counts", None)
+        result.setdefault("suggestions", [])
+        result.setdefault("issue", "binding_unconfirmed")
+        result = bound_suggestions(report, result)
     print(json.dumps({**report, **result}, ensure_ascii=True, separators=(",", ":")))
     return code
