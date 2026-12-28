@@ -4,7 +4,27 @@ from .admission import ReviewedChecks, read_reviewed_checks
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
 from .quality_manifest import CHANGE_SET_MODE
-from .task_plan import inspect_plan, read_snapshot, repair_budget
+from .task_plan import (
+    criteria_review_required,
+    inspect_plan,
+    read_snapshot,
+    repair_budget,
+)
+
+
+def criteria_review_summary(task: dict, checks: list[dict] | None, *, status: str) -> dict:
+    statuses = [mark["status"] for mark in checks] if checks is not None else ["unknown"] * len(task["criteria"])
+    return {"status": status, "total": len(statuses), "met": statuses.count("met"), "not_met": statuses.count("not_met"),
+            "unknown": statuses.count("unknown"), "checks": [{"index": i, "status": value} for i, value in enumerate(statuses, 1)],
+            "evidence": "reviewer_declared_not_verified"}
+
+
+def _criteria_view(task: dict, observed_review: str | None) -> dict:
+    if not criteria_review_required(task):
+        return {}
+    if observed_review in ("reviewed", "accepted", "changes_requested"):
+        return {"criteria_review": criteria_review_summary(task, task["review"]["criteria_checks"], status="declared")}
+    return {"criteria_review": criteria_review_summary(task, None, status="not_received")}
 
 
 def empty_result_view() -> dict[str, object]:
@@ -21,7 +41,8 @@ def result_view(checks: ReviewedChecks, task_id: str, revision: str, plan_pin: s
     if (looks_sensitive(task_id) or task_id not in checks.tasks or checks.rows[task_id]["input_revision"] != revision
             or checks.tasks[task_id]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
         return view, 4
-    budget = repair_budget(checks.tasks[task_id])
+    task = checks.tasks[task_id]
+    budget = repair_budget(task)
     if budget is not None:
         view["repair_budget"] = budget
     member = checks.member(task_id, prework=False)
@@ -34,6 +55,7 @@ def result_view(checks: ReviewedChecks, task_id: str, revision: str, plan_pin: s
     else:
         view["ci"] = {"status": "not_required", "reason": "no_ci_requirement"}
     observation = member.observation
+    view.update(_criteria_view(task, observation.review if observation is not None else None))
     if observation is None:
         return view, 4
     view.update(files=list(observation.files), review_status=observation.review, reason=observation.reason,

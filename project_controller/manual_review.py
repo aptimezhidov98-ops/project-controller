@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 
 from .admission import ReviewedChecks, read_reviewed_checks
-from .change_set_report import empty_result_view, result_view
+from .change_set_report import criteria_review_summary, empty_result_view, result_view
 from .ci_admission import CIProof, unknown_ci_request
 from .github import GitHubError
 from .handoff import looks_sensitive
@@ -34,10 +34,14 @@ from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
 from .source_paths import permitted_manifest_path
 from .task_plan import (
     MAX_BYTES,
+    criteria_check_template,
+    criteria_decision_allowed,
+    criteria_review_required,
     decode_snapshot,
     inspect_plan,
     is_input_revision,
     is_task_id,
+    validate_criteria_checks,
 )
 from .workspace_store import DirectoryBinding, Project, bind_local_directory
 
@@ -162,10 +166,13 @@ def _response_template(document: dict, checks: ReviewedChecks, target: ReviewTar
     if (result["artifact_sha256"] != identity.digest or result["tree"] != identity.tree
             or not all(_safe_id(value) for value in (document["project"], target.task, result["assignment_id"], result["author"]))):
         return None
-    return {"schema_version": 1, "kind": _RESPONSE_KIND, "project": document["project"], "task": target.task,
-            "plan_sha256": target.plan_pin, **{key: result[key] for key in (*_REVIEW_PINS, "definition_revision", "author")},
-            "base_commit": identity.base, "base_tree": identity.base_tree, "result_commit": identity.result,
-            "policy_sha256": observed.policy_sha, "reviewer": None, "decision": None}
+    template = {"schema_version": 1, "kind": _RESPONSE_KIND, "project": document["project"], "task": target.task,
+                "plan_sha256": target.plan_pin, **{key: result[key] for key in (*_REVIEW_PINS, "definition_revision", "author")},
+                "base_commit": identity.base, "base_tree": identity.base_tree, "result_commit": identity.result,
+                "policy_sha256": observed.policy_sha, "reviewer": None, "decision": None}
+    if criteria_review_required(task):
+        template["criteria_checks"] = criteria_check_template(task)
+    return template
 
 
 def _observe(target: ReviewTarget, io: ReviewIO | None) -> tuple[dict[str, object], str, _Observed | None]:
@@ -220,10 +227,15 @@ def review_card(target: ReviewTarget, *, io: ReviewIO | None = None) -> tuple[di
     card = None
     if observation is not None:
         task = next(item for item in observation.document["tasks"] if item["id"] == target.task)
+        instruction = ("Inspect the exact base/result and requirements independently. Return only the "
+                       "response_template object, with your own reviewer ID and decision "
+                       "reviewed or changes_requested. Do not copy or infer a decision from local checks.")
+        if criteria_review_required(task):
+            instruction += (" For every ordered criterion, preserve its index and hash; explicitly mark met, not_met or unknown. "
+                            "Give a printable evidence note up to 240 UTF-8 bytes for met/not_met; unknown may use null. "
+                            "Only mark reviewed when every criterion is met. You may explicitly request changes independently.")
         candidate = {"kind": "manual_review_card_v1", "authority": "not_evaluated", "review": "not_received",
-                     "instruction": ("Inspect the exact base/result and requirements independently. Return only the "
-                                     "response_template object, with your own reviewer ID and decision "
-                                     "reviewed or changes_requested. Do not copy or infer a decision from local checks."),
+                     "instruction": instruction,
                      "requirements": {key: task[key] for key in ("goal", "criteria", "scope", "constraints")},
                      "response_template": observation.template}
         try:
@@ -271,16 +283,23 @@ def ci_card(target: ReviewTarget, ids: Sequence[str]) -> tuple[str, int]:
     return render_review_card({**shell, "reason": reason, "request": None}, cli=True), 4
 
 
-def _review_fields(data: bytes, template: dict) -> dict:
+def _review_fields(data: bytes, template: dict, response_sha256: str) -> dict:
     response = decode_local_json(data, max_depth=8)
     if not isinstance(response, dict) or type(response.get("schema_version")) is not int:
         raise ValueError("Invalid review response.")
     reviewer, decision = response.get("reviewer"), response.get("decision")
     if (not isinstance(reviewer, str) or not _safe_id(reviewer) or reviewer.casefold() == template["author"].casefold()
-            or decision not in ("reviewed", "changes_requested")
-            or response != {**template, "reviewer": reviewer, "decision": decision}):
+            or decision not in ("reviewed", "changes_requested")):
         raise ValueError("Review response does not match the observed result.")
-    return {key: response[key] for key in (*_REVIEW_PINS, "reviewer", "decision")}
+    expected = {**template, "reviewer": reviewer, "decision": decision}
+    fields = {key: response.get(key) for key in (*_REVIEW_PINS, "reviewer", "decision")}
+    if "criteria_checks" in template:
+        checks = validate_criteria_checks(template["criteria_checks"], response.get("criteria_checks"))
+        expected["criteria_checks"] = checks
+        fields.update(criteria_checks=checks, criteria_response_sha256=response_sha256)
+    if response != expected:
+        raise ValueError("Review response does not match the observed result.")
+    return fields
 
 
 def _prospective(observed: _Observed, target: ReviewTarget, fields: dict) -> bytes:
@@ -310,12 +329,20 @@ def _prepare(request: ReviewRequest, *, absent: bool, io: ReviewIO | None) -> tu
             raise ValueError("Unconfirmed source copy.")
         response = _File.read(request.response, MAX_RESPONSE_BYTES, io)
         try:
-            fields = _review_fields(response.value.data, observed.template)
+            fields = _review_fields(response.value.data, observed.template, response.value.digest)
         except ValueError:
             return report, "response_unconfirmed", None
+        checks = fields.get("criteria_checks")
+        if checks is not None and not criteria_decision_allowed(fields["decision"], checks):
+            response.confirm(io)
+            observed.confirm(io)
+            report["criteria_review"] = criteria_review_summary(observed.checks.tasks[target.task], checks, status="response_observed")
+            return report, "criteria_review_incomplete", None
         data = _prospective(observed, target, fields)
         response.confirm(io)
         observed.confirm(io)
+        if checks is not None:
+            report["criteria_review"] = criteria_review_summary(observed.checks.tasks[target.task], checks, status="response_observed")
         values = ["manual-review-receipt-v1", asdict(request), asdict(paths), observed.source.binding(),
                   response.binding(), [asdict(item) for item in observed.reader.snapshot()], asdict(observed.repository),
                   observed.template, report, _sha(data)]

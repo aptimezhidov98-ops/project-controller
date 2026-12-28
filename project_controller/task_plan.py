@@ -13,12 +13,15 @@ MAX_DEPTH = 64
 MAX_TASKS = 128
 MAX_ENTRIES = 32
 MANUAL_REPAIR_LIMIT = "manual_repair_limit_v1"
+MANUAL_CRITERIA_REVIEW = "manual_criteria_review_v1"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TREE = re.compile(r"[0-9a-f]{40}")
 _DEFINITION = {"id", "goal", "criteria", "role", "inputs", "depends_on", "scope", "constraints"}
 _PINS = {"input_revision", "assignment_id", "artifact_sha256", "tree"}
 _DECISIONS = ("reviewed", "accepted", "changes_requested")
+_CRITERIA_FIELDS = {"index", "criterion_sha256", "status", "evidence_note"}
+_CRITERIA_REVIEW_FIELDS = {"criteria_checks", "criteria_response_sha256"}
 _REPAIR_FIELDS = {"from_assignment_id", "from_definition_revision", "from_input_revision",
                   "from_artifact_sha256", "from_tree", "next_assignment_id"}
 
@@ -160,6 +163,59 @@ def _validate_repair_history(project, task):
     _require(previous == task["assignment_id"])
 
 
+def criteria_review_required(task: dict) -> bool:
+    return task["inputs"].get(MANUAL_CRITERIA_REVIEW) == "all"
+
+
+def _validate_criteria_mode(task: dict) -> None:
+    if MANUAL_CRITERIA_REVIEW in task["inputs"]:
+        # quality_manifest already uses the plan schema; resolve its mode only
+        # at validation time, without introducing a top-level import cycle.
+        from .quality_manifest import CHANGE_SET_MODE
+
+        _require(criteria_review_required(task) and task["inputs"].get("quality_mode") == CHANGE_SET_MODE)
+
+
+def criteria_check_template(task: dict) -> list[dict]:
+    return [{"index": index, "criterion_sha256": _revision(criterion), "status": None, "evidence_note": None}
+            for index, criterion in enumerate(task["criteria"], 1)]
+
+
+def _evidence_note(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable() and len(value.encode("utf-8")) <= 240
+
+
+def validate_criteria_checks(template: list[dict], checks: object) -> list[dict]:
+    if not isinstance(checks, list) or not 1 <= len(checks) == len(template) <= MAX_ENTRIES:
+        raise PlanError("Invalid v1 plan schema.")
+    for expected, mark in zip(template, checks):
+        _shape(mark, _CRITERIA_FIELDS)
+        status, note = mark["status"], mark["evidence_note"]
+        _require(type(mark["index"]) is int and mark["index"] == expected["index"]
+                 and mark["criterion_sha256"] == expected["criterion_sha256"]
+                 and status in ("met", "not_met", "unknown"))
+        _require((status == "unknown" and note is None) or _evidence_note(note))
+    return checks
+
+
+def criteria_decision_allowed(decision: str, checks: list[dict]) -> bool:
+    return decision == "changes_requested" or (decision in ("reviewed", "accepted")
+                                                and all(mark["status"] == "met" for mark in checks))
+
+
+def _validate_review(task: dict) -> None:
+    review = task["review"]
+    opted = criteria_review_required(task)
+    _require("result" in task)
+    fields = _PINS | {"reviewer", "decision"} | (_CRITERIA_REVIEW_FIELDS if opted else set())
+    _shape(review, fields)
+    _validate_pins(review)
+    _require(is_task_id(review["reviewer"]) and review["decision"] in _DECISIONS)
+    if opted:
+        checks = validate_criteria_checks(criteria_check_template(task), review["criteria_checks"])
+        _require(is_input_revision(review["criteria_response_sha256"]) and criteria_decision_allowed(review["decision"], checks))
+
+
 def _validate_task(project, task):
     _shape(task, _DEFINITION, {"assignment_id", "result", "review", "repair_history"})
     _require(is_task_id(task["id"]) and is_task_id(task["role"]) and _text(task["goal"]))
@@ -168,6 +224,7 @@ def _validate_task(project, task):
     inputs = task["inputs"]
     _require(isinstance(inputs, dict) and len(inputs) <= MAX_ENTRIES and all(
         is_task_id(key) and (value is None or _text(value, 128)) for key, value in inputs.items()))
+    _validate_criteria_mode(task)
     deps = task["depends_on"]
     _require(_list(deps, is_task_id) and len(set(deps)) == len(deps))
     if "assignment_id" in task:
@@ -179,11 +236,7 @@ def _validate_task(project, task):
         _require(_matches(_SHA256, result["definition_revision"]) and is_task_id(result["author"]))
         _require("reference" not in result or _text(result["reference"]))
     if "review" in task:
-        review = task["review"]
-        _require("result" in task)
-        _shape(review, _PINS | {"reviewer", "decision"})
-        _validate_pins(review)
-        _require(is_task_id(review["reviewer"]) and review["decision"] in _DECISIONS)
+        _validate_review(task)
     _validate_repair_history(project, task)
 
 
