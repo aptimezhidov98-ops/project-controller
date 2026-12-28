@@ -1,6 +1,7 @@
 """Decode JSON documents without silently selecting one repeated member."""
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 
@@ -12,15 +13,16 @@ def _invalid_constant(_: str) -> Any:
     raise ValueError("Invalid JSON: non-standard constant.")
 
 
-def unambiguous_loads(document: str | bytes | bytearray, *, reject_constants: bool = False) -> Any:
+def unambiguous_loads(document: str | bytes | bytearray, *, reject_constants: bool = False,
+                      parse_int: Callable[[str], object] | None = None) -> Any:
     try:
         return json.loads(document, object_pairs_hook=_unique_members,
-                          parse_constant=_invalid_constant if reject_constants else None)
+                          parse_constant=_invalid_constant if reject_constants else None, parse_int=parse_int)
     except RecursionError as error:
         raise ValueError("Invalid JSON: document nesting is too deep.") from error
 
 
-def decode_local_json(data: bytes, *, max_depth: int) -> Any:
+def decode_local_json(data: bytes, *, max_depth: int, parse_int: Callable[[str], object] | None = None) -> Any:
     """Decode bounded-depth UTF-8 JSON bytes after reading and any pin checks."""
     depth = 0
     in_string = escaped = False
@@ -40,7 +42,7 @@ def decode_local_json(data: bytes, *, max_depth: int) -> Any:
                 raise LocalJSONDepthError("Local JSON nesting exceeds the limit.")
         elif byte in b"]}":
             depth -= 1
-    return unambiguous_loads(data.decode("utf-8-sig"), reject_constants=True)
+    return unambiguous_loads(data.decode("utf-8-sig"), reject_constants=True, parse_int=parse_int)
 
 
 def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

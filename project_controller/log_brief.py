@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import NoReturn, TypedDict
 
 from .local_file import read_local_bytes
+from .ruff_log_brief import MAX_NUMBER, ruff_json_report
+from .ruff_log_brief import PROFILE as RUFF_PROFILE
 from .task_plan import is_input_revision
 
 PROFILE = "unittest-text-v1"
@@ -295,6 +297,17 @@ def observe_log_brief(path: str, expected: str, source_exit: int | None, capture
     return render_log_brief(report, scan.groups), code
 
 
+def observe_ruff_log_brief(path: str, expected: str, source_exit: int | None, capture: str,
+                           finding: int | None) -> tuple[str, int]:
+    try:
+        data: bytes | None = read_local_bytes(path, MAX_SOURCE_BYTES, expected_sha256=expected)
+    except (OSError, ValueError):
+        data = None
+    report = ruff_json_report(data, expected, source_exit, capture, finding)
+    code = 3 if report["failure_signal"] else 4 if report["incomplete"] else 0
+    return _compact(report), code
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         super().error("Invalid log-brief arguments; see log-brief --help.")
@@ -311,21 +324,35 @@ def _source_exit(text: str) -> int | None:
     raise argparse.ArgumentTypeError("Expected a process exit code or unknown.")
 
 
+def _ruff_index(text: str) -> int:
+    if re.fullmatch(r"[1-9][0-9]{0,9}", text) and int(text) <= MAX_NUMBER:
+        return int(text)
+    raise argparse.ArgumentTypeError("Expected a positive finding index.")
+
+
 def log_brief_command(argv: list[str]) -> int:
     parser = _Parser(prog="project_controller log-brief", allow_abbrev=False,
-                     description="Observe a pinned local unittest log without exposing its text.")
-    parser.add_argument("--profile", choices=(PROFILE,), required=True, action="append")
+                     description="Observe a pinned local unittest or Ruff log without exposing its text.")
+    parser.add_argument("--profile", choices=(PROFILE, RUFF_PROFILE), required=True, action="append")
     parser.add_argument("--file", metavar="PATH", required=True, action="append")
     parser.add_argument("--sha256", metavar="HASH", required=True, action="append")
     parser.add_argument("--source-exit", metavar="CODE|unknown", required=True, action="append", type=_source_exit)
     parser.add_argument("--capture", choices=("complete", "truncated", "interrupted", "unknown"), required=True,
                         action="append")
+    parser.add_argument("--finding", metavar="N", action="append", type=_ruff_index,
+                        help="Select one original Ruff JSON array row (one-based).")
     args = parser.parse_args(argv)
     if (any(len(value) != 1 for value in (args.profile, args.file, args.sha256, args.source_exit, args.capture))
             or not args.file[0] or not is_input_revision(args.sha256[0])):
         parser.error("Expected one explicit value for each input.")
+    if args.finding is not None and (len(args.finding) != 1 or args.profile[0] != RUFF_PROFILE):
+        parser.error("Expected at most one finding index for the Ruff profile only.")
     try:
-        text, code = observe_log_brief(args.file[0], args.sha256[0], args.source_exit[0], args.capture[0])
+        if args.profile[0] == RUFF_PROFILE:
+            text, code = observe_ruff_log_brief(args.file[0], args.sha256[0], args.source_exit[0], args.capture[0],
+                                                args.finding[0] if args.finding else None)
+        else:
+            text, code = observe_log_brief(args.file[0], args.sha256[0], args.source_exit[0], args.capture[0])
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
