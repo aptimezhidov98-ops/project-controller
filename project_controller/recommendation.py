@@ -170,6 +170,47 @@ def _select_model(pairs: list[ModelPair], minimum_effort: str) -> ModelPair | No
     return min(eligible, key=ModelPair.order_key, default=None)
 
 
+def _shortfall_scopes(assessment: BudgetAssessment, cost: int) -> list[str]:
+    budgets = assessment.details["budgets"]
+    assert isinstance(budgets, dict)  # paired advice requires all three balances
+    return [name for name, scope in budgets.items()
+            if scope["remaining_budget"] is not None and cost > scope["remaining_budget"]]
+
+
+def _pair_estimate(pair: ModelPair | None) -> dict[str, object] | None:
+    if pair is None:
+        return None
+    return {"model": pair.model, "effort": pair.effort, "estimated_cost": pair.cost}
+
+
+def _paired_recommendation(task: str, minimum: str, requested: str, assessment: BudgetAssessment,
+                           pairs: list[ModelPair]) -> dict[str, object]:
+    review_minimum = max(minimum, requested, key=EFFORT_ORDER.__getitem__)
+    worker = _select_model(pairs, minimum)
+    reviewer = _select_model(pairs, review_minimum)
+    combined = worker.cost + reviewer.cost if worker is not None and reviewer is not None else None
+    fits = combined is not None and assessment.covers(combined)
+    reasons = [assessment.reason] if assessment.reason else []
+    if worker is None:
+        reasons.append("No declared available worker pair meets the minimum effort.")
+    if reviewer is None:
+        reasons.append("No declared available review pair meets the minimum effort.")
+    if combined is not None:
+        exceeded = _shortfall_scopes(assessment, combined)
+        if exceeded:
+            reasons.append(f"The combined configured estimate exceeds the remaining budget for: {', '.join(exceeded)}.")
+    reason = " ".join(reasons) if reasons else (
+        "Lowest configured cost for each role; the combined estimate fits all three reported balances."
+        if fits else _UNKNOWN_BALANCE)
+    return {"mode": "work_and_review", "task": task, "worker_minimum_effort": minimum,
+            "requested_review_minimum_effort": requested, "review_minimum_effort": review_minimum,
+            "status": "suggested" if fits else "manual", "worker": _pair_estimate(worker) if fits else None,
+            "reviewer": _pair_estimate(reviewer) if fits else None, "minimum_combined_estimated_cost": combined,
+            "cost_basis": "configured_policy_estimates", "reason": reason, **assessment.details,
+            "execution_authorization": "not_evaluated", "independent_review": "not_evaluated",
+            "provider_availability": "not_evaluated"}
+
+
 def _format_recommendation(task: str, minimum: str, budget: int, assessment: BudgetAssessment,
                            pair: ModelPair | None) -> dict[str, object]:
     result: dict[str, object] = {
@@ -227,12 +268,17 @@ class PolicyEvaluation:
 
 def evaluate_policy(task: str, policy: object, minimum_effort: str | None = None, *,
                     spent: object = _SPENT_UNSET, all_budgets: bool = False,
-                    check_pair: ManualChoice | None = None) -> PolicyEvaluation:
+                    check_pair: ManualChoice | None = None, review_minimum_effort: str | None = None) -> PolicyEvaluation:
     """Evaluate validated policy and reported spending without calling a provider."""
     task_minimum = TASK_MINIMUM[task]
     required_effort = max(task_minimum, minimum_effort or task_minimum, key=EFFORT_ORDER.__getitem__)
     policy_data, budget, pairs = _validate_policy(policy)
     assessment = _assess_budget(policy_data, budget, spent, all_budgets)
+    if review_minimum_effort is not None:
+        if not _valid_effort(review_minimum_effort) or all_budgets is not True or check_pair is not None:
+            raise ValueError("paired work and review advice requires one valid review effort and all three budgets")
+        report = _paired_recommendation(task, required_effort, review_minimum_effort, assessment, pairs)
+        return PolicyEvaluation(report, None, assessment.declared_limits)
     if check_pair is not None:
         if not isinstance(check_pair, ManualChoice) or all_budgets is not True:
             raise ValueError("expected a manual model choice and all three budgets")
@@ -246,6 +292,6 @@ def evaluate_policy(task: str, policy: object, minimum_effort: str | None = None
 
 def recommend(task: str, policy: object, minimum_effort: str | None = None, *,
               spent: object = _SPENT_UNSET, all_budgets: bool = False,
-              check_pair: ManualChoice | None = None) -> dict[str, object]:
+              check_pair: ManualChoice | None = None, review_minimum_effort: str | None = None) -> dict[str, object]:
     return evaluate_policy(task, policy, minimum_effort, spent=spent, all_budgets=all_budgets,
-                           check_pair=check_pair).report
+                           check_pair=check_pair, review_minimum_effort=review_minimum_effort).report
