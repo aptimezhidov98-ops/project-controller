@@ -164,10 +164,18 @@ def _negative(checks: ReviewedChecks, task_id: str, previous: dict) -> dict | No
         return None
     repair = previous.get("repair_draft")
     lines = repair["files"] if isinstance(repair, dict) else []
-    return {"assignment_id": result["assignment_id"], "input_revision": result["input_revision"],
-            "artifact_sha256": identity.digest, "tree": identity.tree, "base_commit": identity.base,
-            "result_commit": identity.result, "policy_sha256": observed.policy_sha, "reasons": reasons, "files": lines,
-            "requires_new_tree": True, "review_comments": "not_available_in_plan_v1"}
+    negative = {"assignment_id": result["assignment_id"], "input_revision": result["input_revision"],
+                "artifact_sha256": identity.digest, "tree": identity.tree, "base_commit": identity.base,
+                "result_commit": identity.result, "policy_sha256": observed.policy_sha, "reasons": reasons, "files": lines,
+                "requires_new_tree": True, "review_comments": "not_available_in_plan_v1"}
+    criteria = previous.get("criteria_review")
+    if isinstance(criteria, dict) and criteria.get("status") == "declared":
+        negative["criteria_remaining"] = {
+            "evidence": "reviewer_declared_not_verified",
+            "not_met": [mark["index"] for mark in criteria["checks"] if mark["status"] == "not_met"],
+            "unknown": [mark["index"] for mark in criteria["checks"] if mark["status"] == "unknown"],
+        }
+    return negative
 
 
 def _project_handoff(context: RepairContext, target: RepairTarget, deferred: dict, negative: dict) -> dict[str, object]:
