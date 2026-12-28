@@ -11,10 +11,12 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import NoReturn
+from time import monotonic
+from typing import Literal, NoReturn
 
-from .git_change_inventory import LocalGit, exact_oid
+from .git_change_inventory import LocalGit, exact_oid, git_blob_digest
 from .github import GitHubError, validate_repository
 from .handoff import looks_sensitive
 from .json_input import decode_local_json
@@ -29,7 +31,9 @@ from .project_plan_view import (
     read_bound_file,
     require_project_available,
 )
-from .quality_report import is_module_component, is_source_label
+from .python_function_inventory import definition_locations
+from .python_imports import CONTEXT_MAX_TOKENS
+from .quality_report import MAX_SOURCE_BYTES, is_module_component, is_source_label
 from .source_paths import permitted_manifest_path
 from .task_plan import is_input_revision, is_task_id
 from .workspace_store import DirectoryBinding, bind_local_directory
@@ -219,18 +223,283 @@ def _add(binding: _Binding, repository: LocalGit, scope: LessonGitScope, args: a
     return {"status": "candidate", "project_sha256": header.digest, "card_sha256": _sha(_canonical(card))}
 
 
-def _show(binding: _Binding, scope: LessonGitScope, card_id: str) -> dict:
+@dataclass(frozen=True)
+class _Candidate:
+    header: BoundPlanBytes
+    stored: BoundPlanBytes
+    card: dict
+
+    @property
+    def pin(self) -> str:
+        return _sha(_canonical(self.card))
+
+
+def _read_candidate(binding: _Binding, card_id: str, pin: str | None = None) -> _Candidate:
     header = _read_header(binding)
-    name = _name(card_id)
-    observed = _read_private(binding.state, name, _MAX_STORED)
+    observed = _read_private(binding.state, _name(card_id), _MAX_STORED)
     wrapper = decode_local_json(observed.data, max_depth=6)
     card = _card(wrapper.get("card") if isinstance(wrapper, dict) else None)
-    if card["id"] != card_id or observed.data != _wrapper(header, card):
+    candidate = _Candidate(header, observed, card)
+    if card["id"] != card_id or observed.data != _wrapper(header, card) or (pin is not None and candidate.pin != pin):
         raise ValueError("Candidate identity unconfirmed.")
+    return candidate
+
+
+def _confirm_candidate(binding: _Binding, scope: LessonGitScope, candidate: _Candidate) -> None:
     scope.confirm()
-    _confirm_header(binding, header)
-    confirm_bound_file(binding.state, _path(binding.state, name), observed.stamp)
-    return {"status": "candidate", "project_sha256": header.digest, "card_sha256": _sha(_canonical(card)), "card": card}
+    _confirm_header(binding, candidate.header)
+    if _read_private(binding.state, _name(candidate.card["id"]), _MAX_STORED) != candidate.stored:
+        raise ValueError("Candidate changed.")
+
+
+def _show(binding: _Binding, scope: LessonGitScope, card_id: str) -> dict:
+    candidate = _read_candidate(binding, card_id)
+    _confirm_candidate(binding, scope, candidate)
+    return {"status": "candidate", "project_sha256": candidate.header.digest, "card_sha256": candidate.pin,
+            "card": candidate.card}
+
+
+_RecordKind = Literal["review", "retired"]
+_CLAIM_MODES = {"review", "retire", "status"}
+
+
+def _sidecar_name(candidate: _Candidate, kind: _RecordKind) -> str:
+    return f"lesson-{candidate.card['id']}.{kind}.json"
+
+
+def _read_optional(state: DirectoryBinding, name: str) -> BoundPlanBytes | None:
+    with _private_access(state) as parent:
+        observed: BoundPlanBytes | None
+        try:
+            os.lstat(name if parent is not None else _path(state, name), dir_fd=parent)
+        except FileNotFoundError:
+            observed = None
+        else:
+            observed = _read_private(state, name, _MAX_STORED)
+        # An absent leaf in a moved directory descriptor is not current absence.
+        require_project_available(state)
+        confirm_state_ancestry(state)
+        return observed
+
+
+def _time_valid(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 25:
+        return False
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return timestamp.tzinfo == timezone.utc and timestamp.isoformat(timespec="seconds") == value
+
+
+def _reviewer(value: object, card: dict) -> bool:
+    return isinstance(value, str) and _label(value) and value.casefold() != card["proposer"].casefold()
+
+
+def _record_base(candidate: _Candidate, kind: _RecordKind, reason: str, recorded_at: str) -> dict:
+    review = kind == "review"
+    return {"schema_version": 1, "kind": "lesson_review_claim_v1" if review else "lesson_retirement_v1",
+            "id": candidate.card["id"], "project_sha256": candidate.header.digest, "card_sha256": candidate.pin,
+            "status": "owner_recorded_review_claim" if review else "retired", "reason": reason,
+            "recorded_at": recorded_at}
+
+
+def _scope_paths(card: dict) -> set[str]:
+    return set(card["scope"]) | {card["test_path"]}
+
+
+def _review_shape(value: dict, card: dict) -> bool:
+    tree = value.get("fix_tree")
+    response_pin = value.get("response_sha256")
+    if (not is_input_revision(response_pin) or response_pin == "0" * 64 or not _reviewer(value.get("reviewer"), card)
+            or value.get("fix_commit") != card["fix_commit"] or not isinstance(tree, str) or not exact_oid(tree)):
+        return False
+    blobs, definition = value.get("blobs"), value.get("test_definition")
+    if (not isinstance(blobs, dict) or set(blobs) != _scope_paths(card) or not all(exact_oid(oid) for oid in blobs.values())
+            or not isinstance(definition, dict) or type(definition.get("line")) is not int
+            or not 1 <= definition["line"] <= MAX_SOURCE_BYTES + 1):
+        return False
+    return definition == {"path": card["test_path"], "name": card["test_name"],
+                          "blob": blobs[card["test_path"]], "line": definition["line"]}
+
+
+def _record_valid(value: object, candidate: _Candidate, kind: _RecordKind) -> bool:
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+            or not _text(value.get("reason"), 240) or not _time_valid(value.get("recorded_at"))):
+        return False
+    expected = _record_base(candidate, kind, value["reason"], value["recorded_at"])
+    if kind == "review":
+        if not _review_shape(value, candidate.card):
+            return False
+        expected.update({key: value[key] for key in ("response_sha256", "reviewer", "fix_commit", "fix_tree",
+                                                     "blobs", "test_definition")})
+    return value == expected
+
+
+@dataclass(frozen=True)
+class _Sidecar:
+    file: BoundPlanBytes | None = None
+    valid: bool = True
+
+    @property
+    def pin(self) -> str | None:
+        return self.file.digest if self.valid and self.file is not None else None
+
+
+def _observe_sidecar(binding: _Binding, candidate: _Candidate, kind: _RecordKind) -> _Sidecar:
+    observed = None
+    try:
+        observed = _read_optional(binding.state, _sidecar_name(candidate, kind))
+        if observed is None:
+            return _Sidecar()
+        record = decode_local_json(observed.data, max_depth=6)
+        return _Sidecar(observed, _record_valid(record, candidate, kind) and observed.data == _canonical(record))
+    except (OSError, ValueError, NotImplementedError):
+        return _Sidecar(observed, valid=False)
+
+
+@dataclass(frozen=True)
+class _Sidecars:
+    review: _Sidecar
+    retired: _Sidecar
+
+    @property
+    def integrity(self) -> bool:
+        return self.review.valid and self.retired.valid
+
+    @property
+    def status(self) -> str:
+        if self.retired.pin is not None:
+            return "retired"
+        if not self.integrity:
+            return "unconfirmed"
+        return "owner_recorded_review_claim" if self.review.pin is not None else "candidate"
+
+    def metadata(self, candidate: _Candidate) -> dict:
+        return {"status": self.status, "integrity": "confirmed" if self.integrity else "unconfirmed",
+                "project_sha256": candidate.header.digest, "card_sha256": candidate.pin,
+                "review_claim_sha256": self.review.pin, "retirement_sha256": self.retired.pin,
+                "test_definition_observed": self.review.pin is not None if self.review.valid else None}
+
+    def require_new(self, kind: _RecordKind) -> None:
+        if not self.integrity or self.retired.file is not None or (kind == "review" and self.review.file is not None):
+            raise ValueError("Receipt unavailable or already recorded.")
+
+
+def _observe_sidecars(binding: _Binding, candidate: _Candidate) -> _Sidecars:
+    return _Sidecars(_observe_sidecar(binding, candidate, "review"), _observe_sidecar(binding, candidate, "retired"))
+
+
+def _claim_inputs(binding: _Binding, args: argparse.Namespace) -> tuple[_Candidate, _Sidecars]:
+    candidate = _read_candidate(binding, args.id[0], args.card_sha256[0])
+    return candidate, _observe_sidecars(binding, candidate)
+
+
+def _status(binding: _Binding, scope: LessonGitScope, args: argparse.Namespace) -> dict:
+    candidate, sidecars = _claim_inputs(binding, args)
+    if _observe_sidecars(binding, candidate) != sidecars:
+        raise ValueError("Receipt status changed.")
+    _confirm_candidate(binding, scope, candidate)
+    return sidecars.metadata(candidate)
+
+
+def _response(reader: PinnedEvidenceReader, candidate: _Candidate, args: argparse.Namespace) -> dict:
+    raw = reader(args.response[0], _MAX_CARD, expected_sha256=args.response_sha256[0])
+    value = decode_local_json(raw, max_depth=4)
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+            or not _reviewer(value.get("reviewer"), candidate.card) or not _text(value.get("reason"), 240)):
+        raise ValueError("Review response unconfirmed.")
+    expected = {"schema_version": 1, "kind": "lesson_review_response_v1", "id": candidate.card["id"],
+                "project_sha256": candidate.header.digest, "card_sha256": candidate.pin,
+                "fix_commit": candidate.card["fix_commit"], "test_path": candidate.card["test_path"],
+                "test_name": candidate.card["test_name"], "reviewer": value["reviewer"],
+                "decision": "approve_for_manual_suggestion", "reason": value["reason"]}
+    if value != expected:
+        raise ValueError("Review response does not match the candidate.")
+    return expected
+
+
+def _review_evidence(repository: LocalGit, card: dict) -> dict:
+    fix = card["fix_commit"]
+    tree = repository.tree(fix)
+    blobs: dict[str, str] = {}
+    test_data = None
+    for path in sorted(_scope_paths(card)):
+        oid = repository.regular_blob_at(tree, path, expected_mode="100644")
+        data = repository.blob(oid, MAX_SOURCE_BYTES)
+        if len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
+            raise ValueError("Pinned Python blob unconfirmed.")
+        blobs[path] = oid
+        if path == card["test_path"]:
+            test_data = data
+    if test_data is None:
+        raise ValueError("Test source unconfirmed.")
+    locations, issue = definition_locations(test_data, max_tokens=CONTEXT_MAX_TOKENS)
+    selected = locations.get(card["test_name"])
+    if issue is not None or selected is None or selected.conditional or monotonic() >= repository.deadline:
+        raise ValueError("Named static test definition unconfirmed.")
+    return {"fix_commit": fix, "fix_tree": tree, "blobs": blobs,
+            "test_definition": {"path": card["test_path"], "name": card["test_name"],
+                                "blob": blobs[card["test_path"]], "line": selected.def_line}}
+
+
+@dataclass(frozen=True)
+class _RecordRequest:
+    candidate: _Candidate
+    prior: _Sidecars
+    kind: _RecordKind
+    record: dict
+    reader: PinnedEvidenceReader | None = None
+
+
+def _publish_record(binding: _Binding, scope: LessonGitScope, request: _RecordRequest) -> dict:
+    candidate, prior, kind = request.candidate, request.prior, request.kind
+    name = _sidecar_name(candidate, kind)
+    data = _canonical(request.record)
+    if len(data) > _MAX_STORED:
+        raise ValueError("Receipt exceeds storage limit.")
+
+    def inputs_current() -> None:
+        _confirm_candidate(binding, scope, candidate)
+        if request.reader is not None:
+            request.reader.confirm()
+
+    def current() -> None:
+        if _observe_sidecars(binding, candidate) != prior:
+            raise ValueError("Receipt slots changed before publication.")
+        inputs_current()
+
+    def reopen() -> BoundPlanBytes:
+        after = _observe_sidecars(binding, candidate)
+        target, other, expected_other = ((after.review, after.retired, prior.retired) if kind == "review"
+                                         else (after.retired, after.review, prior.review))
+        if not target.valid or target.file is None or target.file.data != data or other != expected_other:
+            raise ValueError("Receipt slots changed after possible publication.")
+        inputs_current()
+        return target.file
+
+    saved = publish_plan_bytes(binding.state, _path(binding.state, name), data, current=current, reopen=reopen)
+    observed = _Sidecar(saved)
+    result = _Sidecars(observed, prior.retired) if kind == "review" else _Sidecars(prior.review, observed)
+    return result.metadata(candidate)
+
+
+def _review(binding: _Binding, repository: LocalGit, scope: LessonGitScope, args: argparse.Namespace) -> dict:
+    candidate, prior = _claim_inputs(binding, args)
+    prior.require_new("review")
+    reader = PinnedEvidenceReader()
+    response = _response(reader, candidate, args)
+    observed = _review_evidence(repository, candidate.card)
+    record = _record_base(candidate, "review", response["reason"], datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    record.update(response_sha256=args.response_sha256[0], reviewer=response["reviewer"], **observed)
+    return _publish_record(binding, scope, _RecordRequest(candidate, prior, "review", record, reader))
+
+
+def _retire(binding: _Binding, scope: LessonGitScope, args: argparse.Namespace) -> dict:
+    candidate, prior = _claim_inputs(binding, args)
+    prior.require_new("retired")
+    record = _record_base(candidate, "retired", args.reason[0], datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    return _publish_record(binding, scope, _RecordRequest(candidate, prior, "retired", record))
 
 
 class _Parser(argparse.ArgumentParser):
@@ -253,6 +522,35 @@ def _local_path(value: str, *, absolute: bool) -> None:
         raise ValueError("Invalid explicit path.")
 
 
+def _claim_modes(modes) -> None:
+    for name in ("review", "retire", "status"):
+        mode = modes.add_parser(name, allow_abbrev=False)
+        mode.add_argument("--id", action="append", required=True)
+        mode.add_argument("--card-sha256", action="append", required=True)
+        if name == "review":
+            mode.add_argument("--response", action="append", required=True)
+            mode.add_argument("--response-sha256", action="append", required=True)
+            mode.add_argument("--attest-review-source", action="count", default=0)
+        elif name == "retire":
+            mode.add_argument("--reason", action="append", required=True)
+            mode.add_argument("--confirm-retire", action="count", default=0)
+
+
+def _claim_arguments(args: argparse.Namespace, parser: _Parser) -> None:
+    if args.operation not in _CLAIM_MODES:
+        return
+    if (len(args.id) != 1 or not _lesson_id(args.id[0]) or len(args.card_sha256) != 1
+            or not is_input_revision(args.card_sha256[0])):
+        parser.error("Expected one exact pinned candidate.")
+    if args.operation == "review":
+        if (len(args.response) != 1 or len(args.response_sha256) != 1
+                or not is_input_revision(args.response_sha256[0]) or args.attest_review_source != 1):
+            parser.error("Expected one pinned and attested response.")
+        _local_path(args.response[0], absolute=False)
+    elif args.operation == "retire" and (len(args.reason) != 1 or not _text(args.reason[0], 240) or args.confirm_retire != 1):
+        parser.error("Expected one explicit retirement reason and confirmation.")
+
+
 def _arguments(argv: list[str]) -> argparse.Namespace:
     parser = _Parser(prog="project_controller lessons", allow_abbrev=False,
                      description="Store owner-local regression candidates without creating approvals.")
@@ -266,6 +564,7 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
     add.add_argument("--confirm-sanitized", action="count", default=0)
     show = modes.add_parser("show", allow_abbrev=False)
     show.add_argument("--id", action="append", required=True)
+    _claim_modes(modes)
     args = parser.parse_args(argv)
     if any(len(values) != 1 for values in (args.state_dir, args.repository, args.repo)):
         parser.error("Expected one explicit binding.")
@@ -280,23 +579,36 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
             _local_path(args.file[0], absolute=False)
         if args.operation == "show" and (len(args.id) != 1 or not _lesson_id(args.id[0])):
             parser.error("Expected one candidate ID.")
+        _claim_arguments(args, parser)
     except (ValueError, GitHubError):
         parser.error("Invalid explicit binding or input.")
     return args
+
+
+def _execute(args: argparse.Namespace, binding: _Binding, repository: LocalGit, scope: LessonGitScope) -> dict:
+    if args.operation == "init":
+        return _initialize(binding, scope)
+    if args.operation == "add":
+        return _add(binding, repository, scope, args)
+    if args.operation == "show":
+        return _show(binding, scope, args.id[0])
+    if args.operation == "review":
+        return _review(binding, repository, scope, args)
+    if args.operation == "retire":
+        return _retire(binding, scope, args)
+    return _status(binding, scope, args)
 
 
 def lessons_command(argv: list[str]) -> int:
     args = _arguments(argv)
     report = {"kind": "lesson_registry_v1", "operation": args.operation, "evidence": "unverified",
               "authority": "not_evaluated", "acceptance": "not_evaluated", "authorization": "not_evaluated"}
+    if args.operation in _CLAIM_MODES:
+        report.update(integrity="unconfirmed", freshness="not_evaluated", reviewer_identity="declared_not_authenticated",
+                      test_execution="not_observed")
     try:
         binding, repository, scope = _bind(args.state_dir[0], args.repository[0], args.label)
-        if args.operation == "init":
-            result = _initialize(binding, scope)
-        elif args.operation == "add":
-            result = _add(binding, repository, scope, args)
-        else:
-            result = _show(binding, scope, args.id[0])
+        result = _execute(args, binding, repository, scope)
     except PublicationUnconfirmed:
         result, code = {"status": "publication_unconfirmed"}, 4
     except (OSError, ValueError, GitHubError, subprocess.SubprocessError, NotImplementedError):
@@ -305,6 +617,8 @@ def lessons_command(argv: list[str]) -> int:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
     else:
-        code = 0
+        code = 4 if result.get("integrity") == "unconfirmed" else 0
+    if args.operation in _CLAIM_MODES:
+        result.setdefault("test_definition_observed", None)
     print(json.dumps({**report, **result}, ensure_ascii=True, separators=(",", ":")))
     return code
