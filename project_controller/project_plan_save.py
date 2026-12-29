@@ -166,9 +166,15 @@ class _PublishedObservation(Protocol):
 _T = TypeVar("_T", bound=_PublishedObservation)
 
 
+def _before_publish(check: Callable[[], None] | None) -> None:
+    if check is not None:
+        check()
+
+
 def publish_plan_bytes(project: DirectoryRef, path: str, data: bytes, *,
-                       current: Callable[[], None], reopen: Callable[[], _T], max_bytes: int = MAX_BYTES) -> _T:
-    """Publish exactly one new plan; callers provide their own fresh source verification."""
+                       current: Callable[[], None], reopen: Callable[[], _T], max_bytes: int = MAX_BYTES,
+                       before_publish: Callable[[], None] | None = None) -> _T:
+    """Publish exactly one new plan; optional final check follows staged byte verification."""
     name = _name(project, path)
     digest = hashlib.sha256(data).hexdigest()
     publication_possible = False
@@ -184,6 +190,7 @@ def publish_plan_bytes(project: DirectoryRef, path: str, data: bytes, *,
                           else read_bound_file(project, staged_path, max_bytes))
                 if staged.digest != digest or (staged.stamp.device, staged.stamp.inode) != identity:
                     raise PlanViewError("Временная запись не подтверждена.")
+                _before_publish(before_publish)
                 publication_possible = True
                 try:
                     _publish(temp, target, parent)

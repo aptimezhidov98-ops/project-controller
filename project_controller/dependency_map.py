@@ -4,6 +4,7 @@ import argparse
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
@@ -31,7 +32,8 @@ from .dependency_metadata import (
     span,
     valid_file,
 )
-from .git_change_inventory import LocalGit, exact_oid, git_blob_digest
+from .git_blob_batch import _MAX_OBJECTS
+from .git_change_inventory import LocalGit, TreePythonFile, exact_oid, git_blob_digest
 from .json_input import decode_local_json
 from .lesson_git_scope import LessonGitScope, confirm_state_ancestry
 from .lessons import _private_access, _read_private
@@ -128,10 +130,9 @@ def _snapshot_metadata(observed: BoundPlanBytes, binding: _Binding, repository: 
     return value
 
 
-def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> Record:
+def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> tuple[Record, Graph]:
     value = _snapshot_metadata(observed, binding, repository)
-    _confirm_prior_suggestions(value)
-    return value
+    return value, _confirm_prior_suggestions(value)
 
 
 def _confirm_prior_listing(repository: LocalGit, prior: Record) -> None:
@@ -150,7 +151,7 @@ def _confirm_prior_listing(repository: LocalGit, prior: Record) -> None:
             raise ValueError("Prior file identity unconfirmed.")
 
 
-def _confirm_prior_suggestions(prior: Record) -> None:
+def _confirm_prior_suggestions(prior: Record) -> Graph:
     graph = resolve(prior["files"])
     for row in prior["suggestions"]:
         if row["status"] == "stale":
@@ -159,16 +160,41 @@ def _confirm_prior_suggestions(prior: Record) -> None:
         expected = semantic_record(original, graph, response_pin=row["response_sha256"], commit=row["commit"], tree=row["tree"])
         if expected != row:
             raise ValueError("Prior semantic endpoints unconfirmed.")
+    return graph
 
 
-def _read_file(repository: LocalGit, path: str, oid: str) -> Record:
+def _check_deadline(repository: LocalGit, *, reserve: float = 0) -> None:
+    if monotonic() >= repository.deadline - reserve:
+        raise DependencyLimit("Local dependency observation deadline exceeded.")
+
+
+def _read_file(path: str, oid: str, data: bytes | None) -> Record:
     try:
-        data = repository.blob(oid, MAX_SOURCE_BYTES)
-        if len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
+        if data is None or len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
             raise ValueError("Unconfirmed blob bytes.")
         return parse_file(path, oid, data)
     except _ERRORS:
         return empty_file(path, oid, "unreadable", "read_unavailable_or_size_limit")
+
+
+def _cached_file(entry: TreePythonFile, old: dict[str, Record]) -> Record | None:
+    existing = old.get(entry.path)
+    return existing if existing and existing["blob"] == entry.blob and existing["status"] == "parsed" else None
+
+
+def _read_windows(repository: LocalGit, entries: list[TreePythonFile], old: dict[str, Record]) -> Iterator[tuple[TreePythonFile, Record | None, bytes | None]]:
+    # Only the current bounded window is prefetched. Cached paths and
+    # unsupported entries do not request blobs; equal OIDs still get separate
+    # path-dependent parses in _scan. Group errors abort the observation.
+    for offset in range(0, len(entries), _MAX_OBJECTS):
+        _check_deadline(repository, reserve=1)
+        prepared = [(entry, _cached_file(entry, old)) for entry in entries[offset:offset + _MAX_OBJECTS]]
+        oids = tuple(dict.fromkeys(entry.blob for entry, existing in prepared if entry.blob is not None and existing is None))
+        found = repository.blobs(oids, MAX_SOURCE_BYTES) if oids else {}
+        if set(found) != set(oids):
+            raise ValueError("Unconfirmed local Git batch slots.")
+        for entry, existing in prepared:
+            yield entry, existing, found[entry.blob] if entry.blob is not None and existing is None else None
 
 
 def _scan(repository: LocalGit, tree: str, prior: Record | None) -> tuple[list[Record], Record, Record]:
@@ -179,18 +205,16 @@ def _scan(repository: LocalGit, tree: str, prior: Record | None) -> tuple[list[R
     metrics: Record = {"read": 0, "parse_attempts": 0, "parsed": 0, "reused": 0, "reused_paths": []}
     files = []
     metadata_bytes = 0
-    for entry in allowed[:_MAX_FILES]:
-        if monotonic() >= repository.deadline - 1:
-            break
-        existing = old.get(entry.path)
+    for entry, existing, data in _read_windows(repository, allowed[:_MAX_FILES], old):
+        _check_deadline(repository, reserve=1)
         if entry.blob is None:
             row = empty_file(entry.path, None, "unsupported", "unsupported_entry")
-        elif existing and existing["blob"] == entry.blob and existing["status"] == "parsed":
+        elif existing is not None:
             row = dict(existing)
             metrics["reused"] += 1
             metrics["reused_paths"].append(entry.path)
         else:
-            row = _read_file(repository, entry.path, entry.blob)
+            row = _read_file(entry.path, entry.blob, data)
             metrics["read"] += 1
             metrics["parsed"] += row["status"] == "parsed"
             metrics["parse_attempts"] += row["status"] in ("parsed", "unparsed")
@@ -243,11 +267,10 @@ def _coverage(files: list[Record], counts: Record, changes: list[Record], filter
             "semantic": "not_evaluated", "runtime": "not_observed"}
 
 
-def _report(commit: str, tree: str, prior: Record | None, files: list[Record], counts: Record, metrics: Record,
+def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None, files: list[Record], counts: Record, metrics: Record,
             changes: list[Record], filtered_changes: int, diff_known: bool, focus: str | None,
             suggestion_input: BoundPlanBytes | None) -> tuple[Record, list[Record]]:
     graph = resolve(files)
-    previous = resolve(prior["files"]) if prior else None
     changed = {row["path"] for row in changes if row["path"].endswith(".py")}
     seeds = set(changed)
     if focus is not None:
@@ -308,16 +331,19 @@ def _report(commit: str, tree: str, prior: Record | None, files: list[Record], c
 
 def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
              pins: list[tuple[list[str], BoundPlanBytes]]) -> BoundPlanBytes:
+    _check_deadline(scope.repository)
     if len(data) > _MAX_BYTES:
         raise DependencyLimit("Artifact exceeds resource limit.")
     pin = sha(data)
     name = f"{prefix}-{pin}.json"
     path = str(Path(binding.state.path) / name)
     def current() -> None:
+        _check_deadline(scope.repository)
         scope.confirm()
         for pair, observed in pins:
             confirm_bound_file(binding.state, pair[0], observed.stamp)
         binding.confirm()
+        _check_deadline(scope.repository)
     def reopen() -> BoundPlanBytes:
         current()
         result = _read_private(binding.state, name, _MAX_BYTES)
@@ -329,7 +355,8 @@ def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
     try:
         Path(path).lstat()
     except FileNotFoundError:
-        return publish_plan_bytes(binding.state, path, data, current=current, reopen=reopen, max_bytes=_MAX_BYTES)
+        return publish_plan_bytes(binding.state, path, data, current=current, reopen=reopen, max_bytes=_MAX_BYTES,
+                                  before_publish=lambda: _check_deadline(scope.repository))
     return reopen()
 
 
@@ -366,19 +393,21 @@ def _observe(args: argparse.Namespace) -> Record:
     tree = repository.tree(commit)
     pins = []
     prior = None
+    previous = None
     suggestion = None
     if args.previous:
         selected = args.previous[0]
         observed = _read_pin(binding.state, selected, index=True)
         pins.append((selected, observed))
-        prior = _snapshot(observed, binding, repository)
+        prior, previous = _snapshot(observed, binding, repository)
     if args.suggestions:
         selected = args.suggestions[0]
         suggestion = _read_pin(binding.state, selected, index=False)
         pins.append((selected, suggestion))
     files, counts, metrics = _scan(repository, tree, prior)
+    _check_deadline(repository)
     changes, filtered, diff_known = _changes(repository, tree, prior)
-    report, suggestions = _report(commit, tree, prior, files, counts, metrics, changes, filtered, diff_known,
+    report, suggestions = _report(commit, tree, prior, previous, files, counts, metrics, changes, filtered, diff_known,
                                   args.focus[0] if args.focus else None, suggestion)
     content = {"schema_version": 1, "kind": "dependency_index_v1", "binding": binding.digest, "analyzer": ANALYZER,
                "commit": commit, "tree": tree, "files": files, "counts": counts, "suggestions": suggestions}
@@ -387,9 +416,11 @@ def _observe(args: argparse.Namespace) -> Record:
     # overwrite it or silently substitute another result.
     index = canonical(content)
     data = _artifact_bytes(report, index)
+    _check_deadline(repository)
     index_file = _publish(binding, scope, index, "dependency-map", pins)
     index_path = str(Path(binding.state.path) / f"dependency-map-{index_file.digest}.json")
     pins.append(([index_path, index_file.digest], index_file))
+    _check_deadline(repository)
     observed = _publish(binding, scope, data, "dependency-report", pins)
     return report if args.full else _summary(report, observed)
 
