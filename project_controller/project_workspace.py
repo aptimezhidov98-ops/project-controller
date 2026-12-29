@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -11,6 +12,7 @@ from threading import Thread
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
+from .dependency_links import OPERATION, DependencyLinksRequest, run_operation
 from .project_plan_view import PlanObservation
 from .project_resources import ProjectResourcePanel
 from .project_task_panel import ProjectTaskPanel
@@ -37,6 +39,7 @@ _LOCAL = "Текст сохраняется на этом компьютере. 
 _CHAT_BOUNDARY = ("ИИ не подключён: ответов и отправки нет. Чат и заметки используют одну локальную историю; "
                   "поручения не становятся задачами автоматически.")
 _CHAT_EMPTY = "Локальный план в этой беседе ещё не сверен."
+_LINKS_EMPTY = "Связи функции в этой беседе ещё не запрошены."
 
 _SECTIONS = {
     "work": "Рабочая область",
@@ -185,12 +188,14 @@ class ProjectWorkspace:
         choose_folder: Callable[[], str] | None = None,
         decide: Callable[[], bool | None] | None = None,
         choose_task_file: Callable[[str, str], str] | None = None,
+        choose_dependency_links: Callable[[Project], DependencyLinksRequest | None] | None = None,
     ) -> None:
         self.parent, self.root = parent, root
         self.store_factory = store_factory
         self.choose_folder = choose_folder or self._pick_folder
         self.decide = decide or self._decide
         self.choose_task_file = choose_task_file
+        self.choose_dependency_links = choose_dependency_links or self._pick_dependency_links
         self.store: WorkspaceStore | None = None
         self.project: Project | None = None
         self.available = False
@@ -205,6 +210,8 @@ class ProjectWorkspace:
         self._chat_scope: tuple[Project, str] | None = None
         self._chat_snapshot: tuple[PlanObservation, str | None] | None = None
         self._chat_sequence = 0
+        self._links_scope: tuple[Project, str] | None = None
+        self._links_sequence = 0
         self._busy = False
         self._results: SimpleQueue[Callable[[], None]] = SimpleQueue()
         self.status = tk.StringVar(value="Открываю локальное хранилище…")
@@ -469,6 +476,77 @@ class ProjectWorkspace:
         self.chat_result_label = ttk.Label(self.chat_action_card, textvariable=self.chat_plan_status,
                                            style="ProjectCard.TLabel", justify="left", wraplength=420)
         self.chat_result_label.grid(row=2, sticky="ew")
+        self.chat_links_button = ttk.Button(self.chat_action_card, text="Связи функции…", command=self.observe_chat_links)
+        self.chat_links_button.grid(row=3, sticky="w", pady=(10, 4))
+        self.chat_links_status = tk.StringVar(value=_LINKS_EMPTY)
+        self.chat_links_label = ttk.Label(self.chat_action_card, textvariable=self.chat_links_status,
+                                          style="ProjectCard.TLabel", justify="left", wraplength=420)
+        self.chat_links_label.grid(row=4, sticky="ew")
+
+    def _pick_dependency_links(self, project: Project) -> DependencyLinksRequest | None:
+        from tkinter import filedialog, simpledialog
+
+        file = filedialog.askopenfilename(parent=self.root, title="Выберите отчёт из личной папки карты",
+                                          filetypes=(("Отчёт карты JSON", "dependency-report-*.json"),))
+        if not file:
+            return None
+        values = []
+        for title, prompt in (("SHA-256 отчёта", "Введите точный SHA-256 из сводки карты."),
+                              ("Дерево Git", "Введите точный tree из сводки карты."),
+                              ("Путь", "Точный относительный путь Python в карте, например pkg/use.py."),
+                              ("Функция", "Точное локальное имя из карты, например wrapper или Class.method.")):
+            value = simpledialog.askstring(title, prompt, parent=self.root)
+            if value is None:
+                return None
+            values.append(value)
+        pin, tree, path, symbol = values
+        return DependencyLinksRequest(project.path, str(Path(file).parent), tree, file, pin, path, symbol, project=project)
+
+    def _links_current(self, token: int, scope: tuple[Project, str]) -> bool:
+        return (token == self._links_sequence and scope == self._links_scope and scope == self._chat_context()
+                and self.section == "chat" and not self._index and self.available)
+
+    def observe_chat_links(self) -> None:
+        scope = self._chat_context()
+        if (scope is None or self.section != "chat" or self._index or self._busy
+                or not self.available or self.tasks.editor is not None):
+            return
+        self._links_sequence += 1
+        token = self._links_sequence
+        self._links_scope = scope
+        self.chat_links_status.set("Выберите точный локальный отчёт и закреплённые входы…")
+        try:
+            request = self.choose_dependency_links(scope[0])
+        except Exception:  # noqa: BLE001 - picker failures do not expose local paths.
+            if self._links_current(token, scope):
+                self.chat_links_status.set("RECHECK: выбор отчёта не подтверждён.")
+            return
+        if not self._links_current(token, scope) or self._busy or self.tasks.editor is not None:
+            return
+        if request is None:
+            self.chat_links_status.set("Выбор отменён. Чтение не выполнено.")
+            return
+        if request.project != scope[0] or request.repository != scope[0].path:
+            self.chat_links_status.set("RECHECK: выбран другой проект.")
+            return
+        self.chat_links_status.set("Читаю закреплённый отчёт…")
+        self._start(partial(run_operation, OPERATION, request), partial(self._chat_links_observed, token, scope),
+                    failure=partial(self._chat_links_failed, token, scope))
+
+    def _chat_links_observed(self, token: int, scope: tuple[Project, str], result: dict[str, object]) -> None:
+        if self._links_current(token, scope):
+            status = {"observed": "Закреплённое наблюдение", "incomplete": "Неполное наблюдение", "recheck": "RECHECK: не подтверждено"}
+            text = status.get(str(result.get("status")), "RECHECK: не подтверждено")
+            if result.get("connection_status") == "no_recorded_connections_in_scope":
+                text += " · В данной выборке связи не записаны; это не доказывает их отсутствие."
+            self.chat_links_status.set(text + "\nНе ответ ИИ, не разрешение запуска.\n"
+                                       + json.dumps(result, ensure_ascii=False, indent=1))
+        self._refresh()
+
+    def _chat_links_failed(self, token: int, scope: tuple[Project, str], _message: str) -> None:
+        if self._links_current(token, scope):
+            self.chat_links_status.set("RECHECK: чтение отчёта не подтверждено.")
+        self._refresh()
 
     def _chat_context(self) -> tuple[Project, str] | None:
         if self.project is None or self.conversation_id is None:
@@ -519,6 +597,10 @@ class ProjectWorkspace:
             if not self.available or self.tasks.observation is not plan or self.tasks.task_id != task_id:
                 self._chat_snapshot = None
                 self.chat_plan_status.set("Прежний снимок устарел относительно выбранного плана или задачи. Сверьте заново.")
+        if self._links_scope is not None and (self._links_scope != self._chat_context() or not self.available):
+            self._links_scope = None
+            self._links_sequence += 1
+            self.chat_links_status.set(_LINKS_EMPTY)
 
     def _update_dashboard(self) -> None:
         plan = self.tasks.observation
@@ -600,6 +682,7 @@ class ProjectWorkspace:
     def _wrap_center(self, title, width: int) -> None:
         title.configure(wraplength=max(1, width))
         self.chat_result_label.configure(wraplength=max(1, width - 32))
+        self.chat_links_label.configure(wraplength=max(1, width - 32))
         self.notice.configure(wraplength=max(1, width))
         if width < self.save_button.winfo_reqwidth() + self.copy_button.winfo_reqwidth() + 16:
             self.copy_button.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
@@ -1078,6 +1161,7 @@ class ProjectWorkspace:
             (self.save_button, editing or (ready and self.pending is not None)),
             (self.copy_button, ready and self.conversation_id is not None),
             (self.chat_plan_button, editing and self.section == "chat" and not self._index),
+            (self.chat_links_button, editing and self.section == "chat" and not self._index),
         )
         for button, enabled in states:
             button.configure(state="normal" if enabled else "disabled")

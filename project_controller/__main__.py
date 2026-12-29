@@ -9,6 +9,7 @@ from .activity import activity_command
 from .added_python import observe_added_python_command
 from .claim import claim_command
 from .coverage import branch_coverage
+from .dependency_links import dependency_links_command
 from .dependency_map import dependency_map_command
 from .diagnostics import diagnose_failures
 from .diff_coverage import diff_coverage_command
@@ -341,6 +342,7 @@ _LOCAL_COMMANDS = {
     "budget-checkpoint": _run_budget_checkpoint,
     "budget-reserve": _run_budget_reserve,
     "claim": claim_command,
+    "dependency-links": dependency_links_command,
     "dependency-map": dependency_map_command,
     "diff-coverage": diff_coverage_command,
     "dispatch": dispatch_command,
