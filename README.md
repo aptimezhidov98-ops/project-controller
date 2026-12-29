@@ -1548,8 +1548,20 @@ and analyzer profile (including the interpreter version) can reuse successful
 parse metadata; unreadable/unparsed slots are observed again. A different
 analyzer profile requires a fresh build without the old `--previous` index.
 All endpoints are resolved anew against the current listing. Reused metadata is advisory and does
-**not** assert the old blob bytes remain readable today. Every newly read blob
-is checked against its Git identity. `--focus pkg/module.py` adds a concrete
+**not** assert the old blob bytes remain readable today. Newly read blobs use
+bounded, lazy windows of at most 48 permitted paths, preflighted by the existing
+Git batch reader. Cached paths and unsupported slots request no blob. Equal blob
+IDs in a window can share bytes but each path is parsed separately. Every newly
+read blob is checked against its Git identity and the source-size limit; empty
+bytes are valid, missing/oversized/nonblob slots remain unreadable. The `read`
+metric still counts path observations, not Git subprocess calls; a bounded
+window may be prefetched before the metadata size limit stops selection.
+A group framing/read failure or exhausted observation deadline does not fall
+back to individual reads or publish a new confirmed report. The deadline is
+checked after staged bytes are verified, immediately before no-clobber
+publication; a failure after the first immutable index was published can still
+leave that index. The already verified previous graph is reused within the
+same invocation for report construction, not across calls. `--focus pkg/module.py` adds a concrete
 review root. The prior tree also supplies a comparison: additions, deletions,
 mode changes and renames (delete/add), including safe non-Python changed paths.
 

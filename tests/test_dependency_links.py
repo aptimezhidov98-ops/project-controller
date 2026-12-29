@@ -58,6 +58,7 @@ class DependencyLinksTests(unittest.TestCase):
         from project_controller.dependency_links import run_operation
         before = {p.name: p.read_bytes() for p in self.state.iterdir()}
         with (patch.object(LocalGit, "blob", side_effect=AssertionError("source read")),
+              patch.object(LocalGit, "blobs", side_effect=AssertionError("source batch read")),
               patch.object(dependency_graph, "resolve", side_effect=AssertionError("graph rebuild")),
               patch("project_controller.dependency_map.resolve", side_effect=AssertionError("graph rebuild")),
               patch("project_controller.dependency_map.publish_plan_bytes", side_effect=AssertionError("artifact write"))):
@@ -184,12 +185,14 @@ class DependencyLinksTests(unittest.TestCase):
             self.assertEqual(code, 2)
 
     def test_unreadable_source_is_not_a_zero_connection_claim(self):
-        from project_controller import dependency_map
-        from project_controller.dependency_metadata import empty_file
-        actual = dependency_map._read_file
-        def read(repository, path, oid):
-            return empty_file(path, oid, "unreadable", "read_unavailable_or_size_limit") if path == "pkg/core.py" else actual(repository, path, oid)
-        with patch.object(dependency_map, "_read_file", side_effect=read):
+        oid = self.repo.git("rev-parse", self.fixture.base + ":pkg/core.py")
+        actual = LocalGit.blobs
+        def read(repository, oids, limit):
+            result = actual(repository, oids, limit)
+            if oid in result:
+                result[oid] = None
+            return result
+        with patch.object(LocalGit, "blobs", autospec=True, side_effect=read):
             report = self.report()
         value = self.call(report, path="pkg/core.py", symbol="calculate")
         self.assertEqual(value["reason"], "source_unreadable")

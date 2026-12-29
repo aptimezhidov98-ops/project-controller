@@ -96,21 +96,265 @@ class DependencyMapTests(unittest.TestCase):
         previous = self.index(before)
         self.repo.put("pkg/core.py", b"def calculate():\n    return 2\n")
         current = self.repo.commit()
-        actual = LocalGit.blob
+        actual = LocalGit.blobs
         reads = []
-        def read(repo, oid, limit):
-            reads.append(oid)
-            return actual(repo, oid, limit)
-        with patch.object(LocalGit, "blob", autospec=True, side_effect=read):
+        def read(repo, oids, limit):
+            reads.extend(oids)
+            return actual(repo, oids, limit)
+        with (patch.object(LocalGit, "blobs", autospec=True, side_effect=read),
+              patch.object(LocalGit, "blob", side_effect=AssertionError("individual blob read"))):
             incremental = self.call(current, "--previous", *previous, code=4)
         self.assertEqual(incremental["metrics"]["reused"], 4)  # malformed/dynamic metadata may be reusable; failures not read as proof.
         self.assertEqual(incremental["metrics"]["read"], 2)
         self.assertEqual(len(reads), 2)
+        self.assertEqual(set(reads), {self.repo.git("rev-parse", current + ":pkg/core.py"),
+                                      self.repo.git("rev-parse", current + ":pkg/malformed.py")})
         self.assertEqual(sum(row["source"] == "pinned_metadata_not_reread" for row in incremental["source_observations"]), 4)
         rebuilt = self.call(current, code=4)
         self.assertEqual(incremental["graph_sha256"], rebuilt["graph_sha256"])
         self.assertEqual(incremental["relevant_paths"], ["pkg/core.py", "pkg/use.py", "tests/test_use.py"])
         self.assertEqual(incremental["changes"], [{"path": "pkg/core.py", "status": "modified"}])
+
+    def _many_paths(self):
+        for number in range(49):
+            self.repo.put(f"pkg/many_{number:02}.py", f"def value():\n    return {number}\n".encode())
+        return self.repo.commit()
+
+    def test_lazy_batch_windows_and_real_slot_parity_with_individual_read(self):
+        from project_controller import dependency_map
+        from project_controller.quality_report import MAX_SOURCE_BYTES
+        self.repo.git("config", "gc.auto", "0")  # fixture objects remain loose
+        self._many_paths()
+        duplicate = b"from .core import calculate\n"
+        self.repo.put("pkg/a/use.py", duplicate)
+        self.repo.put("pkg/b/use.py", duplicate)
+        self.repo.put("pkg/empty.py", b"")
+        self.repo.put("pkg/oversized.py", b"#" + b"x" * MAX_SOURCE_BYTES)
+        self.repo.put("pkg/missing.py", b"# unique absent blob\n")
+        self.repo.put("link-target.txt", b"qa non-regular entry target")
+        revision = self.repo.commit()
+        missing = self.repo.git("rev-parse", revision + ":pkg/missing.py")
+        link = self.repo.git("rev-parse", revision + ":link-target.txt")
+        self.repo.git("update-index", "--add", "--cacheinfo", f"120000,{link},pkg/link.py")
+        self.repo.git("commit", "--no-gpg-sign", "-qm", "pinned nonregular entry")
+        revision = self.repo.git("rev-parse", "HEAD")
+        missing_blob = self.repo.root / ".git" / "objects" / missing[:2] / missing[2:]
+        missing_blob.chmod(0o600)  # writable on Windows; only this synthetic object
+        missing_blob.unlink()
+        filtered = self.repo.git("rev-parse", revision + ":secrets/private.py")
+        same = self.repo.git("rev-parse", revision + ":pkg/a/use.py")
+        actual = LocalGit.blobs
+        groups = []
+        def batch(repo, oids, limit):
+            groups.append(oids)
+            return actual(repo, oids, limit)
+        with (patch.object(LocalGit, "blobs", autospec=True, side_effect=batch),
+              patch.object(LocalGit, "blob", side_effect=AssertionError("individual blob read"))):
+            result = self.call(revision, code=4)
+        self.assertEqual(len(groups), 2)
+        self.assertTrue(all(0 < len(group) <= 48 for group in groups))
+        flat = [oid for group in groups for oid in group]
+        self.assertNotIn(link, flat)
+        self.assertNotIn(filtered, flat)
+        self.assertEqual(flat.count(same), 1)
+        index_path, _ = self.index(result)
+        files = {row["path"]: row for row in json.loads(index_path.read_bytes())["files"]}
+        self.assertEqual(files["pkg/empty.py"]["status"], "parsed")
+        self.assertEqual(files["pkg/missing.py"]["status"], "unreadable")
+        self.assertEqual(files["pkg/oversized.py"]["status"], "unreadable")
+        self.assertEqual(files["pkg/link.py"]["status"], "unsupported")
+        self.assertEqual(files["pkg/malformed.py"]["status"], "unparsed")
+        self.assertEqual(files["pkg/a/use.py"]["blob"], files["pkg/b/use.py"]["blob"])
+        self.assertEqual(files["pkg/a/use.py"]["imports"][0][0], "pkg.a.core")
+        self.assertEqual(files["pkg/b/use.py"]["imports"][0][0], "pkg.b.core")
+        self.assertEqual(result["metrics"]["read"], len(files) - 1)  # path count, not Git request count
+        def individual(repo, oids, limit):
+            data = {}
+            for oid in oids:
+                try:
+                    data[oid] = repo.blob(oid, limit)
+                except dependency_map._ERRORS:
+                    data[oid] = None
+            return data
+        # Same exact project/tree/binding and two read strategies, no metric or byte drift.
+        original_bytes = index_path.read_bytes()
+        with patch.object(LocalGit, "blobs", autospec=True, side_effect=individual):
+            other = self.call(revision, code=4)
+        self.assertEqual(other, result)
+        self.assertEqual(self.index(other)[0].read_bytes(), original_bytes)
+
+    def test_cached_group_no_read_and_invalid_batch_slots_are_not_parsed(self):
+        from project_controller import dependency_map
+        from project_controller.git_change_inventory import TreePythonFile
+        from project_controller.quality_report import MAX_SOURCE_BYTES
+        for name in ("pkg/malformed.py", "pkg/dynamic.py", "secrets/private.py"):
+            (self.repo.root / name).unlink()
+        revision = self.repo.commit()
+        initial = self.call(revision, code=0)
+        with patch.object(LocalGit, "blobs", side_effect=AssertionError("cached group read")):
+            reused = self.call(revision, "--previous", *self.index(initial), code=0)
+        self.assertEqual(reused["metrics"]["read"], 0)
+        self.assertEqual(reused["metrics"]["parsed"], 0)
+        self.assertEqual(reused["metrics"]["reused"], 4)
+        # Simulate the shared batch reader's known individual None slot (missing,
+        # nonblob or oversized) and unexpected bytes after a valid header.
+        from project_controller.git_change_inventory import git_blob_digest
+        empty = git_blob_digest(b"").hex()
+        absent, wrong_kind, wrong_digest, too_large = "1"*40, "2"*40, "3"*40, "4"*40
+        entries = [TreePythonFile(f"pkg/{name}.py", oid) for name, oid in (
+            ("empty", empty), ("absent", absent), ("nonblob", wrong_kind), ("wrong", wrong_digest), ("oversized", too_large))]
+        repository = LocalGit(str(self.repo.root))
+        with (patch.object(repository, "python_files", return_value=entries),
+              patch.object(repository, "blobs", return_value={empty: b"", absent: None, wrong_kind: None,
+                                                                wrong_digest: b"bad bytes", too_large: b"x" * (MAX_SOURCE_BYTES+1)}) as batch,
+              patch.object(repository, "blob", side_effect=AssertionError("unexpected fallback"))):
+            files, counts, metrics = dependency_map._scan(repository, initial["tree"], None)
+        batch.assert_called_once()
+        self.assertEqual({row["path"]: row["status"] for row in files}, {
+            "pkg/empty.py": "parsed", "pkg/absent.py": "unreadable", "pkg/nonblob.py": "unreadable",
+            "pkg/wrong.py": "unreadable", "pkg/oversized.py": "unreadable"})
+        self.assertEqual(metrics["read"], 5)
+        self.assertEqual(metrics["parse_attempts"], 1)
+        self.assertEqual(counts["omitted"], 0)
+
+    def test_selected_window_cap_preserves_all_listing_module_ambiguity(self):
+        from project_controller import dependency_map
+        from project_controller.git_change_inventory import (
+            TreePythonFile,
+            git_blob_digest,
+        )
+        data = b"def value():\n    return 1\n"
+        oid = git_blob_digest(data).hex()
+        omitted, filtered = "1"*40, "2"*40
+        repository = LocalGit(str(self.repo.root))
+        listing = [TreePythonFile("secrets/private.py", filtered), TreePythonFile("pkg/core/__init__.py", omitted),
+                   TreePythonFile("pkg/core.py", oid)]
+        with (patch.object(repository, "python_files", return_value=listing), patch.object(dependency_map, "_MAX_FILES", 1),
+              patch.object(repository, "blobs", return_value={oid: data}) as batch):
+            files, counts, metrics = dependency_map._scan(repository, self.repo.git("rev-parse", self.base + "^{tree}"), None)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["path"], "pkg/core.py")
+        self.assertFalse(files[0]["unique_module"])
+        self.assertEqual(counts, {"total": 3, "filtered": 1, "omitted": 1})
+        self.assertEqual(metrics["read"], 1)
+        batch.assert_called_once_with((oid,), dependency_map.MAX_SOURCE_BYTES)
+
+    def test_group_failure_and_deadline_do_not_publish_or_fallback(self):
+        from project_controller import dependency_map
+        from project_controller.git_change_inventory import InventoryError
+        revision = self._many_paths()
+        existing = self.call(self.base, code=4)
+        before = {path.name: path.read_bytes() for path in self.state.iterdir()}
+        actual = LocalGit.blobs
+        calls = []
+        def fail_second(repo, oids, limit):
+            calls.append(oids)
+            if len(calls) == 2:
+                raise InventoryError("Batch framing unavailable.")
+            return actual(repo, oids, limit)
+        with (patch.object(LocalGit, "blobs", autospec=True, side_effect=fail_second),
+              patch.object(LocalGit, "blob", side_effect=AssertionError("unexpected fallback"))):
+            failure = self.call(revision, code=4)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(failure["index_sha256"])
+        self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
+        self.index(existing)
+        def expire(repo, oids, limit):
+            found = actual(repo, oids, limit)
+            repo.deadline = 0
+            return found
+        with (patch.object(LocalGit, "blobs", autospec=True, side_effect=expire),
+              patch.object(dependency_map, "_publish", side_effect=AssertionError("expired scan publication"))):
+            failure = self.call(revision, code=4)
+        self.assertIsNone(failure["index_sha256"])
+        self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
+        repository = LocalGit(str(self.repo.root))
+        tree = repository.tree(revision)
+        with (patch.object(dependency_map, "_MAX_BYTES", 1),
+              patch.object(repository, "blobs", wraps=repository.blobs) as batches):
+            files, counts, _ = dependency_map._scan(repository, tree, None)
+        self.assertEqual(files, [])
+        self.assertGreater(counts["omitted"], 48)
+        self.assertEqual(batches.call_count, 1)  # no later window after metadata cap
+
+    def test_expiry_after_verified_temporary_write_stops_before_atomic_publication(self):
+        from project_controller import dependency_map, project_plan_save
+        actual_bind, actual_read = dependency_map._bind, project_plan_save.read_bound_file
+        repositories = []
+        def bind(*args):
+            result = actual_bind(*args)
+            repositories.append(result[1])
+            return result
+        def expire(*args, **kwargs):
+            result = actual_read(*args, **kwargs)
+            repositories[-1].deadline = 0
+            return result
+        with (patch.object(dependency_map, "_bind", side_effect=bind),
+              patch.object(project_plan_save, "read_bound_file", side_effect=expire),
+              patch.object(project_plan_save, "_publish", wraps=project_plan_save._publish) as publication):
+            failure = self.call(self.base, code=4)
+        self.assertIsNone(failure["index_sha256"])
+        publication.assert_not_called()
+        self.assertEqual(list(self.state.iterdir()), [])
+        # If time expires only while staging the report, the already published
+        # immutable index is preserved; don't falsely report a confirmed pair.
+        reads = []
+        def expire_second(*args, **kwargs):
+            result = actual_read(*args, **kwargs)
+            reads.append(result)
+            if len(reads) == 2:
+                repositories[-1].deadline = 0
+            return result
+        with (patch.object(dependency_map, "_bind", side_effect=bind),
+              patch.object(project_plan_save, "read_bound_file", side_effect=expire_second),
+              patch.object(project_plan_save, "_publish", wraps=project_plan_save._publish) as publication):
+            failure = self.call(self.base, code=4)
+        self.assertIsNone(failure["index_sha256"])
+        self.assertEqual(publication.call_count, 1)
+        paths = list(self.state.iterdir())
+        self.assertEqual(len(paths), 1)
+        self.assertTrue(paths[0].name.startswith("dependency-map-"))
+        self.assertEqual(paths[0].name, f"dependency-map-{hashlib.sha256(paths[0].read_bytes()).hexdigest()}.json")
+
+    def test_prior_graph_is_resolved_once_and_invalid_prior_suggestion_still_refuses(self):
+        from project_controller import dependency_map
+        with patch.object(dependency_map, "resolve", wraps=dependency_map.resolve) as graph:
+            first = self.call(self.base, code=4)
+        self.assertEqual(graph.call_count, 1)
+        previous = self.index(first)
+        self.repo.put("pkg/core.py", b"def calculate():\n    return 17\n")
+        current = self.repo.commit()
+        with patch.object(dependency_map, "resolve", wraps=dependency_map.resolve) as graph:
+            incremental = self.call(current, "--previous", *previous, code=4)
+        self.assertEqual(graph.call_count, 2)
+        self.assertEqual(incremental["graph_sha256"], self.call(current, code=4)["graph_sha256"])
+        prior = json.loads(previous[0].read_bytes())
+        prior["suggestions"] = [{"source": "1"*64, "target": "2"*64, "evidence": "mock_semantic_review",
+                                  "source_span": [1, 1], "target_span": [1, 1], "source_path": "pkg/use.py",
+                                  "target_path": "pkg/core.py", "status": "suggested", "response_sha256": "3"*64,
+                                  "commit": prior["commit"], "tree": prior["tree"]}]
+        data = dependency_map.canonical(prior)
+        pin = hashlib.sha256(data).hexdigest()
+        bad = self.state / f"dependency-map-{pin}.json"
+        bad.write_bytes(data)
+        bad.chmod(0o600)
+        before = {path.name: path.read_bytes() for path in self.state.iterdir()}
+        with (patch.object(dependency_map, "resolve", wraps=dependency_map.resolve) as graph,
+              patch.object(LocalGit, "blobs", side_effect=AssertionError("invalid prior read"))):
+            failure = self.call(current, "--previous", bad, pin, code=4)
+        self.assertEqual(graph.call_count, 1)
+        self.assertIsNone(failure["index_sha256"])
+        self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
+        # Even a stale suggestion still requires its original exact metadata shape.
+        prior["suggestions"][0].update(status="stale", source_span=[0, 0])
+        data = dependency_map.canonical(prior)
+        pin = hashlib.sha256(data).hexdigest()
+        bad = self.state / f"dependency-map-{pin}.json"
+        bad.write_bytes(data)
+        bad.chmod(0o600)
+        with (patch.object(dependency_map, "resolve", side_effect=AssertionError("invalid stale shape graph")),
+              patch.object(LocalGit, "blobs", side_effect=AssertionError("invalid stale shape read"))):
+            self.assertIsNone(self.call(current, "--previous", bad, pin, code=4)["index_sha256"])
 
     def test_add_delete_rename_and_ambiguity_re_resolve_unchanged_endpoints(self):
         previous = self.index(self.call(self.base, code=4))
