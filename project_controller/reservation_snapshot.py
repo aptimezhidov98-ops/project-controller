@@ -19,6 +19,7 @@ class SnapshotSelection:
     project: str
     task: str
     period: str
+    checkpoint_dir: str | None = None
 
 
 class SnapshotReport(TypedDict):
@@ -56,7 +57,7 @@ def observe_snapshot(selection: SnapshotSelection, policy: PolicyEvaluation) -> 
         return result
     budgets = scoped_budgets(selection.project, selection.task, selection.period, limits)
     try:
-        rows = read_budget_rows(selection.directory, budgets)
+        rows = read_budget_rows(selection.directory, budgets, checkpoint_dir=selection.checkpoint_dir)
     except (OSError, sqlite3.Error, ValueError, RuntimeError):
         return result
     for budget in budgets:

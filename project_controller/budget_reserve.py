@@ -25,11 +25,13 @@ def _parse_units(value: str) -> int:
     return int(value)
 
 
-def _parse_request(argv: list[str]) -> tuple[str, Reservation, ClaimBinding | None, bool]:
+def _parse_request(argv: list[str]) -> tuple[str, Reservation, ClaimBinding | None, bool, str | None]:
     parser = argparse.ArgumentParser(prog="project_controller budget-reserve", allow_abbrev=False,
                                      description="Reserve simulated local units; never spend or launch anything.")
     for name in _FLAGS:
         parser.add_argument("--" + name, required=True, action="append")
+    if any(arg in ("-h", "--help", "--checkpoint-dir") or arg.startswith("--checkpoint-dir=") for arg in argv):
+        parser.add_argument("--checkpoint-dir", action="append", help="explicit independent checkpoint for a protected budget")
     parser.add_argument("--claim-state-dir", action="append")
     parser.add_argument("--input-revision", action="append")
     parser.add_argument("--worktree", action="append", help="exact Git working copy of a guarded claim")
@@ -39,6 +41,9 @@ def _parse_request(argv: list[str]) -> tuple[str, Reservation, ClaimBinding | No
     values = vars(args)
     if any(len(values[name.replace("-", "_")]) != 1 for name in _FLAGS):
         parser.error("Provide each option exactly once.")
+    checkpoint = getattr(args, "checkpoint_dir", None)
+    if checkpoint is not None and (len(checkpoint) != 1 or not checkpoint[0]):
+        parser.error("Provide one explicit checkpoint directory.")
     binding, returning = _parse_binding(args, parser)
     project, task, period, attempt = (values[key][0] for key in ("project", "task", "period", "attempt"))
     if not all(map(is_task_id, (project, task, period, attempt))):
@@ -49,7 +54,8 @@ def _parse_request(argv: list[str]) -> tuple[str, Reservation, ClaimBinding | No
     except ValueError as error:
         parser.error(str(error))
     budgets = scoped_budgets(project, task, period, (task_limit, project_limit, period_limit))
-    return values["state_dir"][0], Reservation(project, task, period, attempt, units, budgets), binding, returning
+    return (values["state_dir"][0], Reservation(project, task, period, attempt, units, budgets),
+            binding, returning, checkpoint[0] if checkpoint is not None else None)
 
 
 def _parse_binding(args: argparse.Namespace, parser: argparse.ArgumentParser) -> tuple[ClaimBinding | None, bool]:
@@ -68,9 +74,9 @@ def _parse_binding(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
 
 
 def budget_reserve_command(argv: list[str]) -> int:
-    directory, request, binding, returning = _parse_request(argv)
+    directory, request, binding, returning, checkpoint_dir = _parse_request(argv)
     try:
-        result = reserve_locally(directory, request, binding=binding, returning=returning)
+        result = reserve_locally(directory, request, binding=binding, returning=returning, checkpoint_dir=checkpoint_dir)
     except (OSError, sqlite3.Error, ValueError, RuntimeError):
         print("project-controller: Local budget ledger is invalid, busy or unavailable.", file=sys.stderr)
         return 1
