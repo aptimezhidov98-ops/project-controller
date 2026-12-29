@@ -20,8 +20,10 @@ from .dependency_graph import (
     semantic_record,
 )
 from .dependency_metadata import (
-    ANALYZER,
+    COMPACT_PROFILE,
+    PROFILES,
     DependencyLimit,
+    DependencyProfile,
     Record,
     canonical,
     empty_file,
@@ -114,11 +116,12 @@ def _counts(value: object, size: int) -> bool:
             and value["total"] == value["filtered"] + value["omitted"] + size)
 
 
-def _snapshot_metadata(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> Record:
+def _snapshot_metadata(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit, *,
+                       profile: DependencyProfile = COMPACT_PROFILE) -> Record:
     value = decode_local_json(observed.data, max_depth=12)
     if (not isinstance(value, dict) or set(value) != _SNAPSHOT_KEYS or type(value["schema_version"]) is not int
             or value["schema_version"] != 1 or value["kind"] != "dependency_index_v1" or value["binding"] != binding.digest
-            or value["analyzer"] != ANALYZER or not exact_oid(value["commit"]) or not exact_oid(value["tree"])):
+            or value["analyzer"] != profile.analyzer or not exact_oid(value["commit"]) or not exact_oid(value["tree"])):
         raise ValueError("Prior snapshot binding or schema unconfirmed.")
     files, suggestions = value["files"], value["suggestions"]
     if (not isinstance(files, list) or len(files) > 512 or not all(valid_file(file) for file in files)
@@ -130,9 +133,10 @@ def _snapshot_metadata(observed: BoundPlanBytes, binding: _Binding, repository: 
     return value
 
 
-def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> tuple[Record, Graph]:
-    value = _snapshot_metadata(observed, binding, repository)
-    return value, _confirm_prior_suggestions(value)
+def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit,
+              profile: DependencyProfile) -> tuple[Record, Graph]:
+    value = _snapshot_metadata(observed, binding, repository, profile=profile)
+    return value, _confirm_prior_suggestions(value, profile)
 
 
 def _confirm_prior_listing(repository: LocalGit, prior: Record) -> None:
@@ -151,8 +155,8 @@ def _confirm_prior_listing(repository: LocalGit, prior: Record) -> None:
             raise ValueError("Prior file identity unconfirmed.")
 
 
-def _confirm_prior_suggestions(prior: Record) -> Graph:
-    graph = resolve(prior["files"])
+def _confirm_prior_suggestions(prior: Record, profile: DependencyProfile) -> Graph:
+    graph = resolve(prior["files"], profile=profile)
     for row in prior["suggestions"]:
         if row["status"] == "stale":
             continue
@@ -168,11 +172,11 @@ def _check_deadline(repository: LocalGit, *, reserve: float = 0) -> None:
         raise DependencyLimit("Local dependency observation deadline exceeded.")
 
 
-def _read_file(path: str, oid: str, data: bytes | None) -> Record:
+def _read_file(path: str, oid: str, data: bytes | None, profile: DependencyProfile) -> Record:
     try:
         if data is None or len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
             raise ValueError("Unconfirmed blob bytes.")
-        return parse_file(path, oid, data)
+        return parse_file(path, oid, data, profile=profile)
     except _ERRORS:
         return empty_file(path, oid, "unreadable", "read_unavailable_or_size_limit")
 
@@ -197,7 +201,8 @@ def _read_windows(repository: LocalGit, entries: list[TreePythonFile], old: dict
             yield entry, existing, found[entry.blob] if entry.blob is not None and existing is None else None
 
 
-def _scan(repository: LocalGit, tree: str, prior: Record | None) -> tuple[list[Record], Record, Record]:
+def _scan(repository: LocalGit, tree: str, prior: Record | None, *,
+          profile: DependencyProfile = COMPACT_PROFILE) -> tuple[list[Record], Record, Record]:
     listing = repository.python_files(tree)
     allowed = sorted((row for row in listing if safe_path(row.path)), key=lambda row: row.path)
     modules = Counter(_module(row.path) for row in listing)
@@ -214,7 +219,7 @@ def _scan(repository: LocalGit, tree: str, prior: Record | None) -> tuple[list[R
             metrics["reused"] += 1
             metrics["reused_paths"].append(entry.path)
         else:
-            row = _read_file(entry.path, entry.blob, data)
+            row = _read_file(entry.path, entry.blob, data, profile)
             metrics["read"] += 1
             metrics["parsed"] += row["status"] == "parsed"
             metrics["parse_attempts"] += row["status"] in ("parsed", "unparsed")
@@ -241,16 +246,26 @@ def _changes(repository: LocalGit, tree: str, prior: Record | None) -> tuple[lis
             sum(not safe_path(row.path) for row in rows), True)
 
 
-def _new_suggestions(value: BoundPlanBytes | None, commit: str, tree: str, graph: Graph) -> list[Record]:
-    if value is None:
-        return []
+@dataclass(frozen=True)
+class _SuggestionInput:
+    rows: list[object]
+    response_pin: str
+
+
+def _suggestion_input(value: BoundPlanBytes, commit: str, tree: str, profile: DependencyProfile) -> _SuggestionInput:
     records = decode_local_json(value.data, max_depth=10)
     if (not isinstance(records, dict) or set(records) != {"schema_version", "kind", "analyzer", "commit", "tree", "suggestions"}
             or type(records["schema_version"]) is not int or records["schema_version"] != 1 or records["kind"] != "dependency_suggestions_v1"
-            or records["analyzer"] != ANALYZER or records["commit"] != commit or records["tree"] != tree
+            or records["analyzer"] != profile.analyzer or records["commit"] != commit or records["tree"] != tree
             or not isinstance(records["suggestions"], list) or not 1 <= len(records["suggestions"]) <= _MAX_SUGGESTIONS):
         raise ValueError("Semantic response is not pinned to this snapshot.")
-    result = [semantic_record(row, graph, response_pin=value.digest, commit=commit, tree=tree) for row in records["suggestions"]]
+    return _SuggestionInput(records["suggestions"], value.digest)
+
+
+def _new_suggestions(value: _SuggestionInput | None, commit: str, tree: str, graph: Graph) -> list[Record]:
+    if value is None:
+        return []
+    result = [semantic_record(row, graph, response_pin=value.response_pin, commit=commit, tree=tree) for row in value.rows]
     if len({canonical(row) for row in result}) != len(result):
         raise ValueError("Duplicate semantic observations.")
     return result
@@ -269,8 +284,8 @@ def _coverage(files: list[Record], counts: Record, changes: list[Record], filter
 
 def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None, files: list[Record], counts: Record, metrics: Record,
             changes: list[Record], filtered_changes: int, diff_known: bool, focus: str | None,
-            suggestion_input: BoundPlanBytes | None) -> tuple[Record, list[Record]]:
-    graph = resolve(files)
+            suggestion_input: _SuggestionInput | None, *, profile: DependencyProfile = COMPACT_PROFILE) -> tuple[Record, list[Record]]:
+    graph = resolve(files, profile=profile)
     changed = {row["path"] for row in changes if row["path"].endswith(".py")}
     seeds = set(changed)
     if focus is not None:
@@ -319,7 +334,7 @@ def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None
     if focus is not None and focus not in {row["path"] for row in files}:
         incomplete = True
         regions.append("focus_not_observed")
-    report = {"schema_version": 1, "kind": "dependency_map_v1", "analyzer": ANALYZER,
+    report = {"schema_version": 1, "kind": "dependency_map_v1", "analyzer": profile.analyzer,
               "status": "incomplete" if incomplete else "observed", "authority": "not_evaluated",
               "evidence": "local_derived_advisory_not_attested", "commit": commit, "tree": tree,
               "base_commit": prior["commit"] if prior else None, "graph_sha256": graph_digest(files, graph, counts),
@@ -388,6 +403,7 @@ def _summary(report: Record, observed: BoundPlanBytes) -> Record:
 
 
 def _observe(args: argparse.Namespace) -> Record:
+    profile = PROFILES[args.profile[0]] if args.profile else COMPACT_PROFILE
     binding, repository, scope = _bind(args.repository[0], args.state_dir[0])
     commit = args.commit[0]
     tree = repository.tree(commit)
@@ -399,17 +415,18 @@ def _observe(args: argparse.Namespace) -> Record:
         selected = args.previous[0]
         observed = _read_pin(binding.state, selected, index=True)
         pins.append((selected, observed))
-        prior, previous = _snapshot(observed, binding, repository)
+        prior, previous = _snapshot(observed, binding, repository, profile)
     if args.suggestions:
         selected = args.suggestions[0]
-        suggestion = _read_pin(binding.state, selected, index=False)
-        pins.append((selected, suggestion))
-    files, counts, metrics = _scan(repository, tree, prior)
+        response = _read_pin(binding.state, selected, index=False)
+        pins.append((selected, response))
+        suggestion = _suggestion_input(response, commit, tree, profile)
+    files, counts, metrics = _scan(repository, tree, prior, profile=profile)
     _check_deadline(repository)
     changes, filtered, diff_known = _changes(repository, tree, prior)
     report, suggestions = _report(commit, tree, prior, previous, files, counts, metrics, changes, filtered, diff_known,
-                                  args.focus[0] if args.focus else None, suggestion)
-    content = {"schema_version": 1, "kind": "dependency_index_v1", "binding": binding.digest, "analyzer": ANALYZER,
+                                  args.focus[0] if args.focus else None, suggestion, profile=profile)
+    content = {"schema_version": 1, "kind": "dependency_index_v1", "binding": binding.digest, "analyzer": profile.analyzer,
                "commit": commit, "tree": tree, "files": files, "counts": counts, "suggestions": suggestions}
     # Bound both exact artifacts before publishing either. If the second
     # publication is unconfirmed, the first immutable index may remain; never
@@ -431,6 +448,8 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
         parser.add_argument("--" + flag, action="append", required=flag != "focus")
     for flag in ("previous", "suggestions"):
         parser.add_argument("--" + flag, action="append", nargs=2, metavar=("FILE", "SHA256"))
+    parser.add_argument("--profile", action="append", choices=tuple(PROFILES),
+                        help="Per-file lexical limit: compact (default, 4096) or broad (6144).")
     parser.add_argument("--full", action="count", default=0, help="Print the full local report instead of the compact summary.")
     args = parser.parse_args(argv)
     if args.full > 1 or any(v is not None and len(v) != 1 for key, v in vars(args).items() if key != "full") or not exact_oid(args.commit[0]):

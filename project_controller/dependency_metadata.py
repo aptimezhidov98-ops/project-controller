@@ -5,6 +5,7 @@ import hashlib
 import json
 import sys
 from collections import Counter
+from dataclasses import dataclass
 from typing import Any
 
 from .context_imports import _module
@@ -21,8 +22,28 @@ Record = dict[str, Any]
 class DependencyLimit(ValueError):
     """The new dependency artifact exceeded its explicit resource boundary."""
 
-ANALYZER = (f"python-3.10-lexical-v3-t4096-{sys.implementation.name}-"
-            f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+@dataclass(frozen=True)
+class DependencyProfile:
+    name: str
+    max_tokens: int
+    analyzer: str
+
+
+def _profile(name: str, max_tokens: int) -> DependencyProfile:
+    return DependencyProfile(name, max_tokens, f"python-3.10-lexical-v3-t{max_tokens}-{sys.implementation.name}-"
+                             f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+
+
+COMPACT_PROFILE = _profile("compact", CONTEXT_MAX_TOKENS)
+BROAD_PROFILE = _profile("broad", 6144)
+PROFILES = {profile.name: profile for profile in (COMPACT_PROFILE, BROAD_PROFILE)}
+ANALYZER = COMPACT_PROFILE.analyzer
+
+
+def profile_for_analyzer(value: object) -> DependencyProfile | None:
+    return next((profile for profile in PROFILES.values() if value == profile.analyzer), None)
+
+
 _MAX_FACTS = 128
 _MAX_LINE = 65537
 _ISSUES = {"unsupported_source", "unparseable_source", "source_too_complex", "relative_import_unresolved",
@@ -219,8 +240,8 @@ def _function_rows(tree: ast.Module, bindings: Counter[str], issues: set[str]) -
     return functions
 
 
-def parse_file(path: str, oid: str, data: bytes) -> Record:
-    tree, parse_issues = parse_python_source(data, max_tokens=CONTEXT_MAX_TOKENS)
+def parse_file(path: str, oid: str, data: bytes, *, profile: DependencyProfile = COMPACT_PROFILE) -> Record:
+    tree, parse_issues = parse_python_source(data, max_tokens=profile.max_tokens)
     if tree is None:
         return empty_file(path, oid, "unparsed", min(parse_issues, default="unparseable_source"))
     issues: set[str] = set()

@@ -1545,8 +1545,15 @@ The first command scans the allowed pinned Python tree; the second explicitly
 selects a prior content-addressed index and its SHA-256. No cache directory scan,
 implicit latest selection, replacement, or migration. The same exact path/blob
 and analyzer profile (including the interpreter version) can reuse successful
-parse metadata; unreadable/unparsed slots are observed again. A different
-analyzer profile requires a fresh build without the old `--previous` index.
+parse metadata; unreadable/unparsed slots are observed again. The default
+`--profile compact` retains the existing 4,096 lexical tokens per Python file
+and exact analyzer ID. Explicit `--profile broad` raises **only** that per-file
+budget to 6,144 tokens, retaining the grammar, source-byte, file, fact, definition,
+nesting, f-string, edge, artifact and deadline bounds. It uses a distinct exact
+runtime analyzer ID and distinct node IDs, including those for unchanged files.
+Choose a fresh build for another profile or interpreter; a `--previous` index or
+`--suggestions` envelope with a different analyzer is refused before source
+blob reads. There is no implicit downgrade, migration or fallback.
 All endpoints are resolved anew against the current listing. Reused metadata is advisory and does
 **not** assert the old blob bytes remain readable today. Newly read blobs use
 bounded, lazy windows of at most 48 permitted paths, preflighted by the existing
@@ -1572,8 +1579,8 @@ that same report explicitly. Do not copy the full artifact into a model
 prompt by default. Code 0 is an observed narrow static map, **not** a passed
 review; code 4 means incomplete/unconfirmed, including a resource limit.
 No fixed 4 KiB cropping. The new artifacts alone have a 16 MiB byte cap,
-a 512-file scan cap and bounded source parsing (64 KiB, 4096 tokens) and
-lexical facts and a 20,000-edge cap; missing/filtered/unexamined coverage is explicit. A
+a 512-file scan cap and bounded source parsing (64 KiB, 4,096 lexical tokens
+by default or 6,144 with `--profile broad`) and lexical facts and a 20,000-edge cap; missing/filtered/unexamined coverage is explicit. A
 failed or oversized publication is not a successful map. Do not overwrite or
 retry a possibly published artifact blindly.
 
@@ -1619,7 +1626,9 @@ python -B -m project_controller dependency-links --repository /absolute/reposito
 
 The reader confirms the canonical report name/content, companion index name,
 SHA-256 and size, exact analyzer, local project/directory binding and Git
-commit/tree/listing. It checks recorded metadata and endpoint identities,
+commit/tree/listing. It selects only the two allowed exact runtime analyzer IDs
+from the pinned report and companion and checks current and historical node IDs
+with that profile; there is no separate profile argument for the read operation. It checks recorded metadata and endpoint identities,
 including consistency of issue paths/counts, shared-resource change labels and
 uniqueness of nonstale suggestion endpoints. Contradictory older reports remain
 unconfirmed; an explicitly generated new report can preserve previously omitted

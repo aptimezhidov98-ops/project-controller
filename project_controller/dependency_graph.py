@@ -5,8 +5,9 @@ from dataclasses import dataclass
 
 from .context_imports import _module
 from .dependency_metadata import (
-    ANALYZER,
+    COMPACT_PROFILE,
     DependencyLimit,
+    DependencyProfile,
     Record,
     canonical,
     safe_module,
@@ -26,8 +27,8 @@ class Graph:
     issues: dict[str, set[str]]
 
 
-def _node(file: Record, name: str, location: list[int] | None) -> Record:
-    identity = sha(canonical([ANALYZER, file["path"], file["blob"], name, location]))
+def _node(file: Record, name: str, location: list[int] | None, *, profile: DependencyProfile = COMPACT_PROFILE) -> Record:
+    identity = sha(canonical([profile.analyzer, file["path"], file["blob"], name, location]))
     module = _module(file["path"])
     qualified = (module if name == "<module>" else f"{module}.{name}") if module and safe_module(module) else None
     return {"id": identity, "path": file["path"], "blob": file["blob"], "name": name, "qualified_name": qualified,
@@ -39,7 +40,7 @@ def _edge(kind: str, source: Record, target: Record, location: list[int]) -> Rec
             "evidence": "unique_lexical_not_runtime"}
 
 
-def _symbols(files: list[Record]) -> tuple[dict[tuple[str, str], Record], dict[str, Record], dict[tuple[str, str], Record]]:
+def _symbols(files: list[Record], profile: DependencyProfile) -> tuple[dict[tuple[str, str], Record], dict[str, Record], dict[tuple[str, str], Record]]:
     by_file = {}
     modules = {}
     functions = {}
@@ -48,12 +49,12 @@ def _symbols(files: list[Record]) -> tuple[dict[tuple[str, str], Record], dict[s
             continue
         label = file["path"]
         module = _module(label)
-        top = _node(file, "<module>", None)
+        top = _node(file, "<module>", None, profile=profile)
         by_file[label, "<module>"] = top
         if module and safe_module(module) and file["unique_module"]:
             modules[module] = top
         for name, start, end, conditional in file["functions"]:
-            function = _node(file, name, [start, end])
+            function = _node(file, name, [start, end], profile=profile)
             by_file[label, name] = function
             if module and file["unique_module"] and not conditional and "." not in name:
                 functions[module, name] = function
@@ -107,8 +108,8 @@ def _calls(file: Record, by_file: dict[tuple[str, str], Record], modules: dict[s
     return edges
 
 
-def resolve(files: list[Record]) -> Graph:
-    by_file, modules, functions = _symbols(files)
+def resolve(files: list[Record], *, profile: DependencyProfile = COMPACT_PROFILE) -> Graph:
+    by_file, modules, functions = _symbols(files, profile)
     issues = {}
     edges: list[Record] = []
     candidates: list[Record] = []

@@ -17,9 +17,10 @@ from .dependency_map import (
 )
 from .dependency_metadata import (
     _ISSUES,
-    ANALYZER,
+    DependencyProfile,
     Record,
     canonical,
+    profile_for_analyzer,
     safe_name,
     safe_path,
     span,
@@ -95,9 +96,9 @@ def _paths(value: object) -> bool:
             and value == sorted(set(value)))
 
 
-def _header(report: Record, observed: BoundPlanBytes, request: DependencyLinksRequest) -> bool:
+def _header(report: Record, observed: BoundPlanBytes, request: DependencyLinksRequest, profile: DependencyProfile) -> bool:
     return (set(report) == _REPORT_KEYS and type(report["schema_version"]) is int and report["schema_version"] == 1
-            and report["kind"] == "dependency_map_v1" and report["analyzer"] == ANALYZER
+            and report["kind"] == "dependency_map_v1" and report["analyzer"] == profile.analyzer
             and report["status"] in ("observed", "incomplete") and report["authority"] == "not_evaluated"
             and report["evidence"] == "local_derived_advisory_not_attested" and exact_oid(report["commit"])
             and report["tree"] == request.tree and (report["base_commit"] is None or exact_oid(report["base_commit"]))
@@ -129,25 +130,25 @@ def _source_rows(report: Record, index: Record) -> bool:
         for row, file in zip(rows, files)))
 
 
-def _nodes(index: Record) -> dict[str, Record]:
+def _nodes(index: Record, profile: DependencyProfile) -> dict[str, Record]:
     nodes = {}
     for file in index["files"]:
         if file["blob"] is None:
             continue
         for name, position in [("<module>", None), *((name, [start, end]) for name, start, end, _ in file["functions"])]:
-            row = _node(file, name, position)
+            row = _node(file, name, position, profile=profile)
             nodes[row["id"]] = row
     return nodes
 
 
-def _node_shape(row: Record) -> bool:
+def _node_shape(row: Record, profile: DependencyProfile) -> bool:
     return (_row(row, _NODE_KEYS) and _py_path(row["path"]) and exact_oid(row["blob"])
             and ((row["name"] == "<module>" and row["span"] is None) or (safe_name(row["name"]) and span(row["span"])))
-            and row == _node(row, row["name"], row["span"]))
+            and row == _node(row, row["name"], row["span"], profile=profile))
 
 
-def _edge_shape(row: Record, nodes: dict[str, Record] | None, selected: set[str], *, candidate: bool) -> bool:
-    if not (_row(row, _EDGE_KEYS) and span(row["span"]) and _node_shape(row["source"]) and _node_shape(row["target"])):
+def _edge_shape(row: Record, nodes: dict[str, Record] | None, selected: set[str], profile: DependencyProfile, *, candidate: bool) -> bool:
+    if not (_row(row, _EDGE_KEYS) and span(row["span"]) and _node_shape(row["source"], profile) and _node_shape(row["target"], profile)):
         return False
     source, target = row["source"], row["target"]
     if any(node["path"] not in selected or (nodes is not None and nodes.get(node["id"]) != node) for node in (source, target)):
@@ -160,14 +161,14 @@ def _edge_shape(row: Record, nodes: dict[str, Record] | None, selected: set[str]
                  or (row["kind"] == "call" and target["name"] != "<module>")))
 
 
-def _edges(report: Record, nodes: dict[str, Record]) -> bool:
+def _edges(report: Record, nodes: dict[str, Record], profile: DependencyProfile) -> bool:
     selected = set(report["relevant_paths"])
     for key in ("edges", "candidate_edges", "historical_edges"):
         rows = report[key]
         if not _items(rows, _MAX_EDGES):
             return False
         for row in rows:
-            if not isinstance(row, dict) or not _edge_shape(row, None if key == "historical_edges" else nodes, selected,
+            if not isinstance(row, dict) or not _edge_shape(row, None if key == "historical_edges" else nodes, selected, profile,
                     candidate=key == "candidate_edges" or (key == "historical_edges" and row.get("kind") == "candidate_import")):
                 return False
         if len({canonical(row) for row in rows}) != len(rows):
@@ -252,7 +253,7 @@ def _consistent_status(report: Record) -> bool:
     return report["status"] == ("incomplete" if incomplete else "observed")
 
 
-def _check_report(report: Record, index: Record, nodes: dict[str, Record]) -> None:
+def _check_report(report: Record, index: Record, nodes: dict[str, Record], profile: DependencyProfile) -> None:
     if (report["commit"] != index["commit"] or report["tree"] != index["tree"] or not _coverage(report, index)
             or not _source_rows(report, index) or not _paths(report["relevant_paths"]) or not _paths(report["affected_paths"])
             or not set(report["affected_paths"]) <= set(report["relevant_paths"]) or not _other_rows(report)
@@ -261,7 +262,7 @@ def _check_report(report: Record, index: Record, nodes: dict[str, Record]) -> No
     selected = set(report["relevant_paths"])
     expected = sorted((node for node in nodes.values() if node["name"] != "<module>" and node["path"] in selected),
                       key=lambda row: (row["path"], row["name"]))
-    if (report["functions"] != expected or not _edges(report, nodes) or not _suggestions(report, index, nodes)
+    if (report["functions"] != expected or not _edges(report, nodes, profile) or not _suggestions(report, index, nodes)
             or not _consistent_status(report)):
         raise ValueError("Report evidence unconfirmed.")
 
@@ -338,7 +339,7 @@ def _freshness(repository: LocalGit, commit: str) -> str:
 
 def _selection(report: Record, nodes: dict[str, Record], request: DependencyLinksRequest, freshness: str) -> Record:
     source = next((row for row in report["source_observations"] if row["path"] == request.path), None)
-    result = {**_base("incomplete", "report_incomplete"), "analyzer": ANALYZER, "commit": report["commit"], "tree": report["tree"],
+    result = {**_base("incomplete", "report_incomplete"), "analyzer": report["analyzer"], "commit": report["commit"], "tree": report["tree"],
               "report_sha256": request.report_sha256, "index_sha256": report["index_sha256"], "freshness": freshness,
               "report_status": report["status"], "base_commit": report["base_commit"], "path": request.path, "symbol": request.symbol,
               "source_status": source["status"] if source else "not_observed", "source_observation": source["source"] if source else None,
@@ -373,16 +374,17 @@ def _observe(request: DependencyLinksRequest) -> Record:
         raise ValueError("Report name does not match pin.")
     observed = _read_pin(binding.state, [request.report_file, request.report_sha256], index=False)
     report = decode_local_json(observed.data, max_depth=12)
-    if not isinstance(report, dict) or not _header(report, observed, request):
+    profile = profile_for_analyzer(report.get("analyzer")) if isinstance(report, dict) else None
+    if not isinstance(report, dict) or profile is None or not _header(report, observed, request, profile):
         raise ValueError("Report header unconfirmed.")
     pin = report["index_sha256"]
     index_path = str(Path(binding.state.path) / f"dependency-map-{pin}.json")
     companion = _read_pin(binding.state, [index_path, pin], index=True)
     if report["index_bytes"] != len(companion.data):
         raise ValueError("Companion size unconfirmed.")
-    index = _snapshot_metadata(companion, binding, git)
-    nodes = _nodes(index)
-    _check_report(report, index, nodes)
+    index = _snapshot_metadata(companion, binding, git, profile=profile)
+    nodes = _nodes(index, profile)
+    _check_report(report, index, nodes, profile)
     result = _selection(report, nodes, request, _freshness(git, report["commit"]))
     scope.confirm()
     confirm_bound_file(binding.state, request.report_file, observed.stamp)
