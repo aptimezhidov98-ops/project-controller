@@ -30,7 +30,7 @@ from .quality import (
     evaluate_quality_file,
     is_source_label,
 )
-from .quality_manifest import CHANGE_SET_MODE, valid_labels
+from .quality_manifest import is_change_set_mode, valid_labels
 from .repair_state import repair_attempt_candidate, repair_source_candidate
 from .source_paths import permitted_manifest_path
 from .task_plan import (
@@ -411,7 +411,7 @@ def base_binding_target(task_id: str, tasks: dict[str, dict], rows: dict[str, di
     if task is None or looks_sensitive(task_id):
         return None
     inputs, dependencies = task["inputs"], task["depends_on"]
-    if (len(dependencies) != 1 or inputs.get("quality_mode") != CHANGE_SET_MODE
+    if (len(dependencies) != 1 or not is_change_set_mode(inputs.get("quality_mode"))
             or "quality_base_commit" not in inputs or inputs["quality_base_commit"] is not None
             or "quality_original" in inputs or not is_input_revision(inputs.get("quality_policy"))
             or any(value is None for key, value in inputs.items() if key != "quality_base_commit")
@@ -419,7 +419,7 @@ def base_binding_target(task_id: str, tasks: dict[str, dict], rows: dict[str, di
         return None
     predecessor = dependencies[0]
     if (looks_sensitive(predecessor) or rows[predecessor]["stage"] != "accepted"
-            or tasks[predecessor]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
+            or not is_change_set_mode(tasks[predecessor]["inputs"].get("quality_mode"))):
         return None
     affected = {key for key in tasks if task_id in relevant_tasks(key, tasks)}
     if any({"assignment_id", "result", "review"} & tasks[key].keys() for key in affected):
@@ -441,14 +441,14 @@ def _project_tasks(plan, report) -> tuple[TaskObservation, ...]:
             tuple(map(_visible, task["scope"])), tuple(map(_visible, task["constraints"])), advice["action"], advice["reason"], _explanation(row, task, advice["action"], advice["reason"]),
             row["input_revision"], policy if is_input_revision(policy) else None,
             original if is_input_revision(original) else None, task.get("result", {}).get("artifact_sha256"),
-            task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
+            is_change_set_mode(task["inputs"].get("quality_mode")),
             task.get("assignment_id") if row["stage"] == "assigned" and row["result_status"] == "none"
             and "result" not in task and "review" not in task
-            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE else None,
+            and is_change_set_mode(task["inputs"].get("quality_mode")) else None,
             row["stage"] == "ready" and not {"assignment_id", "result", "review"} & task.keys()
-            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
+            and is_change_set_mode(task["inputs"].get("quality_mode")),
             row["stage"] == "produced" and row["result_status"] == "applicable" and "review" not in task
-            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE,
+            and is_change_set_mode(task["inputs"].get("quality_mode")),
             repair_source_candidate(task, row),
             task["assignment_id"] if repair_attempt_candidate(plan["project"], task, row) else None,
             base_binding_target(row["id"], tasks, rows) is not None,
@@ -511,7 +511,7 @@ def _declared_requirements(tasks: dict, selected: str) -> tuple[str, ...]:
     requirements = []
     for key in sorted(relevant_tasks(selected, tasks)):
         if requires_quality(tasks[key]):
-            mode = "quality_policy / quality_base_commit" if tasks[key]["inputs"].get("quality_mode") == CHANGE_SET_MODE else "quality_policy / quality_original"
+            mode = "quality_policy / quality_base_commit" if is_change_set_mode(tasks[key]["inputs"].get("quality_mode")) else "quality_policy / quality_original"
             requirements.append(f"{key}: обязательная проверка качества ({mode})")
         if requires_ci(tasks[key]):
             requirements.append(f"{key}: обязательная проверка CI (ci_repository / ci_branch / ci_policy)")

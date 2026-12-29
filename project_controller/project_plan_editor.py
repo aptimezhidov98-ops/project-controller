@@ -23,6 +23,7 @@ from .project_quality_authoring import (
     quality_authoring_text,
     validate_quality_authoring_target,
 )
+from .python_compilation import current_compiler_target
 from .task_plan import MANUAL_CRITERIA_REVIEW, MANUAL_REPAIR_LIMIT, MAX_TASKS
 from .workspace_presentation import hint_button, scroll_surface
 from .workspace_store import Project
@@ -271,8 +272,13 @@ class PlanEditor:
         ttk.Label(main, text="Входы — заявленные версии, не доказательства. Ссылки не открываются. "
                   "Неизменённые многострочные записи копии сохраняются точно; при правке поля каждая строка — отдельная запись.",
                   justify="left", wraplength=300).grid(row=16, column=0, sticky="ew", pady=(4, 0))
-        self.quality_prepare = ttk.Button(main, text="Настроить проверку качества…", command=self.prepare_quality_authoring)
-        self.quality_prepare.grid(row=17, column=0, sticky="w", pady=(6, 2))
+        quality_actions = ttk.Frame(main)
+        quality_actions.grid(row=17, column=0, sticky="ew", pady=(6, 2))
+        self.quality_prepare = ttk.Button(quality_actions, text="Настроить проверку качества…", command=self.prepare_quality_authoring)
+        self.quality_prepare.grid(row=0, column=0, sticky="w", pady=2)
+        self.quality_compiled_prepare = ttk.Button(quality_actions, text="Настроить строгую проверку Python…",
+                                                   command=partial(self.prepare_quality_authoring, compiled=True))
+        self.quality_compiled_prepare.grid(row=1, column=0, sticky="w", pady=2)
         details = ttk.Label(main, textvariable=self.quality_summary, justify="left", wraplength=300)
         details.grid(row=18, column=0, sticky="ew")
         self.quality_apply = ttk.Button(main, text="Применить требования качества", command=self.apply_quality_authoring)
@@ -383,6 +389,7 @@ class PlanEditor:
         self.save_button.configure(state="normal" if ready else "disabled")
         self.cancel_button.configure(state="normal" if ready else "disabled")
         self.quality_prepare.configure(state="normal" if ready and self.current is not None else "disabled")
+        self.quality_compiled_prepare.configure(state="normal" if ready and self.current is not None else "disabled")
         self.quality_apply.configure(state="normal" if ready and self.quality_preview is not None else "disabled")
         self.ci_prepare.configure(state="normal" if ready and self.current is not None else "disabled")
         self.ci_apply.configure(state="normal" if ready and self.ci_preview is not None else "disabled")
@@ -466,6 +473,24 @@ class PlanEditor:
                                            filetypes=(("JSON", "*.json"),))
         return value if isinstance(value, str) else ""
 
+    def choose_compiler_target(self) -> str | None:
+        from tkinter import simpledialog
+
+        return simpledialog.askstring("Точная версия CPython",
+                                      "Укажите точную версию, например cpython-3.12. "
+                                      "Результат будет проверен компиляцией без исполнения только этой версией.",
+                                      initialvalue=current_compiler_target() or "", parent=self.window)
+
+    def _quality_inputs(self, context: _FormContext, compiled: bool) -> tuple[str, str | None] | None:
+        target = self.choose_compiler_target() if compiled else None
+        if compiled and target is None:
+            return None
+        validate_quality_authoring_target(context[-1], quality_python=target)
+        if context != self._form_context():
+            raise PlanViewError("Выбранная задача или поля изменились.")
+        policy = self.choose_quality_policy()
+        return (policy, target) if policy else None
+
     def _quality_done(self) -> None:
         self.quality_busy = False
         if not self._closed:
@@ -479,7 +504,7 @@ class PlanEditor:
             self.status.set("RECHECK: " + reason + " Черновик не изменён.")
         self._quality_done()
 
-    def prepare_quality_authoring(self) -> None:
+    def prepare_quality_authoring(self, *, compiled: bool = False) -> None:
         if self.saving or self.quality_busy or self._closed:
             return
         self._clear_quality_preview()
@@ -496,19 +521,23 @@ class PlanEditor:
         self.quality_busy = True
         self._states()
         try:
-            policy = self.choose_quality_policy()
+            selected = self._quality_inputs(context, compiled)
+        except PlanViewError as error:
+            self._quality_failed(str(error))
+            return
         except Exception:  # noqa: BLE001 - picker failure never supplies a selection.
             self._quality_failed("")
             return
         if context != self._form_context():
             self._quality_failed("")
             return
-        if not policy:
+        if selected is None:
             self.status.set("Выбор политики отменён. Черновик не изменён.")
             self._quality_done()
             return
+        policy, target = selected
         self.status.set("Проверяю выбранную политику и область, без изменения черновика…")
-        self.start(partial(preview_quality_authoring, self.project, context[-1], policy),
+        self.start(partial(preview_quality_authoring, self.project, context[-1], policy, quality_python=target),
                    partial(self._quality_prepared, context), failure=self._quality_failed)
 
     def _quality_prepared(self, context: _FormContext, preview: QualityAuthoringPreview) -> None:
@@ -541,7 +570,8 @@ class PlanEditor:
             return
         self._apply_definition(task, updated)
         self._clear_quality_preview()
-        self.status.set("Три заявленных входа добавлены в черновик. Качество не проверено; файл ещё не записан.")
+        count = "Четыре" if preview.quality_python is not None else "Три"
+        self.status.set(count + " заявленных входа добавлены в черновик. Качество не проверено; файл ещё не записан.")
         self._quality_done()
 
     def _apply_definition(self, task: TaskDefinition, updated: TaskDefinition) -> None:

@@ -1,9 +1,11 @@
 """Project the same fresh change-set observation used by strict preparation."""
 
 from .admission import ReviewedChecks, read_reviewed_checks
+from .change_set_result import FileResult
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
-from .quality_manifest import CHANGE_SET_MODE
+from .python_compilation import current_compiler_target, valid_compiler_target
+from .quality_manifest import COMPILED_CHANGE_SET_MODE, is_change_set_mode
 from .task_plan import (
     criteria_review_required,
     inspect_plan,
@@ -36,12 +38,23 @@ def empty_result_view() -> dict[str, object]:
         "repair_draft": None, "acceptance": "not_evaluated", "authorization": "not_evaluated",
     }
 
+def _repair_file(item: FileResult) -> dict:
+    repair: dict[str, object] = {"file": item["file"], "lines": item["lines"], "omitted": item["omitted"]}
+    if "compilation" in item:
+        repair.update(import_verdict=item["import_verdict"], compilation=item["compilation"])
+    return repair
+
+
 def result_view(checks: ReviewedChecks, task_id: str, revision: str, plan_pin: str) -> tuple[dict[str, object], int]:
     view = empty_result_view()
     if (looks_sensitive(task_id) or task_id not in checks.tasks or checks.rows[task_id]["input_revision"] != revision
-            or checks.tasks[task_id]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
+            or not is_change_set_mode(checks.tasks[task_id]["inputs"].get("quality_mode"))):
         return view, 4
     task = checks.tasks[task_id]
+    if task["inputs"].get("quality_mode") == COMPILED_CHANGE_SET_MODE:
+        target = task["inputs"].get("quality_python")
+        view.update(quality_mode=COMPILED_CHANGE_SET_MODE, quality_python=target if valid_compiler_target(target) else None,
+                    compiler_python=current_compiler_target())
     budget = repair_budget(task)
     if budget is not None:
         view["repair_budget"] = budget
@@ -64,8 +77,7 @@ def result_view(checks: ReviewedChecks, task_id: str, revision: str, plan_pin: s
     if identity is not None:
         view.update(artifact_sha256=identity.digest, base_commit=identity.base, result_commit=identity.result,
                     base_tree=identity.base_tree, tree=identity.tree)
-        violations = [{"file": item["file"], "lines": item["lines"], "omitted": item["omitted"]}
-                      for item in observation.files if item["verdict"] == "rejected"]
+        violations = [_repair_file(item) for item in observation.files if item["verdict"] == "rejected"]
         if violations:
             view["repair_draft"] = {
                 "kind": "change_set_repair_v1", "task": task_id, "input_revision": revision,

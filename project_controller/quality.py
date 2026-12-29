@@ -8,8 +8,10 @@ import sys
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
-from .import_rule import Rule, evaluate_import_rule
+from .import_rule import Rule, evaluate_import_rule, evaluate_import_tree
 from .local_file import EvidenceReader, LocalFileError, read_local_bytes
+from .python_compilation import CompilationEvidence, compile_candidate
+from .python_imports import parse_python_source
 from .quality_report import MAX_LABEL_CHARS as MAX_LABEL_CHARS
 from .quality_report import MAX_SOURCE_BYTES as MAX_SOURCE_BYTES
 from .quality_report import (
@@ -120,9 +122,10 @@ def select_file_task(plan, evidence: FileEvidence | _ObservedFile):
     return task, row, report
 
 
-def _report(rule, args, policy_sha, original_sha, original, candidate) -> QualityReport:
+def _report(rule, args, policy_sha, original_sha, original, candidate, *, candidate_analysis=None) -> QualityReport:
     old_hits, old_issues = evaluate_import_rule(rule, original, args.label)
-    new_hits, new_issues = evaluate_import_rule(rule, candidate, args.label)
+    new_hits, new_issues = (evaluate_import_rule(rule, candidate, args.label)
+                            if candidate_analysis is None else candidate_analysis)
     old_targets = {name for targets in old_hits.values() for name in targets}
     findings: list[QualityFinding] = [{"rule": rule.id, "file": args.label, "line": line,
                  "seen_in_original": True if new_hits[line] <= old_targets
@@ -249,14 +252,31 @@ def evaluate_quality_file(plan: dict[str, object], *, task_id: str, input_revisi
     return _report(rule, evidence, policy_sha, original_sha, original, candidate)
 
 
-def evaluate_observed_import_change(rule: Rule, *, task_id: str, input_revision: str, label: str,
-                                    policy_sha: str, original: bytes, candidate: bytes) -> QualityReport:
-    """Apply the existing rule to actual bounded bytes already bound by a change-set observer."""
+def _observed_evidence(task_id: str, input_revision: str, label: str, original: bytes, candidate: bytes) -> _ObservedFile:
     _verify_bytes(original, MAX_SOURCE_BYTES)
     _verify_bytes(candidate, MAX_SOURCE_BYTES)
     evidence = _ObservedFile(task_id, input_revision, label, hashlib.sha256(candidate).hexdigest())
     validate_file_identity(evidence)
+    return evidence
+
+
+def evaluate_observed_import_change(rule: Rule, *, task_id: str, input_revision: str, label: str,
+                                    policy_sha: str, original: bytes, candidate: bytes) -> QualityReport:
+    """Apply the existing rule to actual bounded bytes already bound by a change-set observer."""
+    evidence = _observed_evidence(task_id, input_revision, label, original, candidate)
     return _report(rule, evidence, policy_sha, hashlib.sha256(original).hexdigest(), original, candidate)
+
+
+def evaluate_observed_compiled_change(rule: Rule, *, task_id: str, input_revision: str, label: str,
+                                      policy_sha: str, original: bytes, candidate: bytes,
+                                      target: str) -> tuple[QualityReport, CompilationEvidence]:
+    """Reuse the bounded candidate parse for independent import and compile observations."""
+    evidence = _observed_evidence(task_id, input_revision, label, original, candidate)
+    tree, issues = parse_python_source(candidate)
+    analysis = evaluate_import_tree(rule, tree, label, issues)
+    report = _report(rule, evidence, policy_sha, hashlib.sha256(original).hexdigest(), original, candidate,
+                     candidate_analysis=analysis)
+    return report, compile_candidate(tree, target)
 
 
 def _property_test_command(argv: list[str]) -> int:

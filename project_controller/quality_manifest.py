@@ -11,7 +11,13 @@ from .source_paths import permitted_source_path
 from .task_plan import MAX_BYTES, MAX_DEPTH, MAX_TASKS, is_task_id
 
 CHANGE_SET_MODE = "python_regular_change_set_v1"
+COMPILED_CHANGE_SET_MODE = "python_regular_compiled_change_set_v1"
 MAX_SET_FILES = 8
+
+
+def is_change_set_mode(value: object) -> bool:
+    """Recognize task profiles; both use the same regular v2 manifest transport."""
+    return value in (CHANGE_SET_MODE, COMPILED_CHANGE_SET_MODE)
 
 
 class CheckFiles(TypedDict):

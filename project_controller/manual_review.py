@@ -30,7 +30,11 @@ from .project_plan_view import (
     require_project_available,
     selected_project_path,
 )
-from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
+from .quality_manifest import (
+    COMPILED_CHANGE_SET_MODE,
+    ChangeSetFiles,
+    is_change_set_mode,
+)
 from .source_paths import permitted_manifest_path
 from .task_plan import (
     MAX_BYTES,
@@ -152,7 +156,7 @@ def _selected(checks: ReviewedChecks, target: ReviewTarget) -> bool:
     return (task is not None and row is not None and row["stage"] == "produced"
             and row["result_status"] == "applicable" and row["input_revision"] == target.revision
             and "review" not in task and row["definition_revision"] is not None
-            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE
+            and is_change_set_mode(task["inputs"].get("quality_mode"))
             and isinstance(checks.checks.get(target.task), ChangeSetFiles))
 
 
@@ -234,10 +238,11 @@ def review_card(target: ReviewTarget, *, io: ReviewIO | None = None) -> tuple[di
             instruction += (" For every ordered criterion, preserve its index and hash; explicitly mark met, not_met or unknown. "
                             "Give a printable evidence note up to 240 UTF-8 bytes for met/not_met; unknown may use null. "
                             "Only mark reviewed when every criterion is met. You may explicitly request changes independently.")
+        requirements = {key: task[key] for key in ("goal", "criteria", "scope", "constraints")}
+        if task["inputs"].get("quality_mode") == COMPILED_CHANGE_SET_MODE:
+            requirements.update(quality_mode=COMPILED_CHANGE_SET_MODE, quality_python=task["inputs"]["quality_python"])
         candidate = {"kind": "manual_review_card_v1", "authority": "not_evaluated", "review": "not_received",
-                     "instruction": instruction,
-                     "requirements": {key: task[key] for key in ("goal", "criteria", "scope", "constraints")},
-                     "response_template": observation.template}
+                     "instruction": instruction, "requirements": requirements, "response_template": observation.template}
         try:
             render_review_card(candidate)
         except (ValueError, UnicodeError):

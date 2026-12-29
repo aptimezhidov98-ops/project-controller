@@ -171,9 +171,9 @@ def _validate_criteria_mode(task: dict) -> None:
     if MANUAL_CRITERIA_REVIEW in task["inputs"]:
         # quality_manifest already uses the plan schema; resolve its mode only
         # at validation time, without introducing a top-level import cycle.
-        from .quality_manifest import CHANGE_SET_MODE
+        from .quality_manifest import is_change_set_mode
 
-        _require(criteria_review_required(task) and task["inputs"].get("quality_mode") == CHANGE_SET_MODE)
+        _require(criteria_review_required(task) and is_change_set_mode(task["inputs"].get("quality_mode")))
 
 
 def criteria_check_template(task: dict) -> list[dict]:

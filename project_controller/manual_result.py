@@ -26,7 +26,7 @@ from .project_plan_view import (
     require_project_available,
     selected_project_path,
 )
-from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
+from .quality_manifest import ChangeSetFiles, is_change_set_mode
 from .repair_state import reconstruct_repair
 from .source_paths import permitted_manifest_path
 from .task_plan import (
@@ -85,7 +85,7 @@ def _selected(checks: ReviewedChecks, request: ResultRequest) -> bool:
     return (task is not None and row is not None and row["stage"] == "assigned"
             and row["input_revision"] == request.revision and row["definition_revision"] is not None
             and "assignment_id" in task and "result" not in task and "review" not in task
-            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE
+            and is_change_set_mode(task["inputs"].get("quality_mode"))
             and isinstance(checks.checks.get(request.task), ChangeSetFiles))
 
 

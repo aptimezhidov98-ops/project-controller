@@ -60,6 +60,29 @@ def scroll_surface(tk, ttk, parent):
     return outer, body, canvas
 
 
+def compiler_requirement_lines(target: object, observed: object) -> tuple[str, ...]:
+    """The selected compiler is a declared exact target, not a result or execution."""
+    lines = ("Требуемый компилятор: " + (target if isinstance(target, str) else "не подтверждён"),
+             "Локальный компилятор: " + (observed if isinstance(observed, str) else "не подтверждён"),
+             "Проверка компиляции только результата, без исполнения; ограниченный разбор Python 3.10.")
+    return (*lines, "Версия не подтверждена: перед выдачей работы потребуется перепроверка.") if (
+        target is None or target != observed) else lines
+
+
+def compilation_observation_text(compilation: dict) -> str:
+    status = {"compiled": "подтверждена без исполнения", "failed": "ошибка компиляции",
+              "unverified": "не подтверждена"}
+    reason = {"compile_syntax_error": "синтаксическая ошибка компилятора",
+              "python_version_mismatch": "не совпадает точная версия CPython",
+              "candidate_ast_unavailable": "ограниченный разбор результата не подтверждён",
+              "compiler_unconfirmed": "компилятор не дал подтверждённого результата",
+              "not_selected": "файл не выбран", "change_unverified": "изменение не подтверждено",
+              "blob_unverified": "байты не подтверждены"}
+    text = "Компиляция: " + status.get(compilation.get("status", ""), "не подтверждена")
+    detail = reason.get(compilation.get("reason", ""))
+    return text if detail is None else text + " — " + detail
+
+
 def hint_button(tk, ttk, parent, root, title: str, explanation: str):
     """Show the same explanation with pointer, focus or an explicit action."""
     from tkinter import messagebox

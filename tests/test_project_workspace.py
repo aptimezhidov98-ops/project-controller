@@ -4077,6 +4077,37 @@ class WorkspaceViewTests(unittest.TestCase):
         return fixture, panel, output
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_compiler_profile_binds_exact_accepted_predecessor_and_keeps_target(self):
+        from test_compiled_change_set import COMPILED_MODE, TARGET
+
+        def configure(fixture):
+            fixture.a["inputs"].update(quality_mode=COMPILED_MODE, quality_python=TARGET)
+            fixture.bind()
+            b = fixture.plan["tasks"][1]
+            b["scope"] = changes.FILES[:2]
+            b["inputs"] = {"quality_mode": COMPILED_MODE, "quality_python": TARGET,
+                           "quality_base_commit": None, "quality_policy": sha(fixture.policy.read_bytes())}
+            fixture.manifest["tasks"].pop("B")
+
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], clear=True,
+                                                    configure=configure)
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "B")
+        output = fixture.evidence_dir / "compiled-base-bound.json"
+        panel.choose_base_binding_output = Mock(return_value=str(output))
+        panel.confirm_base_binding_choice = Mock(return_value=True)
+        self.review_action("Закрепить базу по принятой задаче…")
+        preview = panel.base_binding_preview
+        self.assertIsNotNone(preview)
+        self.assertEqual(preview.commit, fixture.result)
+        self.assertFalse(output.exists())
+        self.review_action("Записать и открыть копию с базой")
+        expected = deepcopy(fixture.plan)
+        expected["tasks"][1]["inputs"]["quality_base_commit"] = fixture.result
+        self.assertEqual(json.loads(output.read_bytes()), expected)
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_bind_accepted_base_then_continue_manifest_and_restart(self):
         fixture, panel, output = self.base_binding_fixture(accepted=False)
         from project_controller.task_plan import inspect_plan
@@ -5275,6 +5306,94 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertTrue(hasattr(deferred, "original_issues"))
         self.assertIsNone(deferred.original_issues)
         self.assertIn("отлож", deferred_text.casefold())
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_compiler_profile_explicit_target_cancel_and_apply(self):
+        from test_compiled_change_set import COMPILED_MODE, OTHER_TARGET, TARGET
+
+        repo, head, policy, _, editor = self.quality_authoring_fixture()
+        action = "Настроить строгую проверку Python…"
+        editor.inputs.content = "context=declared"
+        editor.choose_compiler_target = Mock(return_value=None)
+        self.review_action(action)
+        self.assertIsNone(editor.quality_preview)
+        editor.choose_quality_policy.assert_not_called()
+        self.assertEqual(editor.inputs.content, "context=declared")
+        editor.choose_compiler_target.return_value = "3.12"
+        self.review_action(action)
+        self.assertIsNone(editor.quality_preview)
+        editor.choose_quality_policy.assert_not_called()
+        editor.choose_compiler_target.return_value = TARGET
+        self.review_action(action)
+        preview = editor.quality_preview
+        self.assertIsNotNone(preview)
+        self.assertEqual(preview.quality_python, TARGET)
+        self.assertEqual(preview.commit, head)
+        self.assertEqual(editor.inputs.content, "context=declared")
+        self.assertIn(TARGET, editor.quality_summary.get())
+        self.assertIn("без исполнения", editor.quality_summary.get().casefold())
+        self.review_action("Применить требования качества")
+        self.assertIn("quality_mode=" + COMPILED_MODE, editor.inputs.content)
+        self.assertIn("quality_python=" + TARGET, editor.inputs.content)
+        self.assertIn("quality_base_commit=" + head, editor.inputs.content)
+        self.assertIn("context=declared", editor.inputs.content)
+        self.assertNotIn("compiler_python", editor.inputs.content)
+        self.assertFalse((repo.root / "plan.json").exists())
+        self.fill_plan_task(editor, "B")
+        editor.scope.content = "\n".join(changes.FILES[:2])
+        editor.choose_compiler_target.return_value = OTHER_TARGET
+        editor.dependencies.selection_set(0)
+        with patch("project_controller.git_change_inventory.LocalGit.head_commit", side_effect=AssertionError("deferred HEAD")):
+            self.review_action(action)
+            deferred = editor.quality_preview
+            self.assertIsNotNone(deferred)
+            self.assertIsNone(deferred.commit)
+            self.assertEqual(deferred.quality_python, OTHER_TARGET)
+            self.assertIn("перепровер", editor.quality_summary.get().casefold())
+            self.review_action("Применить требования качества")
+        self.assertIn("quality_python=" + OTHER_TARGET, editor.inputs.content)
+        self.assertIn("quality_base_commit — неизвестно", editor.inputs.content)
+        self.assertTrue(policy.exists())
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_compiler_profile_result_and_regular_manifest_display(self):
+        from test_compiled_change_set import COMPILED_MODE, TARGET
+
+        def configure(fixture):
+            fixture.a["inputs"].update(quality_mode=COMPILED_MODE, quality_python=TARGET)
+            label = changes.FILES[1]
+            fixture.repo.put(label, b"return 1\n")
+            fixture.repo.git("add", label)
+            fixture.repo.git("commit", "-m", "compiler-only candidate")
+            fixture.result = fixture.repo.git("rev-parse", "HEAD")
+            fixture.entry["result_commit"] = fixture.result
+            fixture.bind()
+            fixture.a["review"]["decision"] = "reviewed"
+
+        fixture, panel = self.select_review_fixture(verdict="success", selected=changes.FILES[:], configure=configure)
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "A")
+        self.review_action("Проверить план и результат")
+        text = panel.review_text.content
+        self.assertIn(TARGET, text)
+        self.assertIn("компиляц", text.casefold())
+        self.assertIn("синтакс", text.casefold())
+        self.assertNotIn("return 1", text)
+        self.assertIn("Ручная приёмка остановлена", text)
+        self.review_files["policy"] = str(fixture.policy)
+        output = fixture.repo.root / "compiled-manifest.json"
+        panel.choose_manifest_commit = Mock(return_value=fixture.result)
+        panel.choose_manifest_files = Mock(side_effect=lambda files: tuple(files))
+        panel.choose_manifest_output = Mock(return_value=str(output))
+        panel.choose_manifest_source = Mock(return_value=False)
+        panel.confirm_manifest_choice = Mock(return_value=True)
+        self.review_action("Подготовить комплект качества…")
+        self.assertIsNotNone(panel.manifest_preview)
+        self.assertIn(TARGET, panel.review_text.content)
+        self.review_action("Сохранить комплект качества")
+        self.assertEqual(json.loads(output.read_bytes())["tasks"]["A"]["kind"], changes.MODE)
+        self.window.clipboard_append.assert_not_called()
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_plan_editor_quality_authoring_chain_and_independent_strict_preparation(self):
