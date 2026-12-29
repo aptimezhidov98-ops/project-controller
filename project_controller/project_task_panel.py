@@ -2097,24 +2097,37 @@ class ProjectTaskPanel:
                           "Выбор изменился; результат не подтверждён. Черновик остался в редакторе.")
         self.changed()
 
-    def choose_plan(self) -> None:
+    def choose_plan(self, *, observed: Callable[[PlanObservation | None, str], None] | None = None) -> bool:
         if not self._ready or self.editor is not None or self.project is None:
-            return
+            return False
         path = self._choose("plan", self._generation, self.project)
-        if path:
-            self.plan_path = path
-            self.refresh_plan()
+        if not path:
+            return False
+        self.plan_path = path
+        return self.refresh_plan(observed=observed)
 
-    def refresh_plan(self) -> None:
+    def refresh_plan(self, *, observed: Callable[[PlanObservation | None, str], None] | None = None) -> bool:
         if not self._ready or self.editor is not None or self.project is None or self.plan_path is None:
-            return
+            return False
         self._generation += 1
         token = self._generation
         self._clear_observation()
         self.status.set("Читаю новый снимок плана…")
         self._render()
-        self.start(partial(load_plan, self.project, self.plan_path), partial(self._loaded, token),
-                   failure=partial(self._failure, token))
+
+        def loaded(value: PlanObservation) -> None:
+            self._loaded(token, value)
+            if observed is not None:
+                current = token == self._generation and self.observation is value
+                observed(value if current else None, self.status.get() if current else "Выбор изменился.")
+
+        def failed(message: str) -> None:
+            self._failure(token, message)
+            if observed is not None:
+                observed(None, self.status.get() if token == self._generation else "Выбор изменился.")
+
+        self.start(partial(load_plan, self.project, self.plan_path), loaded, failure=failed)
+        return True
 
     def _loaded(self, token: int, observation: PlanObservation) -> None:
         if token == self._generation and self.project is not None and observation.project_id == self.project.id:
@@ -2171,6 +2184,7 @@ class ProjectTaskPanel:
             self._set_task(task)
             self.status.set("Выбрана задача. Проверка не выполнялась для этого выбора.")
             self._render()
+            self.changed()
 
     def scope_selected(self, _event=None) -> None:
         task = self._selected()

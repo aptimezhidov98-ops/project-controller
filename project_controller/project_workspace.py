@@ -11,6 +11,7 @@ from threading import Thread
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
+from .project_plan_view import PlanObservation
 from .project_resources import ProjectResourcePanel
 from .project_task_panel import ProjectTaskPanel
 from .workspace_presentation import hint_button, scroll_surface
@@ -33,10 +34,13 @@ _T = TypeVar("_T")
 _BOUNDARY = ("Записи не отправляются модели и не становятся задачами. "
              "Проверки — в разделе «Проверка и приёмка», условные остатки — в «Лимиты (оценка)».")
 _LOCAL = "Текст сохраняется на этом компьютере. Не вводите пароли и ключи."
+_CHAT_BOUNDARY = ("ИИ не подключён: ответов и отправки нет. Чат и заметки используют одну локальную историю; "
+                  "поручения не становятся задачами автоматически.")
+_CHAT_EMPTY = "Локальный план в этой беседе ещё не сверен."
 
 _SECTIONS = {
     "work": "Рабочая область",
-    "chat": "Чат с ИИ",
+    "chat": "Чат · локальные черновики",
     "notes": "Заметки и поручения",
     "plan": "План задач",
     "review": "Проверка и приёмка",
@@ -198,6 +202,9 @@ class ProjectWorkspace:
         self.project_before: int | None = None
         self.conversation_before: int | None = None
         self.history_page: Page[Draft] = Page((), None)
+        self._chat_scope: tuple[Project, str] | None = None
+        self._chat_snapshot: tuple[PlanObservation, str | None] | None = None
+        self._chat_sequence = 0
         self._busy = False
         self._results: SimpleQueue[Callable[[], None]] = SimpleQueue()
         self.status = tk.StringVar(value="Открываю локальное хранилище…")
@@ -288,12 +295,12 @@ class ProjectWorkspace:
         surface.rowconfigure(0, weight=1)
         self.pages = {
             key: ttk.Frame(surface, style="ProjectPaper.TFrame", padding=("13p", "16p")) for key in
-            ("work", "chat", "notes", "plan", "resources")
+            ("work", "notes", "plan", "resources")
         }
+        self.pages["chat"] = self.pages["notes"]
         self.pages["review"] = self.pages["plan"]
         self._build_dashboard(tk, ttk, self.pages["work"])
         self.section_scroll.bind("<Configure>", self._layout_route_cards, add="+")
-        self._build_chat(tk, ttk, self.pages["chat"])
         conversation = self.pages["notes"]
         self.tasks = ProjectTaskPanel(tk, ttk, self.pages["plan"], self.root, start=self._start,
                                      changed=self._refresh, choose_file=self.choose_task_file,
@@ -305,12 +312,13 @@ class ProjectWorkspace:
     def _build_notes(self, tk, ttk, frame) -> None:
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(2, weight=1)
-        title = ttk.Label(frame, text="Заметки и поручения", style="ProjectTitle.TLabel")
+        self.records_title = tk.StringVar(value=_SECTIONS["notes"])
+        title = ttk.Label(frame, textvariable=self.records_title, style="ProjectTitle.TLabel")
         title.grid(row=0, column=0, sticky="w")
-        hint_button(tk, ttk, frame, self.root, "Заметки и поручения",
-                    "Группы слева сохраняют ваши идеи и тексты для ручной передачи. Это не чат и не задачи плана.").grid(
+        hint_button(tk, ttk, frame, self.root, "Локальные записи", _CHAT_BOUNDARY).grid(
             row=0, column=1, sticky="e")
-        ttk.Label(frame, text="Сохраняйте идеи, инструкции и тексты для ручной передачи. Записи не отправляются.",
+        self.chat_message = tk.StringVar(value=_CHAT_BOUNDARY)
+        ttk.Label(frame, textvariable=self.chat_message,
                   wraplength=480, justify="left", style="ProjectPaper.TLabel").grid(row=1, column=0, sticky="ew")
         self.notes_empty = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p")
         self.notes_empty.columnconfigure(0, weight=1)
@@ -328,6 +336,7 @@ class ProjectWorkspace:
         self.notes_content.rowconfigure(0, weight=1)
         self._build_history(tk, ttk, self.notes_content)
         self._build_composer(tk, ttk, self.notes_content)
+        self._build_chat_action(tk, ttk, frame)
         frame.bind("<Configure>", lambda event: self._wrap_center(title, event.width))
 
     def _build_history(self, tk, ttk, parent) -> None:
@@ -371,6 +380,12 @@ class ProjectWorkspace:
         self.copy_button.grid(row=0, column=1, sticky="w", padx=8)
 
     def _layout_notes(self) -> None:
+        in_chat = self.section == "chat"
+        self.records_title.set(_SECTIONS["chat" if in_chat else "notes"])
+        if in_chat:
+            self.chat_action_card.grid(row=3, column=0, columnspan=2, sticky="ew", pady=8)
+        else:
+            self.chat_action_card.grid_remove()
         if self.conversation_id is None:
             self.notes_content.grid_remove()
             self.notes_empty.grid(row=2, column=0, columnspan=2, sticky="ew", pady=8)
@@ -408,7 +423,7 @@ class ProjectWorkspace:
         self.feature_grid.grid(row=2, column=0, sticky="ew")
         self.feature_cards = []
         descriptions = (
-            ("chat", "ИИ пока не подключён. Ничего не отправляется."),
+            ("chat", "Локальные черновики и явная сверка плана. ИИ не подключён."),
             ("notes", "Идеи и тексты для ручной передачи, отдельно от плана."),
             ("plan", ""),
             ("review", "Подтверждения и приёмка относятся к конкретному плану и задаче."),
@@ -443,36 +458,67 @@ class ProjectWorkspace:
             card.grid(row=index // 2 if wide else index, column=index % 2 if wide else 0,
                       sticky="nsew", padx=4, pady=4)
 
-    def _build_chat(self, tk, ttk, frame) -> None:
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(2, weight=1)
-        ttk.Label(frame, text="Чат с ИИ", style="ProjectTitle.TLabel").grid(sticky="w")
-        hint_button(tk, ttk, frame, self.root, "Чат с ИИ",
-                    "ИИ пока не подключён, отправки и ответов нет. Заметки хранятся отдельно.").grid(
-            row=0, column=1, sticky="e")
-        self.chat_message = tk.StringVar(value="ИИ пока не подключён. Отправка сообщений и ответы недоступны.")
-        ttk.Label(frame, textvariable=self.chat_message, wraplength=480, justify="left",
-                  style="ProjectPaper.TLabel").grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
-        log = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p", height="144p")
-        log.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=8)
-        log.columnconfigure(0, weight=1)
-        log.rowconfigure(0, weight=1)
-        ttk.Label(log, text="Начните беседу\nПодключение ИИ пока недоступно. Ответа модели не будет.",
-                  wraplength=360, justify="center", style="ProjectCard.TLabel").grid(sticky="nsew")
-        compose = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p")
-        compose.grid(row=3, column=0, columnspan=2, sticky="ew")
-        compose.columnconfigure(0, weight=1)
-        ttk.Label(compose, text="Ваше сообщение · пока недоступно", style="ProjectCardTitle.TLabel").grid(sticky="w")
-        self.chat_composer = tk.Text(compose, wrap="word", height=5, width=1, background="#fff",
-                                     foreground="#202936", padx=8, pady=8, takefocus=False)
-        self.chat_composer.grid(row=1, column=0, sticky="ew", pady=6)
-        self.chat_composer.configure(state="disabled")
-        ttk.Button(compose, text="Отправить сообщение", style="ProjectPrimary.TButton", state="disabled").grid(
-            row=2, sticky="w")
-        ttk.Label(compose, text="Ничего не отправляется, заметки хранятся отдельно.",
-                  wraplength=300, style="ProjectCard.TLabel").grid(row=3, sticky="ew", pady=4)
-        ttk.Button(compose, text="Открыть заметки", command=partial(self.open_section, "notes")).grid(
-            row=4, sticky="w", pady=6)
+    def _build_chat_action(self, tk, ttk, frame) -> None:
+        self.chat_action_card = ttk.Frame(frame, style="ProjectCard.TFrame", padding="12p")
+        self.chat_action_card.columnconfigure(0, weight=1)
+        ttk.Label(self.chat_action_card, text="Локальное действие · не ответ ИИ", style="ProjectCardTitle.TLabel").grid(sticky="w")
+        self.chat_plan_button = ttk.Button(self.chat_action_card, text="Открыть/сверить локальный план…",
+                                           command=self.observe_chat_plan)
+        self.chat_plan_button.grid(row=1, sticky="w", pady=4)
+        self.chat_plan_status = tk.StringVar(value=_CHAT_EMPTY)
+        self.chat_result_label = ttk.Label(self.chat_action_card, textvariable=self.chat_plan_status,
+                                           style="ProjectCard.TLabel", justify="left", wraplength=420)
+        self.chat_result_label.grid(row=2, sticky="ew")
+
+    def _chat_context(self) -> tuple[Project, str] | None:
+        if self.project is None or self.conversation_id is None:
+            return None
+        return self.project, self.conversation_id
+
+    def observe_chat_plan(self) -> None:
+        scope = self._chat_context()
+        if (scope is None or self.section != "chat" or self._index or self._busy
+                or not self.available or self.tasks.editor is not None):
+            return
+        self._chat_sequence += 1
+        self._chat_scope, self._chat_snapshot = scope, None
+        self.chat_plan_status.set("Читаю локальный снимок…")
+        complete = partial(self._chat_plan_observed, self._chat_sequence, scope)
+        if self.tasks.plan_path is None:
+            started = self.tasks.choose_plan(observed=complete)
+        else:
+            started = self.tasks.refresh_plan(observed=complete)
+        if not started and self._chat_scope == scope:
+            self.chat_plan_status.set("Выбор плана не подтверждён: отменён или недоступен. Чтение не выполнено.")
+
+    def _chat_plan_observed(self, token: int, scope: tuple[Project, str],
+                            plan: PlanObservation | None, message: str) -> None:
+        if (token != self._chat_sequence or scope != self._chat_scope or scope != self._chat_context()
+                or self.section != "chat" or self._index or not self.available):
+            return
+        if plan is None or self.tasks.observation is not plan or plan.project_id != scope[0].id:
+            self.chat_plan_status.set("RECHECK: " + message.removeprefix("RECHECK: "))
+            return
+        task = next((item for item in plan.tasks if item.id == self.tasks.task_id), None)
+        self._chat_snapshot = plan, task.id if task else None
+        selection = (f"Задача {task.id} · {task.action} ({task.reason})\n{task.explanation}"
+                     if task else "Задача не выбрана.")
+        self.chat_plan_status.set(
+            f"Локальный снимок на {self._time(plan.observed_at)} · текущие изменения не отслеживаются.\n"
+            f"Файл: {plan.relative_path}\nSHA-256: {plan.digest}\nЗадач: {len(plan.tasks)}\n{selection}\n"
+            "Запуск, проверки и приёмка не разрешены этим наблюдением. Сверьте заново при изменении плана.")
+
+    def _refresh_chat_plan(self) -> None:
+        if self._chat_scope is not None and self._chat_scope != self._chat_context():
+            self._chat_scope = None
+            self._chat_snapshot = None
+            self._chat_sequence += 1
+            self.chat_plan_status.set(_CHAT_EMPTY)
+        elif self._chat_snapshot is not None:
+            plan, task_id = self._chat_snapshot
+            if not self.available or self.tasks.observation is not plan or self.tasks.task_id != task_id:
+                self._chat_snapshot = None
+                self.chat_plan_status.set("Прежний снимок устарел относительно выбранного плана или задачи. Сверьте заново.")
 
     def _update_dashboard(self) -> None:
         plan = self.tasks.observation
@@ -553,6 +599,7 @@ class ProjectWorkspace:
 
     def _wrap_center(self, title, width: int) -> None:
         title.configure(wraplength=max(1, width))
+        self.chat_result_label.configure(wraplength=max(1, width - 32))
         self.notice.configure(wraplength=max(1, width))
         if width < self.save_button.winfo_reqwidth() + self.copy_button.winfo_reqwidth() + 16:
             self.copy_button.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
@@ -762,7 +809,7 @@ class ProjectWorkspace:
     def _active_row(self) -> str:
         if self.project is None or self._index:
             return ""
-        if self.section == "notes" and self.conversation_id in self.conversations:
+        if self.section in ("chat", "notes") and self.conversation_id in self.conversations:
             return "note:" + (self.conversation_id or "")
         return self._route(self.section)
 
@@ -780,12 +827,11 @@ class ProjectWorkspace:
             self._branch_project = project_id
             if project_id is not None:
                 for key, title in _SECTIONS.items():
-                    label = title + " · не подключён" if key == "chat" else title
-                    tree.insert(project_id, "end", iid=self._route(key), text=label)
+                    tree.insert(project_id, "end", iid=self._route(key), text=title)
                 tree.item(project_id, open=True)
         if project_id is not None:
             self._sync_note_rows()
-            tree.item(self._route("notes"), open=self.section == "notes")
+            tree.item(self._route("notes"), open=self.section in ("chat", "notes"))
         self._select_active_row()
 
     def _sync_note_rows(self) -> None:
@@ -876,7 +922,7 @@ class ProjectWorkspace:
     def _new_conversation(self) -> None:
         self.conversation_id, self.new = str(uuid4()), True
         self.history_page = Page((), None)
-        self.section, self._index = "notes", False
+        self.section, self._index = ("chat" if self.section == "chat" else "notes"), False
         self.status.set("Группа появится в списке после первого сохранения.")
         self._render()
         self.composer.focus_set()
@@ -890,7 +936,7 @@ class ProjectWorkspace:
         self._clear()
         self.conversation_id, self.new = conversation_id, False
         self.history_page = page
-        self.section, self._index = "notes", False
+        self.section, self._index = ("chat" if self.section == "chat" else "notes"), False
         self.status.set("Сохранённая история. " + _BOUNDARY)
         self._render()
 
@@ -1009,7 +1055,7 @@ class ProjectWorkspace:
             self.tasks.show_review(self.section == "review")
         else:
             self.welcome.grid()
-        if selected and self.section == "notes":
+        if selected and self.section in ("chat", "notes"):
             self.groups.grid()
         else:
             self.groups.grid_remove()
@@ -1031,6 +1077,7 @@ class ProjectWorkspace:
             (self.latest, ready and self.conversation_id is not None and not self.new),
             (self.save_button, editing or (ready and self.pending is not None)),
             (self.copy_button, ready and self.conversation_id is not None),
+            (self.chat_plan_button, editing and self.section == "chat" and not self._index),
         )
         for button, enabled in states:
             button.configure(state="normal" if enabled else "disabled")
@@ -1044,4 +1091,5 @@ class ProjectWorkspace:
         self.composer.configure(state="normal" if editing and self.pending is None else "disabled")
         self.tasks.refresh(worker_ready and self.available)
         self.resources.refresh(ready and self.available)
+        self._refresh_chat_plan()
         self._update_dashboard()
