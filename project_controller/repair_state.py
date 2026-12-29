@@ -3,7 +3,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from .handoff import looks_sensitive
-from .quality_manifest import CHANGE_SET_MODE
+from .quality_manifest import is_change_set_mode
 from .task_plan import (
     MANUAL_REPAIR_LIMIT,
     PlanRow,
@@ -31,14 +31,14 @@ def repair_assignment(project: str, task: dict) -> str:
 
 
 def repair_source_candidate(task: dict, row: PlanRow) -> bool:
-    return (task["inputs"].get("quality_mode") == CHANGE_SET_MODE and row["result_status"] == "applicable"
+    return (is_change_set_mode(task["inputs"].get("quality_mode")) and row["result_status"] == "applicable"
             and row["stage"] in ("produced", "reviewed", "changes_requested") and not row["issues"]
             and task.get("review", {}).get("decision") != "accepted")
 
 
 def repair_attempt_candidate(project: str, task: dict, row: PlanRow) -> bool:
     """Cheap UI candidate only; the full reconstructed revision check is mandatory."""
-    return (task["inputs"].get("quality_mode") == CHANGE_SET_MODE and row["stage"] == "assigned"
+    return (is_change_set_mode(task["inputs"].get("quality_mode")) and row["stage"] == "assigned"
             and row["result_status"] == "stale" and is_input_revision(row["input_revision"])
             and "result" in task and task.get("review", {}).get("decision") != "accepted"
             and (MANUAL_REPAIR_LIMIT not in task["inputs"] or bool(task.get("repair_history")))

@@ -28,7 +28,7 @@ from .project_plan_save import (
 )
 from .project_plan_view import BoundPlanBytes, FileStamp, PlanViewError, read_bound_plan
 from .quality import MAX_POLICY_BYTES, MAX_SOURCE_BYTES
-from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
+from .quality_manifest import ChangeSetFiles, is_change_set_mode
 from .task_plan import MAX_BYTES, decode_snapshot, inspect_plan
 
 
@@ -179,7 +179,7 @@ def _prepare(request: AcceptanceRequest, *, absent: bool,
                                       root_check=io.root_check if io is not None else None)
         if (looks_sensitive(request.task) or request.task not in checks.tasks
                 or checks.rows[request.task]["input_revision"] != request.revision
-                or checks.tasks[request.task]["inputs"].get("quality_mode") != CHANGE_SET_MODE):
+                or not is_change_set_mode(checks.tasks[request.task]["inputs"].get("quality_mode"))):
             raise ValueError("Selected task is unconfirmed.")
         report, _ = result_view(checks, request.task, request.revision, request.plan_pin)
         assessment = checks.acceptance_candidate(request.task)

@@ -1,10 +1,11 @@
 """Apply a single forbidden-import rule to the syntax of one actual Python file."""
 
+import ast
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
-from .python_imports import collect_imports
+from .python_imports import ImportRef, collect_imports, collect_tree_imports
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,16 @@ def _within_module(target: str, prefix: str) -> bool:
 
 def evaluate_import_rule(rule: Rule, source: bytes, label: str) -> tuple[dict[int, set[str]], set[str]]:
     """Return observed targets by line and unresolved syntax in the bounded grammar."""
-    imports, issues = collect_imports(source, label)
+    return _hits(rule, *collect_imports(source, label))
+
+
+def evaluate_import_tree(rule: Rule, tree: ast.Module | None, label: str,
+                         issues: set[str]) -> tuple[dict[int, set[str]], set[str]]:
+    """Reuse an already bounded candidate AST without a second parse."""
+    return ({}, issues) if tree is None else _hits(rule, *collect_tree_imports(tree, label))
+
+
+def _hits(rule: Rule, imports: list[ImportRef], issues: set[str]) -> tuple[dict[int, set[str]], set[str]]:
     hits: dict[int, set[str]] = defaultdict(set)
     for item in imports:
         if _within_module(item.module, rule.module):

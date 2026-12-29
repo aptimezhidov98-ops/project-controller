@@ -23,6 +23,7 @@ from .project_plan_view import (
     require_project_available,
     selected_project_path,
 )
+from .python_compilation import current_compiler_target
 from .quality_manifest import (
     CHANGE_SET_MODE,
     ChangeSetFiles,
@@ -34,7 +35,10 @@ from .quality_manifest import (
 )
 from .source_paths import permitted_manifest_path
 from .task_plan import MAX_BYTES, decode_snapshot, inspect_plan
-from .workspace_presentation import original_applicability_lines
+from .workspace_presentation import (
+    compiler_requirement_lines,
+    original_applicability_lines,
+)
 from .workspace_store import Project
 
 
@@ -71,6 +75,8 @@ class ManifestPreview:
     replaces_task: bool
     stamps: EvidenceStamps
     original_issues: tuple[OriginalIssue, ...] = ()
+    quality_python: str | None = None
+    compiler_python: str | None = None
 
     @property
     def digest(self) -> str:
@@ -149,7 +155,8 @@ def _observe(selection: ManifestSelection, *, expected: EvidenceStamps | None = 
     return ManifestPreview(selection, data, request.base, prepared.rule["base_tree"], result_tree, request.policy_sha,
                            tuple(sorted(set(request.scope) - set(files.selected_files))), missing,
                            retained, omitted, previous is not None and request.task in previous, reader.snapshot(),
-                           prepared.original_issues)
+                           prepared.original_issues, request.quality_python,
+                           current_compiler_target() if request.quality_python is not None else None)
 
 
 def prepare_manifest_selection(selection: ManifestSelection) -> ManifestPreview:
@@ -198,5 +205,6 @@ def manifest_preview_text(preview: ManifestPreview) -> str:
         "Новое имя: " + Path(selection.output).name,
         "Наблюдаемый SHA-256 создаваемых байтов (не независимый пин): " + preview.digest,
         *original_applicability_lines(preview.original_issues),
+        *(compiler_requirement_lines(preview.quality_python, preview.compiler_python) if preview.quality_python is not None else ()),
         "Качество, ревью, CI и допуск не оценены. Комплект не подключается автоматически.",
     ))

@@ -25,9 +25,9 @@ from .import_rule import OriginalIssue
 from .local_file import EvidenceReader
 from .quality import PreparationRule, preparation_rule
 from .quality_manifest import (
-    CHANGE_SET_MODE,
     ChangeSetFiles,
     CheckEntry,
+    is_change_set_mode,
     read_change_manifest,
 )
 from .quality_manifest import CheckFiles as CheckFiles
@@ -169,12 +169,15 @@ class ReviewedChecks:
     def _inspect_change_set(self, task: dict, row: dict, files: CheckEntry, *, prework: bool) -> MemberCheck:
         unknown: CheckOutcome = ("recheck", "mandatory_check_unconfirmed")
         ci_unknown: CheckOutcome | None = ("recheck", "mandatory_ci_unconfirmed") if requires_ci(task) and not prework else None
-        if not isinstance(files, ChangeSetFiles) or task["inputs"].get("quality_mode") != CHANGE_SET_MODE:
+        if not isinstance(files, ChangeSetFiles) or not is_change_set_mode(task["inputs"].get("quality_mode")):
             return MemberCheck(unknown, ci_unknown)
         try:
             repository = self.change_git
             if prework:
                 prepared = prepare_change_set(task, row, files, repository, reader=self.reader)
+                if not prepared.compiler_confirmed:
+                    return MemberCheck(("recheck", "compiler_runtime_unconfirmed"),
+                                       original_issues=prepared.original_issues)
                 if prepared.original_issues:
                     return MemberCheck(("recheck", "original_applicability_unconfirmed"),
                                        original_issues=prepared.original_issues, original_rule=prepared.rule)

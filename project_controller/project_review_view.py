@@ -35,7 +35,11 @@ from .project_plan_view import (
 )
 from .source_paths import permitted_manifest_path
 from .task_plan import decode_snapshot, inspect_plan, is_input_revision
-from .workspace_presentation import original_applicability_lines
+from .workspace_presentation import (
+    compilation_observation_text,
+    compiler_requirement_lines,
+    original_applicability_lines,
+)
 from .workspace_store import Project
 
 
@@ -273,6 +277,7 @@ _REASONS = {
     "reviewed_ci_unconfirmed": "Документ CI не подтверждён полностью",
     "preparation_inputs_unconfirmed": "Данные для подготовки не подтверждены",
     "original_applicability_unconfirmed": "Применимость закреплённого исходника не подтверждена",
+    "compiler_runtime_unconfirmed": "Точная версия обязательного компилятора CPython не подтверждена",
     "current_result_unconfirmed": "Текущий результат не подтверждён",
     "dependency_unaccepted": "Зависимость ещё не принята по плану",
     "observation_budget_exhausted": "Достигнут предел проверки",
@@ -355,6 +360,11 @@ def describe_strict_draft(report: dict, *, rendered: bool, future_ci: bool) -> s
     else:
         lines = [_reason(report["reason"])]
     lines.extend(describe_admission(report["admission"]))
+    draft = report.get("draft")
+    if isinstance(draft, dict) and isinstance(draft.get("quality_after_result"), dict):
+        target = draft["quality_after_result"].get("quality_python")
+        if isinstance(target, str):
+            lines.append("Будущая проверка компиляции результата без исполнения: " + target)
     if future_ci:
         lines.append("Будущие проверки CI выбранной задачи не оценивались.")
     lines.append("Только локальный черновик для ручного просмотра; разрешение на исполнение не оценено.")
@@ -428,6 +438,28 @@ def _criteria_lines(result: dict[str, object]) -> list[str]:
     return lines
 
 
+def _file_heading(file: dict) -> list[str]:
+    compilation = file.get("compilation")
+    if isinstance(compilation, dict):
+        return [f"{file['file']}: импорты — {_FILE[file['import_verdict']]}",
+                "  " + compilation_observation_text(compilation)]
+    return [f"{file['file']}: {_FILE[file['verdict']]} — {_reason(file['reason'])}"]
+
+
+def _file_lines(file: dict, *, detailed: bool) -> list[str]:
+    parts = _file_heading(file)
+    if file["lines"]:
+        parts.append("  строки: " + ", ".join(map(str, file["lines"])))
+    if file["omitted"]:
+        parts.append(f"  Дальнейших замечаний: {file['omitted']}")
+    if file["issues"]:
+        parts.append("  Разбор неполный: " + ", ".join(file["issues"]))
+    if detailed:
+        parts.append("  SHA-256 исходника: " + (file["original_sha256"] or "не подтверждено"))
+        parts.append("  SHA-256 результата: " + (file["candidate_sha256"] or "не подтверждено"))
+    return parts
+
+
 def result_observation_lines(result: dict[str, object], *, detailed: bool) -> list[str]:
     verdict = {"blocked": "остановлено", "recheck": "требуется перепроверка", "verified_for_scope": "подтверждено для области"}
     parts = ["", "Выбранный многофайловый результат: " + verdict[str(result["verdict"])], _reason(str(result["reason"])),
@@ -439,21 +471,15 @@ def result_observation_lines(result: dict[str, object], *, detailed: bool) -> li
         parts.append("CI: " + _CI.get(ci["status"], "не подтверждено"))
     if result["rule"] is not None:
         parts.append("Правило: " + str(result["rule"]))
+    if "quality_mode" in result:
+        parts.extend(compiler_requirement_lines(result.get("quality_python"), result.get("compiler_python")))
     files = result["files"]
     if isinstance(files, list):
         for file in files:
-            parts.append(f"{file['file']}: {_FILE[file['verdict']]} — {_reason(file['reason'])}")
-            if file["lines"]:
-                parts.append("  строки: " + ", ".join(map(str, file["lines"])))
-            if file["omitted"]:
-                parts.append(f"  Дальнейших замечаний: {file['omitted']}")
-            if file["issues"]:
-                parts.append("  Разбор неполный: " + ", ".join(file["issues"]))
-            if detailed:
-                parts.append("  SHA-256 исходника: " + (file["original_sha256"] or "не подтверждено"))
-                parts.append("  SHA-256 результата: " + (file["candidate_sha256"] or "не подтверждено"))
+            parts.extend(_file_lines(file, detailed=detailed))
     if result["repair_draft"] is not None and not repair_budget_exhausted(result):
-        parts.append("Исправьте указанные строки; затем перепроверьте всё изменение и получите свежее ревью.")
+        parts.append(("Исправьте указанные проблемы импорта или компиляции; " if "quality_mode" in result
+                      else "Исправьте указанные строки; ") + "затем перепроверьте всё изменение и получите свежее ревью.")
     return parts
 
 

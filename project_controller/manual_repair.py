@@ -24,7 +24,6 @@ from .project_plan_view import (
     require_project_available,
     selected_project_path,
 )
-from .quality_manifest import CHANGE_SET_MODE
 from .repair_state import (
     RepairContext,
     declare_repair,
@@ -269,7 +268,7 @@ def _observe(target: RepairTarget, *, resume: bool, io: RepairIO | None) -> tupl
         report["preparation"] = {**admission, "findings": [{**finding, "task":
             None if looks_sensitive(finding["task"]) else finding["task"]} for finding in admission["findings"]]}
         if (admission["status"] != "no_local_veto" or checks.ci_document_issue is not None
-                or deferred is None or deferred.get("kind") != CHANGE_SET_MODE):
+                or deferred is None or deferred.get("kind") != checks.tasks[target.task]["inputs"].get("quality_mode")):
             return report, "repair_prerequisites_unconfirmed", None
         if not resume and selected.budget is not None and selected.budget["remaining"] == 0:
             _confirm_observation(target, io, source, repository, reader)

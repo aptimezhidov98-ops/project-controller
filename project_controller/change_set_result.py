@@ -18,12 +18,23 @@ from .git_change_inventory import (
 from .handoff import looks_sensitive
 from .import_rule import OriginalIssue, Rule, original_applicability_issues
 from .local_file import EvidenceReader
+from .python_compilation import (
+    CompilationEvidence,
+    current_compiler_target,
+    valid_compiler_target,
+)
 from .quality import (
     MAX_SOURCE_BYTES,
+    evaluate_observed_compiled_change,
     evaluate_observed_import_change,
     read_quality_rule,
 )
-from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles, valid_labels
+from .quality_manifest import (
+    COMPILED_CHANGE_SET_MODE,
+    ChangeSetFiles,
+    is_change_set_mode,
+    valid_labels,
+)
 from .task_plan import is_input_revision
 
 Status = Literal["stop", "recheck", "no_local_veto"]
@@ -32,7 +43,11 @@ _MAX_LINES = 32
 _ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
 
-class ChangeSetRule(TypedDict):
+class _CompilerPin(TypedDict, total=False):
+    quality_python: str
+
+
+class ChangeSetRule(_CompilerPin):
     kind: str
     files: list[str]
     base_commit: str
@@ -46,6 +61,7 @@ class ChangeSetRule(TypedDict):
 class ChangeSetPreparation:
     rule: ChangeSetRule
     original_issues: tuple[OriginalIssue, ...]
+    compiler_confirmed: bool = True
 
 
 @dataclass(frozen=True)
@@ -55,18 +71,23 @@ class ChangeSetRequest:
     scope: tuple[str, ...]
     base: str
     policy_sha: str
+    mode: str
+    quality_python: str | None
 
     @classmethod
     def from_task(cls, task: dict, row: dict, files: ChangeSetFiles) -> "ChangeSetRequest":
         inputs = task["inputs"]
         base, policy = inputs.get("quality_base_commit"), inputs.get("quality_policy")
         revision = row["input_revision"]
-        if (inputs.get("quality_mode") != CHANGE_SET_MODE or "quality_original" in inputs
+        mode = inputs.get("quality_mode")
+        target = inputs.get("quality_python") if mode == COMPILED_CHANGE_SET_MODE else None
+        if (not is_change_set_mode(mode) or "quality_original" in inputs
+                or (mode == COMPILED_CHANGE_SET_MODE and not valid_compiler_target(target))
                 or not exact_oid(base) or not is_input_revision(policy) or not is_input_revision(revision)
                 or not valid_labels(task["scope"], minimum=2) or looks_sensitive(task["id"])
                 or not set(files.selected_files) <= set(task["scope"])):
             raise ValueError("Invalid change-set requirement.")
-        return cls(task["id"], revision, tuple(sorted(task["scope"])), base, policy)
+        return cls(task["id"], revision, tuple(sorted(task["scope"])), base, policy, mode, target)
 
     def rule(self, files: ChangeSetFiles, *, reader: EvidenceReader | None = None) -> Rule:
         rule = read_quality_rule(files.policy, self.policy_sha, reader=reader)
@@ -85,7 +106,12 @@ class ChangeSetIdentity:
     digest: str
 
 
-class FileResult(TypedDict):
+class _CompilationFields(TypedDict, total=False):
+    import_verdict: str
+    compilation: CompilationEvidence
+
+
+class FileResult(_CompilationFields):
     file: str
     verdict: str
     reason: str
@@ -96,9 +122,13 @@ class FileResult(TypedDict):
     issues: list[str]
 
 
-def _unknown_file(label: str, reason: str) -> FileResult:
-    return {"file": label, "verdict": "unverified", "reason": reason, "lines": [], "omitted": 0,
-            "original_sha256": None, "candidate_sha256": None, "issues": []}
+def _unknown_file(request: ChangeSetRequest, label: str, reason: str) -> FileResult:
+    result: FileResult = {"file": label, "verdict": "unverified", "reason": reason, "lines": [], "omitted": 0,
+                          "original_sha256": None, "candidate_sha256": None, "issues": []}
+    if request.quality_python is not None:
+        result["import_verdict"] = "unverified"
+        result["compilation"] = {"status": "unverified", "reason": reason}
+    return result
 
 
 @dataclass(frozen=True)
@@ -143,10 +173,13 @@ def prepare_change_set(task: dict, row: dict, files: ChangeSetFiles, repository:
     if monotonic() >= repository.deadline:
         raise ValueError("Change-set deadline exceeded.")
     deferred: ChangeSetRule = {
-        "kind": CHANGE_SET_MODE, "files": list(request.scope), "base_commit": request.base, "base_tree": tree,
+        "kind": request.mode, "files": list(request.scope), "base_commit": request.base, "base_tree": tree,
         "policy_sha256": request.policy_sha, "rule": rule.id, "module": rule.module,
     }
-    return ChangeSetPreparation(deferred, tuple(issues))
+    target = request.quality_python
+    if target is not None:
+        deferred["quality_python"] = target
+    return ChangeSetPreparation(deferred, tuple(issues), target is None or current_compiler_target() == target)
 
 
 def _verify_entry(change_set: LocalChangeSet, change: ChangedPath) -> bool:
@@ -171,19 +204,35 @@ def _identity(change_set: LocalChangeSet, scope: tuple[str, ...], confirmed: set
                              change_set.base_tree, change_set.tree, digest)
 
 
+def _combined_verdict(import_verdict: str, compilation: CompilationEvidence) -> str:
+    if import_verdict == "rejected" or compilation["status"] == "failed":
+        return "rejected"
+    return "clear" if import_verdict == "clear" and compilation["status"] == "compiled" else "unverified"
+
+
 def _observe_file(request: ChangeSetRequest, change: ChangedPath, rule: Rule, repository: LocalGit) -> FileResult:
+    compilation = None
     try:
         original, candidate = (_read_blob(repository, oid) for oid in (change.base_blob, change.result_blob))
-        result = evaluate_observed_import_change(rule, task_id=request.task, input_revision=request.revision,
-                                                 label=change.path, policy_sha=request.policy_sha,
-                                                 original=original, candidate=candidate)
+        if request.quality_python is None:
+            result = evaluate_observed_import_change(rule, task_id=request.task, input_revision=request.revision,
+                                                     label=change.path, policy_sha=request.policy_sha,
+                                                     original=original, candidate=candidate)
+        else:
+            result, compilation = evaluate_observed_compiled_change(
+                rule, task_id=request.task, input_revision=request.revision, label=change.path,
+                policy_sha=request.policy_sha, original=original, candidate=candidate, target=request.quality_python)
     except _ERRORS:
-        return _unknown_file(change.path, "blob_unverified")
+        return _unknown_file(request, change.path, "blob_unverified")
     lines = [finding["line"] for finding in result["findings"]]
-    return {"file": change.path, "verdict": result["verdict"], "reason": "rule_observed",
-            "lines": lines[:_MAX_LINES], "omitted": max(0, len(lines) - _MAX_LINES),
-            "original_sha256": result["original_sha256"], "candidate_sha256": result["candidate_sha256"],
-            "issues": [f'{issue["side"]}:{issue["code"]}' for issue in result["issues"]]}
+    row: FileResult = {"file": change.path, "verdict": result["verdict"], "reason": "rule_observed",
+                       "lines": lines[:_MAX_LINES], "omitted": max(0, len(lines) - _MAX_LINES),
+                       "original_sha256": result["original_sha256"], "candidate_sha256": result["candidate_sha256"],
+                       "issues": [f'{issue["side"]}:{issue["code"]}' for issue in result["issues"]]}
+    if compilation is not None:
+        row["import_verdict"], row["compilation"] = result["verdict"], compilation
+        row["verdict"] = _combined_verdict(result["verdict"], compilation)
+    return row
 
 
 def _review(task: dict, row: dict, identity: ChangeSetIdentity | None) -> str:
@@ -201,9 +250,9 @@ def _files(request: ChangeSetRequest, declared: ChangeSetFiles, rule: Rule,
     results = []
     for label in request.scope:
         if label not in verified:
-            result = _unknown_file(label, "change_unverified")
+            result = _unknown_file(request, label, "change_unverified")
         elif label not in declared.selected_files:
-            result = _unknown_file(label, "not_selected")
+            result = _unknown_file(request, label, "not_selected")
         else:
             result = _observe_file(request, changed[label], rule, inventory.repository)
         results.append(result)

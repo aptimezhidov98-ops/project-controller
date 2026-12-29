@@ -24,7 +24,7 @@ from .project_plan_view import (
     require_project_available,
     selected_project_path,
 )
-from .quality_manifest import CHANGE_SET_MODE, ChangeSetFiles
+from .quality_manifest import ChangeSetFiles, is_change_set_mode
 from .source_paths import permitted_manifest_path
 from .strict_draft import strict_manual_draft
 from .task_plan import (
@@ -122,7 +122,7 @@ def _selected(document: dict, plan: dict, request: AssignmentRequest) -> bool:
     return (task is not None and row is not None and row["stage"] == "ready"
             and row["input_revision"] == request.revision and is_input_revision(row["definition_revision"])
             and not {"assignment_id", "result", "review"} & task.keys()
-            and task["inputs"].get("quality_mode") == CHANGE_SET_MODE
+            and is_change_set_mode(task["inputs"].get("quality_mode"))
             and not _assignment_used(document, request.assignment_id))
 
 
@@ -281,7 +281,7 @@ def _prepare(request: AssignmentRequest, *, absent: bool,
         deferred = _deferred_rule(strict, checks, request)
         if deferred is None:
             return report, "strict_preparation_unconfirmed", None
-        if not isinstance(deferred, dict) or deferred.get("kind") != CHANGE_SET_MODE:
+        if not isinstance(deferred, dict) or deferred.get("kind") != checks.tasks[request.task]["inputs"].get("quality_mode"):
             return report, "prework_manifest_unconfirmed", None
         prospective = _prospective(document, checks, request, deferred)
         reader.confirm()
