@@ -5,13 +5,24 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from subprocess import TimeoutExpired
 from uuid import uuid4
 
 from rehearse_offline_coordinator import _FILE, _TREE, Ticket, _local, _sha, _task
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from project_controller.budget_ledger import (  # noqa: E402
+    ClaimBinding,
+    Reservation,
+    locked_existing_reservation,
+    scoped_budgets,
+)
 
 _TASKS = ("A", "B", "C", "D")
 _DEPS = {"B": ("A",), "C": ("A", "B")}
@@ -47,6 +58,10 @@ def _db(path, *, create=False):
     mode = "rwc" if create else "rw"
     with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=5)) as connection, connection:
         yield connection
+
+
+def _budget_identity_proof(pin, info):
+    return _sha(f"{pin}:{info.st_dev}:{info.st_ino}".encode("ascii"))
 
 
 def _directory_identity(root):
@@ -136,7 +151,7 @@ class Fixture:
         info = file.lstat()
         if not info.st_ino or not file.is_file() or file.is_symlink():
             raise ValueError("Budget ledger identity is unavailable.")
-        return _sha(f"{pin}:{info.st_dev}:{info.st_ino}".encode("ascii"))
+        return _budget_identity_proof(pin, info)
 
     def reserve_budget(self, ticket: Ticket, pin: str) -> tuple[str, str | None]:
         """Get evidence of a simulated reserve, not authorization to dispatch."""
@@ -455,7 +470,7 @@ def _make_ready(fixture: Fixture, ticket: Ticket, task: dict, args: argparse.Nam
 
 
 def _claim_send(fixture: Fixture, ticket: Ticket, pin: str | None) -> str | None:
-    with _db(fixture.ledger) as db:
+    with _db(fixture.ledger) as db, ExitStack() as proof:
         db.execute("BEGIN IMMEDIATE")
         attempt = _attempt(db, ticket)
         expected = "budget_reserved" if pin is not None else "ready"
@@ -467,13 +482,28 @@ def _claim_send(fixture: Fixture, ticket: Ticket, pin: str | None) -> str | None
             row = db.execute(f"SELECT source, digest FROM facts WHERE {_TICKET} AND event='budget_reserved'",
                              ticket).fetchone()
             try:
-                current = fixture.budget_proof(pin)
-            except (OSError, ValueError):
-                return None
-            if row != ("simulated_budget", current):
+                root, project = fixture.budget_root(pin)
+                limits = (SIMULATION_BUDGET_LIMIT,) * 3
+                request = Reservation(project, ticket.task, "rehearsal", ticket.attempt, simulation_units(ticket.task),
+                                      scoped_budgets(project, ticket.task, "rehearsal", limits))
+                binding = ClaimBinding(str(fixture.state), ticket.revision)
+                confirm = proof.enter_context(locked_existing_reservation(str(root), request, binding))
+            except (OSError, sqlite3.Error, ValueError):
                 return None
         changed = db.execute(f"UPDATE attempts SET state='dispatch_started' WHERE {_TICKET} "
                              "AND generation=? AND state=?", (*ticket, attempt[1], expected))
+        if pin is not None:
+            try:
+                current = _budget_identity_proof(pin, confirm())
+                confirmed = fixture.budget_root(pin) == (root, project) and row == ("simulated_budget", current)
+            except (OSError, ValueError):
+                confirmed = False
+            if not confirmed:
+                db.rollback()
+                return None
+            # Both independent read/claim locks remain held until this durable
+            # transition. They are released before calling the local receiver.
+            db.commit()
         return attempt[1] if changed.rowcount == 1 else None
 
 
