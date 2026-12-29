@@ -7,6 +7,7 @@ from typing import Literal, TypedDict
 from .admission import Admission, ReviewedChecks, read_reviewed_checks, relevant_tasks
 from .ci_admission import CIDocumentIssue, CIProof
 from .handoff import looks_sensitive
+from .import_rule import OriginalIssue
 from .strict_draft import strict_manual_draft
 from .task_plan import PlanRow, coordination_advice, inspect_plan, read_snapshot
 
@@ -18,7 +19,11 @@ Preparation = Literal["not_prepared_in_plan", "not_evaluated", "stopped",
                       "requires_recheck", "not_prepared", "ready_for_manual_draft"]
 
 
-class ReadinessRow(TypedDict):
+class _RowDiagnostics(TypedDict, total=False):
+    original_issues: list[OriginalIssue]
+
+
+class ReadinessRow(_RowDiagnostics):
     id: str | None
     plan_stage: str
     plan_reason: str
@@ -55,6 +60,8 @@ def _summarize_result(view: ReadinessRow, draft: dict) -> None:
     admission = draft["admission"]
     status = admission["status"]
     view["admission"] = status
+    if "original_issues" in admission:
+        view["original_issues"] = admission["original_issues"]
     if status in ("stop", "recheck"):
         view["preparation"] = "stopped" if status == "stop" else "requires_recheck"
         view["reason"] = next(f["reason"] for f in admission["findings"] if f["status"] == status)

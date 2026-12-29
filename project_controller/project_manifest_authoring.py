@@ -9,6 +9,7 @@ from pathlib import Path
 from .change_set_result import ChangeSetRequest, prepare_change_set
 from .git_change_inventory import LocalGit, exact_oid
 from .handoff import looks_sensitive
+from .import_rule import OriginalIssue
 from .project_plan_save import publish_plan_bytes, require_new_plan_path
 from .project_plan_view import (
     BoundPlanBytes,
@@ -33,6 +34,7 @@ from .quality_manifest import (
 )
 from .source_paths import permitted_manifest_path
 from .task_plan import MAX_BYTES, decode_snapshot, inspect_plan
+from .workspace_presentation import original_applicability_lines
 from .workspace_store import Project
 
 
@@ -68,6 +70,7 @@ class ManifestPreview:
     omitted_tasks: tuple[str, ...]
     replaces_task: bool
     stamps: EvidenceStamps
+    original_issues: tuple[OriginalIssue, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -138,14 +141,15 @@ def _observe(selection: ManifestSelection, *, expected: EvidenceStamps | None = 
         repository = LocalGit(project.path, root_check=partial(require_project_available, project))
         # Verify the pinned base and policy using the existing pre-work contract.
         # This does not inspect a result for violations or declare a review.
-        rule = prepare_change_set(task, row, files, repository, reader=reader)
+        prepared = prepare_change_set(task, row, files, repository, reader=reader)
         result_tree = repository.tree(selection.result_commit) if selection.result_commit is not None else None
         reader.confirm()
         read_observed_plan(project, plan)
     require_project_available(project)
-    return ManifestPreview(selection, data, request.base, rule["base_tree"], result_tree, request.policy_sha,
+    return ManifestPreview(selection, data, request.base, prepared.rule["base_tree"], result_tree, request.policy_sha,
                            tuple(sorted(set(request.scope) - set(files.selected_files))), missing,
-                           retained, omitted, previous is not None and request.task in previous, reader.snapshot())
+                           retained, omitted, previous is not None and request.task in previous, reader.snapshot(),
+                           prepared.original_issues)
 
 
 def prepare_manifest_selection(selection: ManifestSelection) -> ManifestPreview:
@@ -193,5 +197,6 @@ def manifest_preview_text(preview: ManifestPreview) -> str:
         "Другие обязательные задачи без записей: " + _ids(preview.missing_tasks),
         "Новое имя: " + Path(selection.output).name,
         "Наблюдаемый SHA-256 создаваемых байтов (не независимый пин): " + preview.digest,
+        *original_applicability_lines(preview.original_issues),
         "Качество, ревью, CI и допуск не оценены. Комплект не подключается автоматически.",
     ))

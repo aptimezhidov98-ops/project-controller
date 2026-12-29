@@ -77,6 +77,33 @@ class ManualRepairTests(unittest.TestCase):
         return [*self.options(source, "--record-result" if ordinary else "--record-repaired-result", ci=False),
                 "--result-author", "builder", "--output-plan", output]
 
+    def test_known_bad_original_blocks_ordinary_repair_even_with_confirmed_old_negative(self):
+        f = self.f
+        label = changes.FILES[1]
+        f.pin_originals({changes.FILES[0]: gate.ORIGINAL,
+                        label: b"x=1\n" * 341 + b"pass\npass\n",
+                        changes.FILES[2]: gate.ORIGINAL})
+        f.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
+        f.bind(verdict="failure")
+        f.a["review"]["decision"] = "changes_requested"
+        f.entry["selected_files"] = changes.FILES[:]
+        self.flags = list(f.args())
+        self.flags[self.flags.index("--assess-result")] = "--declare-repair"
+        before = self.source.read_bytes()
+        rc, out, error = run_cli(*self.flags, "--repair-preview", "--output-plan", self.output)
+        self.assertEqual(error, "")
+        report = json.loads(out)
+        self.assertEqual(report["previous_result"]["files"][1]["issues"], ["original:source_too_complex"])
+        self.assertEqual(report["previous_result"]["files"][1]["verdict"], "rejected")
+        self.assertEqual((rc, report["preparation"]["status"], report["manual_repair"]["confirmation_sha256"]),
+                         (4, "recheck", None))
+        self.assertEqual(report["manual_repair"]["reason"], "repair_prerequisites_unconfirmed")
+        self.assertEqual(report["preparation"]["original_issues"],
+                         [{"file": label, "side": "original", "code": "source_too_complex"}])
+        self.assertIsNone(report["handoff"])
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.source.read_bytes(), before)
+
     def test_exact_old_negative_facts_and_restartable_new_revision(self):
         original = self.source.read_bytes()
         prior = deepcopy(self.f.plan)

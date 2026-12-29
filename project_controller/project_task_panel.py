@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from .ci_admission import CIProof, ci_policy_digest
+from .manual_assignment import valid_exception_reason
 from .plan_authoring import PlanDraft, copy_plan
 from .project_assignment_view import (
     AssignedPlanOutcome,
@@ -16,6 +17,8 @@ from .project_assignment_view import (
     assignment_preview_text,
     assignment_status,
     confirm_selected_assignment,
+    original_exception_issue,
+    preview_original_exception,
     preview_selected_assignment,
     reconfirm_selected_handoff,
 )
@@ -93,7 +96,7 @@ from .project_review_view import (
 )
 from .project_strict_draft import StrictDraftObservation, prepare_strict_observed_draft
 from .quality_manifest import valid_labels
-from .workspace_presentation import hint_button
+from .workspace_presentation import hint_button, quality_issue_text
 from .workspace_store import Project
 
 if TYPE_CHECKING:
@@ -112,14 +115,6 @@ _TITLES = {
     "review-response": "Выберите уже полученное заключение проверяющего (JSON внутри проекта)",
 }
 _ACTIONS = {"prepare": "подготовка", "wait": "ожидание", "recheck": "перепроверка", "none": "приёмка заявлена"}
-_ISSUES = {
-    "unsupported_source": "Неподдерживаемый формат исходника.",
-    "source_too_complex": "Достигнут предел сложности разбора.",
-    "unparseable_source": "Исходник не удалось разобрать.",
-    "relative_import_unresolved": "Относительный импорт не разрешён.",
-    "dynamic_import_unresolved": "Динамический импорт не разрешён.",
-    "wildcard_import_unresolved": "Импорт * не удалось разрешить.",
-}
 
 
 class _Job(Protocol):
@@ -181,7 +176,7 @@ def _quality_text(value: QualityObservation) -> str:
         text += f"Строка {item['line']}: нарушение правила {item['rule']} ({previous[item['seen_in_original']]}).\n"
     for issue in report["issues"]:
         side = "Исходник" if issue["side"] == "original" else "Проверяемый файл"
-        text += f"{side}: {_ISSUES.get(issue['code'], 'Сведения неполны.')}\n"
+        text += f"{side}: {quality_issue_text(issue['code'])}\n"
     return text
 
 
@@ -425,6 +420,8 @@ class ProjectTaskPanel:
         self.base_binding_confirm = ttk.Button(self.review_stages[0], text="Записать и открыть копию с базой",
                                                command=self.confirm_base_binding)
         self.assignment_prepare = ttk.Button(self.review_stages[0], text="Подготовить назначение…", command=self.prepare_assignment)
+        self.assignment_exception = ttk.Button(self.review_stages[0], text="Подготовить ручное исключение…",
+                                               command=self.prepare_assignment_exception)
         self.assignment_confirm = ttk.Button(self.review_stages[0], text="Записать и открыть назначение", command=self.confirm_assignment)
         self.receipt_prepare = ttk.Button(self.review_stages[1], text="Подготовить запись результата…", command=self.prepare_receipt)
         self.receipt_confirm = ttk.Button(self.review_stages[1], text="Записать и открыть копию результата", command=self.confirm_receipt)
@@ -464,7 +461,8 @@ class ProjectTaskPanel:
     def _layout_review_controls(self, *, wide: bool) -> None:
         actions = (
             (self.review_choose, self.review_check, self.review_reset, self.review_details),
-            (self.base_binding_prepare, self.base_binding_confirm, self.assignment_prepare, self.assignment_confirm),
+            (self.base_binding_prepare, self.base_binding_confirm, self.assignment_prepare, self.assignment_exception,
+             self.assignment_confirm),
             (self.manifest_prepare, self.manifest_save, self.receipt_prepare, self.receipt_confirm),
             (self.review_card_copy, self.ci_card_copy, self.review_receipt_prepare, self.review_receipt_confirm),
             (self.repair_prepare, self.repair_confirm, self.repair_copy, self.repaired_receipt_prepare,
@@ -863,9 +861,11 @@ class ProjectTaskPanel:
     def confirm_assignment_choice(self, preview: AssignmentPreview) -> bool:
         from tkinter import messagebox
 
+        text = assignment_preview_text(preview, detailed=True)
+        if preview.request.exception is not None:
+            text += "\nЛокальная причина: " + preview.request.exception.reason
         return messagebox.askyesno("Записать заявленное назначение",
-                                   assignment_preview_text(preview, detailed=True) +
-                                   "\nЗаписать и открыть новую копию без перезаписи? Ничего не запускается.",
+                                   text + "\nЗаписать и открыть новую копию без перезаписи? Ничего не запускается.",
                                    parent=self.root)
 
     @property
@@ -926,6 +926,48 @@ class ProjectTaskPanel:
             return
         self.status.set("Сверяю строгую подготовку и новую ревизию; пока без записи…")
         self.start(partial(preview_selected_assignment, bundle, task.id, assignment, output),
+                   partial(self._assignment_prepared, token), failure=partial(self._assignment_failed, token))
+
+    def _can_prepare_assignment_exception(self) -> bool:
+        preview = self.assignment_preview
+        return (self._can_prepare_assignment() and preview is not None
+                and original_exception_issue(preview) is not None)
+
+    def choose_assignment_exception_reason(self, preview: AssignmentPreview) -> str | None:
+        from tkinter import simpledialog
+
+        return simpledialog.askstring("Одно ручное исключение",
+                                      "Только задача " + preview.task_id + ". Применимость исходника остаётся "
+                                      "неподтверждённой; приёмка не обходится. Укажите непустую локальную причину "
+                                      "(до 240 байт UTF-8).", parent=self.root)
+
+    def prepare_assignment_exception(self) -> None:
+        preview = self.assignment_preview
+        if preview is None or not self._can_prepare_assignment_exception():
+            return
+        token = self._generation
+        reason = None
+        self._acceptance_dialog_open = True
+        self.refresh(self._ready)
+        try:
+            reason = self.choose_assignment_exception_reason(preview)
+        except Exception:  # noqa: BLE001 - picker failure never supplies a confirmation.
+            pass
+        finally:
+            self._acceptance_dialog_open = False
+            self.refresh(self._ready)
+        if not self._same_review(token, preview.bundle, preview.task_id) or self.assignment_preview is not preview:
+            return
+        self._generation += 1
+        token = self._generation
+        self._assignment_preview = self._assignment_handoff = None
+        if not reason or not valid_exception_reason(reason) or not self._ready:
+            self.status.set("Ручное исключение не подготовлено. Нужна явная причина; файл не записан.")
+            self._render()
+            return
+        self.status.set("Сверяю конкретное ручное исключение; пока без записи…")
+        self._render()
+        self.start(partial(preview_original_exception, preview, reason),
                    partial(self._assignment_prepared, token), failure=partial(self._assignment_failed, token))
 
     def _assignment_prepared(self, token: int, preview: AssignmentPreview) -> None:
@@ -2362,6 +2404,7 @@ class ProjectTaskPanel:
         self.base_binding_prepare.configure(state="normal" if self._can_prepare_base_binding() else "disabled")
         self.base_binding_confirm.configure(state="normal" if self._can_prepare_base_binding() and self.base_binding_preview is not None else "disabled")
         self.assignment_prepare.configure(state="normal" if self._can_prepare_assignment() else "disabled")
+        self.assignment_exception.configure(state="normal" if self._can_prepare_assignment_exception() else "disabled")
         self.assignment_confirm.configure(state="normal" if self._can_confirm_assignment() else "disabled")
         self.receipt_prepare.configure(state="normal" if self._can_prepare_receipt() else "disabled")
         self.receipt_confirm.configure(state="normal" if self._can_confirm_receipt() else "disabled")

@@ -1,6 +1,37 @@
-"""Tk-only presentation helpers; no project data or admission logic."""
+"""Workspace presentation helpers; no project reads or admission decisions."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .import_rule import OriginalIssue
+
+
+
+_QUALITY_ISSUES = {
+    "unsupported_source": "Неподдерживаемый формат исходника.",
+    "source_too_complex": "Достигнут предел сложности разбора.",
+    "unparseable_source": "Исходник не удалось разобрать.",
+    "relative_import_unresolved": "Относительный импорт не разрешён.",
+    "dynamic_import_unresolved": "Динамический импорт не разрешён.",
+    "wildcard_import_unresolved": "Импорт * не удалось разрешить.",
+}
+
+
+def quality_issue_text(code: str) -> str:
+    return _QUALITY_ISSUES.get(code, "Сведения неполны.")
+
+
+def original_applicability_lines(issues: Sequence[OriginalIssue] | None) -> list[str]:
+    if issues is None:
+        return ["Проверка применимости исходной версии отложена до закрепления базового коммита."]
+    lines = [f"{issue['file']} · исходная версия (original): {quality_issue_text(issue['code'])} ({issue['code']})"
+             for issue in issues]
+    if lines:
+        lines.append("Перепроверьте закреплённый исходник перед выдачей работы.")
+    return lines
 
 
 def scroll_surface(tk, ttk, parent):

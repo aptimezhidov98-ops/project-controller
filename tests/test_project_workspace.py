@@ -1166,6 +1166,170 @@ class WorkspaceViewTests(unittest.TestCase):
         panel.confirm_assignment_choice = Mock(return_value=False)
         return fixture, panel, output
 
+    def _q2_bad_original_fixture(self):
+        fixture, panel, output = self.assignment_fixture(attach=False)
+        label = changes.FILES[1]
+        fixture.repo.put(label, b"x=1\n" * 341 + b"pass\npass\n")
+        # Only the actual source is committed; local proof files stay local.
+        fixture.repo.git("add", label)
+        fixture.repo.git("commit", "--no-gpg-sign", "-qm", "uncheckable pinned original")
+        fixture.base = fixture.repo.git("rev-parse", "HEAD")
+        fixture.a["inputs"]["quality_base_commit"] = fixture.base
+        fixture.args("readiness")
+        self.review_pins = {key: sha(Path(path).read_bytes()) for key, path in self.review_files.items()}
+        panel.refresh_plan()
+        self.drain()
+        return fixture, panel, output
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_known_original_issue_blocks_default_draft_and_assignment(self):
+        fixture, panel, output = self._q2_bad_original_fixture()
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "A")
+        inputs = {path: path.read_bytes() for path in fixture.evidence_dir.iterdir()}
+        self.review_action("Подготовить черновик")
+        draft = panel.strict_draft
+        self.assertIsNotNone(draft)
+        text = draft.explanation
+        self.review_action("Подготовить назначение…")
+        preview = panel.assignment_preview
+        self.assertIsNotNone(preview)
+        assignment_text = panel.review_text.content
+        self.assertFalse(output.exists())
+        self.window.clipboard_append.assert_not_called()
+        self.assertEqual(inputs, {path: path.read_bytes() for path in fixture.evidence_dir.iterdir()})
+        self.assertEqual((draft.report["status"], draft.report["admission"]["status"],
+                          draft.text is None, preview.code, preview.confirmation is None),
+                         ("not_prepared", "recheck", True, 4, True))
+        expected = [{"file": changes.FILES[1], "side": "original", "code": "source_too_complex"}]
+        self.assertEqual(draft.report["admission"]["original_issues"], expected)
+        self.assertEqual(preview.report["preparation"]["admission"]["original_issues"], expected)
+        self.assertIsNone(preview.report["handoff"])
+        self.assertFalse(draft.copyable)
+        self.assertFalse(panel._can_confirm_assignment())
+        for rendered in (text, assignment_text):
+            for value in (changes.FILES[1], "исход", "слож", "перепровер"):
+                self.assertIn(value.casefold(), rendered.casefold())
+            self.assertNotIn("x=1", rendered)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_original_exception_explicit_reobserve_confirm_then_copy(self):
+        fixture, panel, output = self._q2_bad_original_fixture()
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "A")
+        action = "Подготовить ручное исключение…"
+        panel.assignment_exception.configure.assert_called_with(state="disabled")
+        self.review_action("Подготовить назначение…")
+        preview = panel.assignment_preview
+        self.assertEqual(preview.code, 4)
+        issue = preview.report["original_exception_offer"]["issue_sha256"]
+        panel.assignment_exception.configure.assert_called_with(state="normal")
+        panel.choose_assignment_exception_reason = Mock(return_value=None)
+        self.review_action(action)
+        self.assertIsNone(panel.assignment_handoff)
+        self.assertFalse(output.exists())
+        self.window.clipboard_append.assert_not_called()
+        self.assertIsNone(panel.assignment_preview)
+        panel.confirm_assignment_choice.assert_not_called()
+        self.review_action("Подготовить назначение…")
+        reason = "Owner asks for local investigation"
+        panel.choose_assignment_exception_reason.return_value = reason
+        self.review_action(action)
+        preview = panel.assignment_preview
+        self.assertIsNotNone(preview.confirmation)
+        self.assertEqual(preview.report["preparation"]["admission"]["status"], "recheck")
+        self.assertEqual(preview.report["preparation_exception"]["issue_sha256"], issue)
+        request = preview.request
+        flags = ["plan", "--file", request.path, "--declare-assignment", request.task,
+                 "--assignment-id", request.assignment_id, "--input-revision", request.revision,
+                 "--required-quality", request.manifest, "--required-quality-sha256", request.manifest_pin,
+                 "--reviewed-plan-sha256", request.plan_pin, "--change-repository", request.repository,
+                 "--output-plan", request.output, "--ack-original-issues", issue, "--exception-reason", reason]
+        rc, out, err = run_cli(*flags, "--assignment-preview")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(json.loads(out), preview.report)
+        self.assertIn("исключени", panel.review_text.content.casefold())
+        self.assertFalse(output.exists())
+        self.window.clipboard_append.assert_not_called()
+        self.review_action("Записать и открыть назначение")
+        self.assertFalse(output.exists())
+        self.assertIsNone(panel.assignment_preview)
+        panel.confirm_assignment_choice.return_value = True
+        self.review_action("Подготовить назначение…")
+        self.review_action(action)
+        self.review_action("Записать и открыть назначение")
+        expected = deepcopy(fixture.plan)
+        expected["tasks"][0]["assignment_id"] = "declared-A"
+        self.assertEqual(json.loads(output.read_bytes()), expected)
+        self.window.clipboard_append.assert_not_called()
+        handoff = panel.assignment_handoff
+        self.assertIsNotNone(handoff)
+        self.assertEqual(handoff.packet["draft"]["preparation_exception"]["reason_sha256"], sha(reason.encode()))
+        self.assertNotIn(reason, handoff.text)
+        self.review_action("Копировать черновик")
+        self.window.clipboard_append.assert_called_once()
+        self.assertEqual(json.loads(self.window.clipboard_append.call_args.args[0]), handoff.packet["draft"])
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_original_exception_stale_dialog_and_copy_recheck(self):
+        fixture, panel, output = self._q2_bad_original_fixture()
+        self.review_action("Комплект подтверждений…")
+        self._select_task_for_draft(panel, "A")
+        action = "Подготовить ручное исключение…"
+        self.review_action("Подготовить назначение…")
+
+        def move_task(_preview):
+            panel.tree.selection_set("B")
+            panel.task_selected()
+            return "owner reason"
+
+        panel.choose_assignment_exception_reason = Mock(side_effect=move_task)
+        self.review_action(action)
+        self.assertIsNone(panel.assignment_preview)
+        self.assertFalse(output.exists())
+        self.window.clipboard_append.assert_not_called()
+        self._select_task_for_draft(panel, "A")
+        self.review_action("Подготовить назначение…")
+        panel.choose_assignment_exception_reason = Mock(return_value="owner reason")
+        self.review_action(action)
+        panel.confirm_assignment_choice.return_value = True
+        self.review_action("Записать и открыть назначение")
+        self.assertTrue(output.exists())
+        self.assertIsNotNone(panel.assignment_handoff)
+        fixture.policy.write_bytes(fixture.policy.read_bytes() + b" ")
+        self.review_action("Копировать черновик")
+        self.window.clipboard_append.assert_not_called()
+        self.assertIsNone(panel.assignment_handoff)
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_known_original_issue_in_manifest_is_informational_and_savable(self):
+        fixture, panel, _ = self._q2_bad_original_fixture()
+        self._select_task_for_draft(panel, "A")
+        self.review_files["policy"] = str(fixture.policy)
+        output = fixture.repo.root / "quality-q2-generated.json"
+        panel.choose_manifest_commit = Mock(return_value="")
+        panel.choose_manifest_files = Mock(side_effect=lambda files: tuple(files))
+        panel.choose_manifest_output = Mock(return_value=str(output))
+        panel.confirm_manifest_choice = Mock(return_value=True)
+        panel.choose_manifest_source = Mock(return_value=False)
+        self.review_action("Подготовить комплект качества…")
+        preview = panel.manifest_preview
+        self.assertIsNotNone(preview)
+        text = panel.review_text.content
+        self.assertFalse(output.exists())
+        self.review_action("Сохранить комплект качества")
+        self.assertTrue(output.exists())
+        data = output.read_bytes()
+        manifest = json.loads(data)
+        self.assertEqual(manifest, {"schema_version": 2, "project": "demo", "tasks": fixture.manifest["tasks"]})
+        self.assertIsNone(panel.review_bundle)
+        self.window.clipboard_append.assert_not_called()
+        self.assertEqual(getattr(preview, "original_issues", None),
+                         ({"file": changes.FILES[1], "side": "original", "code": "source_too_complex"},))
+        for value in (changes.FILES[1], "исход", "слож", "перепровер"):
+            self.assertIn(value.casefold(), text.casefold())
+        self.assertNotIn("x=1", text)
+
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_assignment_explicit_new_revision_packet_and_actual_receipt(self):
         from project_controller.task_plan import inspect_plan
@@ -5068,6 +5232,49 @@ class WorkspaceViewTests(unittest.TestCase):
         editor.scope.content = "\n".join(changes.FILES[:2])
         editor.choose_quality_policy = Mock(return_value=str(policy))
         return repo, head, policy, panel, editor
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_plan_editor_original_applicability_is_informational_and_deferred_for_unknown_base(self):
+        repo, _, _, _, editor = self.quality_authoring_fixture()
+        label = changes.FILES[1]
+        repo.put(label, b"x=1\n" * 341 + b"pass\npass\n")
+        repo.git("add", label)
+        repo.git("commit", "--no-gpg-sign", "-qm", "complex pinned source")
+        head = repo.git("rev-parse", "HEAD")
+        # The authoring preview must inspect pinned HEAD, not the current
+        # syntactically simple working copy of the same selected source.
+        repo.put(label, gate.ORIGINAL)
+        dirty = repo.git("status", "--porcelain")
+        editor.scope.content = "\n".join(changes.FILES)
+        self.review_action("Настроить проверку качества…")
+        preview = editor.quality_preview
+        self.assertIsNotNone(preview)
+        self.assertEqual(preview.commit, head)
+        text = editor.quality_summary.get()
+        self.review_action("Применить требования качества")
+        self.assertIn("quality_base_commit=" + head, editor.inputs.content)
+        self.assertNotIn("original_issues", editor.inputs.content)
+        self.assertEqual(repo.git("status", "--porcelain"), dirty)
+
+        self.fill_plan_task(editor, "B")
+        editor.scope.content = "\n".join(changes.FILES)
+        editor.dependencies.selection_set(0)
+        with patch("project_controller.git_change_inventory.LocalGit.head_commit", side_effect=AssertionError("deferred HEAD")):
+            self.review_action("Настроить проверку качества…")
+            deferred = editor.quality_preview
+            self.assertIsNotNone(deferred)
+            self.assertIsNone(deferred.commit)
+            deferred_text = editor.quality_summary.get()
+            self.review_action("Применить требования качества")
+        self.assertIn("quality_base_commit — неизвестно", editor.inputs.content)
+        self.assertEqual(getattr(preview, "original_issues", None),
+                         ({"file": label, "side": "original", "code": "source_too_complex"},))
+        for value in (label, "исход", "слож", "перепровер"):
+            self.assertIn(value.casefold(), text.casefold())
+        self.assertNotIn("x=1", text)
+        self.assertTrue(hasattr(deferred, "original_issues"))
+        self.assertIsNone(deferred.original_issues)
+        self.assertIn("отлож", deferred_text.casefold())
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_plan_editor_quality_authoring_chain_and_independent_strict_preparation(self):

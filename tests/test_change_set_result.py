@@ -51,6 +51,12 @@ class ChangeSetResultTests(unittest.TestCase):
         self.ci = None
         self.result = None
 
+    def pin_originals(self, sources):
+        for label, content in sources.items():
+            self.repo.put(label, content)
+        self.base = self.repo.commit()
+        self.a["inputs"]["quality_base_commit"] = self.base
+
     def change(self, sources):
         for label, content in zip(FILES, sources):
             self.repo.put(label, content)
@@ -114,6 +120,50 @@ class ChangeSetResultTests(unittest.TestCase):
         self.assertNotIn(str(self.repo.root), out)
         self.assertNotIn(str(self.evidence_dir), out)
         return result
+
+    def test_uncheckable_pinned_original_is_known_before_issuing_valid_tiny_candidate(self):
+        # 341 assignments × 3 significant tokens, then two pass statements:
+        # exactly 1025, well inside the independent 64 KiB source byte cap.
+        complex_original = b"x=1\n" * 341 + b"pass\npass\n"
+        self.assertLess(len(complex_original), 64 * 1024)
+        self.pin_originals({FILES[1]: complex_original})
+        self.a.pop("assignment_id")
+        with patch.object(LocalGit, "changes", side_effect=AssertionError("future result read")):
+            code, out, error = run_cli(*self.args("draft", "A"))
+        self.assertEqual(error, "")
+        prepared = json.loads(out)
+        self.assertEqual(prepared["authorization"], "not_evaluated")
+        self.assertNotIn("x=1", out)
+        # Reproduce the separate post-result quality outcome first. The
+        # originally complex file is the only issue even with a tiny valid
+        # candidate, exact scope, declared review and confirming CI.
+        self.a["assignment_id"] = "job-A"
+        self.change((gate.CLEAR, gate.CLEAR, gate.CLEAR))
+        self.bind()
+        result = self.report(code=4)
+        self.assertEqual([item["verdict"] for item in result["files"]], ["clear", "unverified", "clear"])
+        self.assertEqual(result["files"][1]["issues"], ["original:source_too_complex"])
+        self.assertEqual(result["review_status"], "accepted")
+        self.assertIsNone(result["repair_draft"])
+        self.assertEqual((code, prepared["status"], prepared["next_action"], prepared["admission"]["status"],
+                          prepared["draft"] is None, result["files"][1]["issues"]),
+                         (4, "not_prepared", "recheck", "recheck", True, ["original:source_too_complex"]))
+        self.assertEqual(prepared["admission"]["findings"],
+                         [{"task": "A", "status": "recheck", "reason": "original_applicability_unconfirmed"}])
+        self.assertEqual(prepared["admission"]["original_issues"],
+                         [{"file": FILES[1], "side": "original", "code": "source_too_complex"}])
+
+    def test_future_candidate_complexity_remains_a_post_result_issue(self):
+        self.a.pop("assignment_id")
+        with patch.object(LocalGit, "changes", side_effect=AssertionError("future result read")):
+            before = self.report("draft", "A", code=0)
+        self.assertNotIn("original_issues", before["admission"])
+        self.a["assignment_id"] = "job-A"
+        self.change((gate.CLEAR, b"x=1\n" * 341 + b"pass\npass\n", gate.CLEAR))
+        self.bind()
+        result = self.report(code=4)
+        self.assertEqual(result["files"][1]["issues"], ["candidate:source_too_complex"])
+        self.assertEqual(result["files"][1]["verdict"], "unverified")
 
     def test_existing_single_file_composition_cannot_assign_three_files_to_one_task(self):
         result = self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))

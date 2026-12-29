@@ -5,12 +5,15 @@ from pathlib import Path
 
 from .handoff import looks_sensitive
 from .manual_assignment import (
+    EXCEPTION_KIND,
     AssignmentExecution,
     AssignmentIO,
     AssignmentRequest,
+    OriginalException,
     execute_assignment,
     preview_assignment,
     reconfirm_assignment_handoff,
+    valid_exception_reason,
 )
 from .project_plan_view import (
     BoundPlanBytes,
@@ -62,7 +65,8 @@ class AssignedPlanOutcome:
     handoff: AssignmentHandoff | None = None
 
 
-def _request(bundle: ReviewBundle, task_id: str, assignment_id: str, output: str) -> AssignmentRequest:
+def _request(bundle: ReviewBundle, task_id: str, assignment_id: str, output: str,
+             exception: OriginalException | None = None) -> AssignmentRequest:
     selected = next((task for task in bundle.plan.tasks if task.id == task_id), None)
     if (selected is None or not selected.assignment_candidate or selected.input_revision is None
             or looks_sensitive(task_id)):
@@ -76,7 +80,7 @@ def _request(bundle: ReviewBundle, task_id: str, assignment_id: str, output: str
         raise PlanViewError("Выберите отдельное новое имя .json рядом с исходным планом.")
     return AssignmentRequest(str(Path(bundle.project.path) / source), task_id, selected.input_revision,
                              bundle.manifest, bundle.manifest_pin, bundle.plan_pin, bundle.project.path,
-                             bundle.ci, assignment_id, str(Path(bundle.project.path) / relative))
+                             bundle.ci, assignment_id, str(Path(bundle.project.path) / relative), exception)
 
 
 def _manual_fields(report: dict[str, object]) -> dict:
@@ -93,20 +97,39 @@ def _io(bundle: ReviewBundle) -> AssignmentIO:
     return AssignmentIO(bundle.project, bundle.plan.stamp)
 
 
-def preview_selected_assignment(bundle: ReviewBundle, task_id: str, assignment_id: str, output: str) -> AssignmentPreview:
-    request = _request(bundle, task_id, assignment_id, output)
+def preview_selected_assignment(bundle: ReviewBundle, task_id: str, assignment_id: str, output: str, *,
+                                exception: OriginalException | None = None) -> AssignmentPreview:
+    request = _request(bundle, task_id, assignment_id, output, exception)
     with project_root_access(bundle.project):
         read_observed_plan(bundle.project, bundle.plan)
         report, code = preview_assignment(request, io=_io(bundle))
         confirmation = _manual_fields(report).get("confirmation_sha256")
-        if code == 0:
+        if code == 0 or "original_exception_offer" in report:
             read_observed_plan(bundle.project, bundle.plan)
+        if code == 0:
             if not isinstance(confirmation, str) or not is_input_revision(confirmation):
                 raise PlanViewError("Предпросмотр назначения не подтверждён.")
         else:
             confirmation = None
     require_project_available(bundle.project)
     return AssignmentPreview(bundle, task_id, assignment_id, request.output, request, report, code, confirmation)
+
+
+def original_exception_issue(preview: AssignmentPreview) -> str | None:
+    offer = preview.report.get("original_exception_offer")
+    if (preview.code != 4 or preview.confirmation is not None or preview.request.exception is not None
+            or not isinstance(offer, dict) or offer.get("kind") != EXCEPTION_KIND):
+        return None
+    issue = offer.get("issue_sha256")
+    return issue if isinstance(issue, str) and is_input_revision(issue) else None
+
+
+def preview_original_exception(preview: AssignmentPreview, reason: str) -> AssignmentPreview:
+    issue = original_exception_issue(preview)
+    if issue is None or not valid_exception_reason(reason):
+        raise PlanViewError("Нужны актуальное замечание исходника и явная ограниченная причина.")
+    return preview_selected_assignment(preview.bundle, preview.task_id, preview.assignment_id, preview.output,
+                                       exception=OriginalException(issue, reason))
 
 
 def _uncertain(execution: AssignmentExecution) -> AssignedPlanOutcome:
@@ -152,7 +175,7 @@ def _open_assigned(preview: AssignmentPreview, execution: AssignmentExecution) -
 
 def confirm_selected_assignment(preview: AssignmentPreview) -> AssignedPlanOutcome:
     bundle = preview.bundle
-    request = _request(bundle, preview.task_id, preview.assignment_id, preview.output)
+    request = _request(bundle, preview.task_id, preview.assignment_id, preview.output, preview.request.exception)
     if (preview.code != 0 or preview.confirmation is None or request != preview.request
             or not is_input_revision(preview.confirmation)):
         raise PlanViewError("Заново подготовьте заявленное назначение.")
@@ -177,7 +200,8 @@ def reconfirm_selected_handoff(value: AssignmentHandoff) -> AssignmentHandoff:
     preview, bundle = value.preview, value.bundle
     previous = preview.bundle
     if (preview.confirmation is None or not is_input_revision(preview.confirmation)
-            or _request(previous, preview.task_id, preview.assignment_id, preview.output) != preview.request
+            or _request(previous, preview.task_id, preview.assignment_id, preview.output,
+                        preview.request.exception) != preview.request
             or (bundle.project, bundle.manifest, bundle.manifest_pin, bundle.ci)
             != (previous.project, previous.manifest, previous.manifest_pin, previous.ci)
             or bundle.plan_pin_origin != "locally_generated"
@@ -217,6 +241,12 @@ def assignment_preview_text(preview: AssignmentPreview, *, detailed: bool = Fals
             lines.extend(("Старая ревизия входа: " + preview.request.revision,
                           "Новая ревизия входа: " + str(manual["new_input_revision"]),
                           "SHA-256 ожидаемой копии: " + str(manual["prospective_sha256"])))
+    if original_exception_issue(preview) is not None:
+        lines.append("Допустим отдельный предпросмотр ручного исключения для этой задачи. "
+                     "Укажите причину; обычная строгая подготовка остаётся неподтверждённой.")
+    if preview.confirmation is not None and preview.request.exception is not None:
+        lines.append("Ручное исключение только для этого назначения. Применимость исходника не подтверждена; "
+                     "проверка результата и приёмка не обходятся.")
     preparation = preview.report.get("preparation")
     if isinstance(preparation, dict):
         lines.extend(describe_admission(preparation["admission"]))

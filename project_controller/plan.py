@@ -79,6 +79,23 @@ def _add_ci_card_arguments(parser: _PlanParser, argv: list[str]) -> None:
                         help="each exact required check ID, with no claimed conclusion")
 
 
+def _add_assignment_exception_arguments(parser: _PlanParser, argv: list[str]) -> None:
+    present = {arg.partition("=")[0] for arg in argv}
+    flags = {"--ack-original-issues", "--exception-reason"}
+    if not flags & present:
+        return
+    allowed = flags | set(_QUALITY_DRAFT_FLAGS) | set(_CI_FLAGS) | {
+        "--file", "--input-revision", "--change-repository", "--declare-assignment", "--assignment-id",
+        "--output-plan", "--assignment-preview", "--confirm-assignment", "--help",
+    }
+    if "--declare-assignment" not in present or any(arg.startswith("--") and arg not in allowed for arg in present):
+        parser.error("original applicability exception requires an explicit assignment")
+    parser.add_argument("--ack-original-issues", action="append", metavar="SHA256",
+                        help="exact observed original applicability issue digest for this assignment")
+    parser.add_argument("--exception-reason", action="append", metavar="TEXT",
+                        help="local explicit reason, never an acceptance or execution permission")
+
+
 def _plan_parser(argv: list[str]) -> _PlanParser:
     parser = _PlanParser(prog="project_controller plan", allow_abbrev=False,
                          description="Inspect a local plan snapshot without executing or saving anything.")
@@ -87,6 +104,7 @@ def _plan_parser(argv: list[str]) -> _PlanParser:
     parser.add_argument("--coordination", action="count", default=0, help=argparse.SUPPRESS)
     _add_ci_card_arguments(parser, argv)
     _add_result_arguments(parser, argv)
+    _add_assignment_exception_arguments(parser, argv)
     draft_flags = ("--draft-task", "--input-revision")
     if any(arg.partition("=")[0] in draft_flags for arg in argv):
         parser.add_argument("--draft-task", metavar="ID", action="append",
@@ -313,6 +331,18 @@ def _review_receipt(parser: _PlanParser, target: "ReviewTarget", responses: list
     return outcome.report, outcome.code
 
 
+def _assignment_exception(args: argparse.Namespace, parser: _PlanParser):
+    from .manual_assignment import OriginalException, valid_exception_reason
+
+    issues, reasons = getattr(args, "ack_original_issues", None), getattr(args, "exception_reason", None)
+    if issues is reasons is None:
+        return None
+    if (issues is None or reasons is None or len(issues) != 1 or len(reasons) != 1
+            or not is_input_revision(issues[0]) or not valid_exception_reason(reasons[0])):
+        parser.error("an original applicability exception requires one exact digest and one bounded reason")
+    return OriginalException(issues[0], reasons[0])
+
+
 def _manual_assignment_command(args: argparse.Namespace, parser: _PlanParser, change_repository: str | None) -> int:
     from .manual_assignment import (
         AssignmentRequest,
@@ -344,7 +374,9 @@ def _manual_assignment_command(args: argparse.Namespace, parser: _PlanParser, ch
     if pins is None:
         parser.error("declare-assignment requires pinned inputs")
     ci = _ci_request(args, parser, strict=True)
-    request = AssignmentRequest(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci, assignments[0], outputs[0])
+    exception = _assignment_exception(args, parser)
+    request = AssignmentRequest(args.file[0], tasks[0], revisions[0], *pins, change_repository, ci,
+                                assignments[0], outputs[0], exception)
     try:
         if confirmation is None:
             report, code = preview_assignment(request)

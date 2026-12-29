@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .git_change_inventory import LocalGit, git_blob_digest
 from .handoff import looks_sensitive
-from .import_rule import Rule
+from .import_rule import OriginalIssue, Rule, original_applicability_issues
 from .plan_authoring import TaskDefinition, validate_definition
 from .project_plan_view import (
     EvidenceStamps,
@@ -21,6 +21,7 @@ from .quality import MAX_POLICY_BYTES, MAX_SOURCE_BYTES, decode_quality_rule
 from .quality_manifest import CHANGE_SET_MODE, requires_quality, valid_labels
 from .source_paths import permitted_manifest_path
 from .task_plan import MAX_ENTRIES
+from .workspace_presentation import original_applicability_lines
 from .workspace_store import Project
 
 
@@ -34,6 +35,7 @@ class QualityAuthoringPreview:
     commit: str | None
     tree: str | None
     stamps: EvidenceStamps
+    original_issues: tuple[OriginalIssue, ...] | None = None
 
 
 def validate_quality_authoring_target(task: TaskDefinition) -> None:
@@ -46,16 +48,19 @@ def validate_quality_authoring_target(task: TaskDefinition) -> None:
                             "и свободные поля требований качества; прежние ключи не заменяются.")
 
 
-def _head_scope(repository: LocalGit, labels: tuple[str, ...]) -> tuple[str, str]:
+def _head_scope(repository: LocalGit, labels: tuple[str, ...], rule: Rule
+                ) -> tuple[str, str, tuple[OriginalIssue, ...]]:
     commit = repository.head_commit()
     tree = repository.tree(commit)
     oids = tuple(repository.regular_blob_at(tree, label) for label in labels)
     blobs = repository.blobs(oids, MAX_SOURCE_BYTES)
-    for oid in oids:
+    issues: list[OriginalIssue] = []
+    for label, oid in zip(labels, oids):
         data = blobs.get(oid)
         if data is None or git_blob_digest(data).hex() != oid:
             raise PlanViewError("Файл области не подтверждён в точном базовом коммите.")
-    return commit, tree
+        issues.extend(original_applicability_issues(rule, data, label))
+    return commit, tree, tuple(sorted(issues, key=lambda item: (item["file"], item["code"])))
 
 
 def preview_quality_authoring(project: Project, task: TaskDefinition, policy: str) -> QualityAuthoringPreview:
@@ -65,6 +70,7 @@ def preview_quality_authoring(project: Project, task: TaskDefinition, policy: st
         raise PlanViewError("Выберите безопасный JSON политики внутри папки проекта.")
     root = Path(project.path)
     commit = tree = None
+    original_issues: tuple[OriginalIssue, ...] | None = None
     with project_root_access(project):
         observed = read_bound_file(project, policy, MAX_POLICY_BYTES)
         rule = decode_quality_rule(observed.data)
@@ -77,14 +83,14 @@ def preview_quality_authoring(project: Project, task: TaskDefinition, policy: st
         repository = None
         if not task.depends_on:
             repository = LocalGit(project.path, root_check=partial(require_project_available, project))
-            commit, tree = _head_scope(repository, task.scope)
+            commit, tree, original_issues = _head_scope(repository, task.scope, rule)
         for path, stamp in stamps.items():
             confirm_bound_file(project, str(root / path), stamp)
         if repository is not None and repository.head_commit() != commit:
             raise PlanViewError("Текущий точный коммит изменился во время наблюдения.")
     require_project_available(project)
     return QualityAuthoringPreview(project, task, str(root / relative), observed.digest, rule, commit, tree,
-                                   tuple(sorted(stamps.items(), key=lambda item: item[0].as_posix())))
+                                   tuple(sorted(stamps.items(), key=lambda item: item[0].as_posix())), original_issues)
 
 
 def apply_quality_authoring(preview: QualityAuthoringPreview) -> TaskDefinition:
@@ -108,6 +114,7 @@ def quality_authoring_text(preview: QualityAuthoringPreview) -> str:
         "Запрещённый модуль: " + preview.rule.module,
         "Наблюдаемый SHA-256 (не независимый пин): " + preview.policy_sha,
         base,
+        *original_applicability_lines(preview.original_issues),
         "Будут добавлены только три заявленных входа. Применение не сохраняет файл, "
         "не создаёт комплект подтверждений и не подтверждает качество. При изменении полей подготовьте заново.",
     ))

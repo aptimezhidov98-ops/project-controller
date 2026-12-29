@@ -21,6 +21,7 @@ from .ci_admission import (
 )
 from .gate import FileGateEvidence, evaluate_file_gate
 from .git_change_inventory import LocalGit
+from .import_rule import OriginalIssue
 from .local_file import EvidenceReader
 from .quality import PreparationRule, preparation_rule
 from .quality_manifest import (
@@ -45,6 +46,7 @@ class Finding(TypedDict):
 
 class _AdmissionDiagnostics(TypedDict, total=False):
     ci_document_issue: CIDocumentIssue
+    original_issues: list[OriginalIssue]
 
 
 class Admission(_AdmissionDiagnostics):
@@ -119,6 +121,8 @@ class MemberCheck:
     ci: CheckOutcome | None = None
     deferred: DeferredRule | None = None
     observation: ChangeSetObservation | None = None
+    original_issues: tuple[OriginalIssue, ...] = ()
+    original_rule: ChangeSetRule | None = None
 
     def findings(self, task: str) -> list[Finding]:
         # A summary never erases a different source's reason.
@@ -170,8 +174,11 @@ class ReviewedChecks:
         try:
             repository = self.change_git
             if prework:
-                rule = prepare_change_set(task, row, files, repository, reader=self.reader)
-                return MemberCheck(("no_local_veto", "preparation_inputs_verified"), deferred=rule)
+                prepared = prepare_change_set(task, row, files, repository, reader=self.reader)
+                if prepared.original_issues:
+                    return MemberCheck(("recheck", "original_applicability_unconfirmed"),
+                                       original_issues=prepared.original_issues, original_rule=prepared.rule)
+                return MemberCheck(("no_local_veto", "preparation_inputs_verified"), deferred=prepared.rule)
             observation = observe_change_set(task, row, files, repository, reader=self.reader)
         except (OSError, ValueError, subprocess.SubprocessError):
             return MemberCheck(unknown, ci_unknown)
@@ -208,16 +215,20 @@ class ReviewedChecks:
         """Same rules for one draft and the report; shared ancestors keep one observation."""
         findings: list[Finding] = []
         deferred = None
+        original_issues: tuple[OriginalIssue, ...] = ()
         for current in sorted(relevant_tasks(task_id, self.tasks)):
             prework = before_dispatch and current == task_id
             member = self.member(current, prework=prework)
             if prework:
                 deferred = member.deferred
+                original_issues = member.original_issues
             findings.extend(member.findings(current))
         # Fold severity only after collecting all independently observed facts.
         admission: Admission = {"status": _summary(findings), "findings": findings}
         if self.ci_document_issue is not None:
             admission["ci_document_issue"] = self.ci_document_issue
+        if original_issues:
+            admission["original_issues"] = list(original_issues)
         return admission, deferred
 
 
