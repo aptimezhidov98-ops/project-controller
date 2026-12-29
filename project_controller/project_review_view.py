@@ -35,6 +35,7 @@ from .project_plan_view import (
 )
 from .source_paths import permitted_manifest_path
 from .task_plan import decode_snapshot, inspect_plan, is_input_revision
+from .workspace_presentation import original_applicability_lines
 from .workspace_store import Project
 
 
@@ -271,6 +272,7 @@ _REASONS = {
     "quality_manifest_unconfirmed": "Комплект качества не подтверждён",
     "reviewed_ci_unconfirmed": "Документ CI не подтверждён полностью",
     "preparation_inputs_unconfirmed": "Данные для подготовки не подтверждены",
+    "original_applicability_unconfirmed": "Применимость закреплённого исходника не подтверждена",
     "current_result_unconfirmed": "Текущий результат не подтверждён",
     "dependency_unaccepted": "Зависимость ещё не принята по плану",
     "observation_budget_exhausted": "Достигнут предел проверки",
@@ -340,6 +342,8 @@ def describe_admission(admission: dict) -> list[str]:
     if "ci_document_issue" in admission:
         lines.append("Документ CI: " + _CI_ISSUE[admission["ci_document_issue"]])
     lines.extend(_id(item["task"]) + ": " + _reason(item["reason"]) for item in admission["findings"])
+    if "original_issues" in admission:
+        lines.extend(original_applicability_lines(admission["original_issues"]))
     return lines
 
 
@@ -363,7 +367,10 @@ def _row_text(row) -> str:
         state = "ожидание по плану"
     elif row["preparation"] == "not_prepared_in_plan" and row["plan_reason"] == "accepted_in_plan":
         state = "приёмка указана в плане"
-    return f"{_id(row['id'])}: {state} — {_reason(row['reason'])}"
+    lines = [f"{_id(row['id'])}: {state} — {_reason(row['reason'])}"]
+    if "original_issues" in row:
+        lines.extend(original_applicability_lines(row["original_issues"]))
+    return "\n".join(lines)
 
 
 def _repair_budget_values(result: dict[str, object]) -> tuple[int, int, int] | None:

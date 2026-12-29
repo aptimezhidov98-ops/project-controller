@@ -7,10 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import test_change_set_result as changes
 import test_gate_local as gates
 import test_plan_quality_admission as existing
 from test_plan_local import run_cli, task
 from test_quality_python import sha
+
+from project_controller.git_change_inventory import LocalGit
 
 
 class PlanBeforeDispatchTests(unittest.TestCase):
@@ -155,3 +158,92 @@ class PlanBeforeDispatchTests(unittest.TestCase):
                 code, out, err = run_cli(*flags)
             self.assertEqual((code, out), (2, ""))
             self.assertTrue(err)
+
+
+
+@unittest.skipUnless(changes.git_fixture.GIT, "Git is required for exact local change evidence")
+class ChangeSetBeforeDispatchTests(unittest.TestCase):
+    def setUp(self):
+        fixture = changes.ChangeSetResultTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.fixture = fixture
+        fixture.a.pop("assignment_id")
+
+    def test_selected_original_issues_are_shared_by_draft_and_readiness_with_no_extra_blob_reads(self):
+        fixture = self.fixture
+        alpha, beta, gamma = changes.FILES
+        fixture.pin_originals({
+            gamma: b"from ...other import name\n",
+            beta: b"broken = (\n",
+            alpha: b"from pkg import *\nloader = __import__\n",
+        })
+        expected = [
+            {"file": alpha, "side": "original", "code": "dynamic_import_unresolved"},
+            {"file": alpha, "side": "original", "code": "wildcard_import_unresolved"},
+            {"file": beta, "side": "original", "code": "unparseable_source"},
+            {"file": gamma, "side": "original", "code": "relative_import_unresolved"},
+        ]
+        checked = LocalGit.blob
+        with (patch.object(LocalGit, "changes", side_effect=AssertionError("future result read")),
+              patch.object(LocalGit, "blob", autospec=True, side_effect=checked) as reads):
+            code, out, error = run_cli(*fixture.args("draft", "A"))
+            self.assertEqual(error, "")
+            draft = json.loads(out)
+            readiness_report = fixture.report("readiness", code=4)
+            readiness = {row["id"]: row for row in readiness_report["tasks"]}
+        self.assertEqual(readiness_report["status"], "incomplete")
+        self.assertEqual(reads.call_count, 2 * len(changes.FILES))
+        self.assertNotIn("__import__", out)
+        self.assertEqual((code, draft["status"], draft["next_action"], draft["draft"] is None,
+                          readiness["A"]["preparation"], readiness["A"]["reason"]),
+                         (4, "not_prepared", "recheck", True,
+                          "requires_recheck", "original_applicability_unconfirmed"))
+        self.assertEqual(draft["admission"]["original_issues"], expected)
+        self.assertEqual(readiness["A"]["original_issues"], expected)
+        self.assertEqual(readiness["D"]["preparation"], "ready_for_manual_draft")
+        self.assertNotIn("original_issues", readiness["D"])
+
+    def test_exact_token_boundary_and_fixable_original_forbidden_import_do_not_block(self):
+        fixture = self.fixture
+        # The exact token limit is accepted; a known forbidden import in the
+        # old file can be the problem the worker is supposed to fix.
+        fixture.pin_originals({changes.FILES[0]: b"x=1\n" * 341 + b"pass\n",
+                               changes.FILES[1]: gates.FORBIDDEN})
+        draft = fixture.report("draft", "A", code=0)
+        self.assertEqual(draft["status"], "prepared")
+        self.assertNotIn("original_issues", draft["admission"])
+        self.assertEqual(set(draft["draft"]["quality_after_result"]),
+                         {"kind", "files", "base_commit", "base_tree", "policy_sha256", "rule", "module"})
+        fixture.a["assignment_id"] = "job-A"
+        fixture.change((gates.CLEAR, gates.CLEAR, gates.CLEAR))
+        fixture.bind()
+        result = fixture.report(code=0)
+        self.assertEqual(result["verdict"], "verified_for_scope")
+        self.assertEqual([row["verdict"] for row in result["files"]], ["clear", "clear", "clear"])
+
+    def test_original_issue_belongs_to_pinned_git_base_not_working_copy(self):
+        fixture = self.fixture
+        label = changes.FILES[1]
+        fixture.pin_originals({label: b"x=1\n" * 341 + b"pass\npass\n"})
+        previous = fixture.args("draft", "A")
+        previous_revision = previous[previous.index("--input-revision") + 1]
+        fixture.repo.put(label, gates.ORIGINAL)
+        dirty = fixture.repo.git("status", "--porcelain")
+        code, out, error = run_cli(*previous)
+        self.assertEqual(error, "")
+        old = json.loads(out)
+        self.assertEqual(fixture.repo.git("status", "--porcelain"), dirty)
+        fixture.base = fixture.repo.commit()
+        fixture.a["inputs"]["quality_base_commit"] = fixture.base
+        fresh_args = fixture.args("draft", "A")
+        fresh_revision = fresh_args[fresh_args.index("--input-revision") + 1]
+        self.assertNotEqual(previous_revision, fresh_revision)
+        fresh_code, fresh_out, fresh_error = run_cli(*fresh_args)
+        self.assertEqual(fresh_error, "")
+        fresh = json.loads(fresh_out)
+        self.assertEqual((fresh_code, fresh["status"]), (0, "prepared"))
+        self.assertNotIn("original_issues", fresh["admission"])
+        self.assertEqual((code, old["status"], old["draft"] is None), (4, "not_prepared", True))
+        self.assertEqual(old["admission"]["original_issues"],
+                         [{"file": label, "side": "original", "code": "source_too_complex"}])

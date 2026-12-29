@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Literal, TypedDict
 
 from .python_imports import collect_imports
 
@@ -33,3 +34,16 @@ def evaluate_import_rule(rule: Rule, source: bytes, label: str) -> tuple[dict[in
                 if _within_module(target, rule.module):
                     hits[item.line].add(target)
     return hits, issues
+
+
+class OriginalIssue(TypedDict):
+    file: str
+    side: Literal["original"]
+    code: str
+
+
+def original_applicability_issues(rule: Rule, source: bytes, label: str) -> tuple[OriginalIssue, ...]:
+    """Evaluate the same pinned original syntax, without penalizing a fixable old hit."""
+    _, issues = evaluate_import_rule(rule, source, label)
+    rows: list[OriginalIssue] = [{"file": label, "side": "original", "code": code} for code in sorted(issues)]
+    return tuple(rows)

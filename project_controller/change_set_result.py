@@ -16,7 +16,7 @@ from .git_change_inventory import (
     git_blob_digest,
 )
 from .handoff import looks_sensitive
-from .import_rule import Rule
+from .import_rule import OriginalIssue, Rule, original_applicability_issues
 from .local_file import EvidenceReader
 from .quality import (
     MAX_SOURCE_BYTES,
@@ -40,6 +40,12 @@ class ChangeSetRule(TypedDict):
     policy_sha256: str
     rule: str
     module: str
+
+
+@dataclass(frozen=True)
+class ChangeSetPreparation:
+    rule: ChangeSetRule
+    original_issues: tuple[OriginalIssue, ...]
 
 
 @dataclass(frozen=True)
@@ -126,16 +132,21 @@ def _read_blob(repository: LocalGit, oid: str) -> bytes:
 
 
 def prepare_change_set(task: dict, row: dict, files: ChangeSetFiles, repository: LocalGit, *,
-                       reader: EvidenceReader | None = None) -> ChangeSetRule:
+                       reader: EvidenceReader | None = None) -> ChangeSetPreparation:
     request = ChangeSetRequest.from_task(task, row, files)
     rule = request.rule(files, reader=reader)
     tree = repository.tree(request.base)
+    issues: list[OriginalIssue] = []
     for label in request.scope:
-        _read_blob(repository, repository.regular_blob_at(tree, label))
+        data = _read_blob(repository, repository.regular_blob_at(tree, label))
+        issues.extend(original_applicability_issues(rule, data, label))
     if monotonic() >= repository.deadline:
         raise ValueError("Change-set deadline exceeded.")
-    return {"kind": CHANGE_SET_MODE, "files": list(request.scope), "base_commit": request.base, "base_tree": tree,
-            "policy_sha256": request.policy_sha, "rule": rule.id, "module": rule.module}
+    deferred: ChangeSetRule = {
+        "kind": CHANGE_SET_MODE, "files": list(request.scope), "base_commit": request.base, "base_tree": tree,
+        "policy_sha256": request.policy_sha, "rule": rule.id, "module": rule.module,
+    }
+    return ChangeSetPreparation(deferred, tuple(issues))
 
 
 def _verify_entry(change_set: LocalChangeSet, change: ChangedPath) -> bool:

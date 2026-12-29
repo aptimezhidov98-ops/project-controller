@@ -1,8 +1,8 @@
-"""Declare one already prepared task in a new plan copy; never claim or dispatch."""
+"""Declare one strictly prepared or explicitly excepted task; never claim or dispatch."""
 
 import hashlib
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 
 from .admission import ReviewedChecks, read_reviewed_checks
@@ -36,6 +36,19 @@ from .task_plan import (
 )
 from .workspace_store import DirectoryBinding, Project, bind_local_directory
 
+EXCEPTION_KIND = "operator_original_applicability_exception"
+EXCEPTION_REASON_MAX_BYTES = 240
+
+
+def valid_exception_reason(reason: str) -> bool:
+    return bool(reason.strip()) and reason.isprintable() and len(reason.encode("utf-8")) <= EXCEPTION_REASON_MAX_BYTES
+
+
+@dataclass(frozen=True)
+class OriginalException:
+    issue_sha256: str
+    reason: str
+
 
 @dataclass(frozen=True)
 class AssignmentRequest:
@@ -49,6 +62,7 @@ class AssignmentRequest:
     ci: CIProof | None
     assignment_id: str
     output: str
+    exception: OriginalException | None = None
 
 
 @dataclass(frozen=True)
@@ -162,6 +176,57 @@ def _preparation_summary(strict: dict, revision: str) -> dict[str, object]:
                                                    for finding in admission["findings"]]}}
 
 
+def _original_only(strict: dict, task: str) -> bool:
+    admission = strict["admission"]
+    return (strict["status"] == "not_prepared" and strict["reason"] == "mandatory_quality_recheck"
+            and admission["status"] == "recheck" and bool(admission.get("original_issues"))
+            and admission["findings"] == [{"task": task, "status": "recheck",
+                                           "reason": "original_applicability_unconfirmed"}])
+
+
+def _deferred_rule(strict: dict, checks: ReviewedChecks, request: AssignmentRequest) -> dict | None:
+    if checks.ci_document_issue is not None:
+        return None
+    if strict["status"] == "prepared" and request.exception is None:
+        return strict["draft"].get("quality_after_result")
+    if _original_only(strict, request.task):
+        # The cached member proved the exact scope/base/policy during this observation.
+        # Do not change the ordinary assessment or run a second Git analysis.
+        rule = checks.member(request.task, prework=True).original_rule
+        return dict(rule) if rule is not None else None
+    return None
+
+
+def _finish_pending(report: dict[str, object], request: AssignmentRequest, strict: dict,
+                    pending: _Pending) -> tuple[dict[str, object], str, _Pending | None]:
+    if strict["status"] == "prepared":
+        return report, "fresh_assignment_observation", pending
+    issues = strict["admission"]["original_issues"]
+    issue_pin = _sha(compact_json([EXCEPTION_KIND, pending.token, issues]).encode("ascii"))
+    acknowledgement = request.exception
+    metadata = {"kind": EXCEPTION_KIND, "source_input_revision": request.revision,
+                "issue_sha256": issue_pin, "original_issues": issues,
+                "reason_sha256": _sha(acknowledgement.reason.encode("utf-8")) if acknowledgement else "0"*64}
+    draft = {**pending.prospective.draft, "preparation_exception": metadata}
+    if len(compact_json(draft).encode("utf-8")) > DRAFT_MAX_BYTES:
+        return report, "strict_preparation_unconfirmed", None
+    if acknowledgement is None or acknowledgement.issue_sha256 != issue_pin:
+        report["original_exception_offer"] = {"kind": EXCEPTION_KIND, "issue_sha256": issue_pin}
+        return report, "strict_preparation_unconfirmed", None
+    report["preparation_exception"] = metadata
+    # The ordinary exact-context token also pins the base payload; bind the complete
+    # exceptional draft separately without changing any ordinary confirmation.
+    token = _sha(compact_json([EXCEPTION_KIND, pending.token, _sha(compact_json(draft).encode("ascii"))]).encode("ascii"))
+    return report, EXCEPTION_KIND, replace(pending, prospective=replace(pending.prospective, draft=draft), token=token)
+
+
+def _valid_request(request: AssignmentRequest) -> bool:
+    exception = request.exception
+    return (_safe_id(request.task) is not None and _safe_id(request.assignment_id) is not None
+            and is_input_revision(request.revision) and (exception is None or (
+                is_input_revision(exception.issue_sha256) and valid_exception_reason(exception.reason))))
+
+
 def _repository(request: AssignmentRequest) -> DirectoryBinding:
     repository = bind_local_directory(str(absolute_local_path(request.repository)))
     if request.ci is not None and bind_local_directory(str(absolute_local_path(request.ci.repository_path))) != repository:
@@ -191,7 +256,7 @@ def _prepare(request: AssignmentRequest, *, absent: bool,
              io: AssignmentIO | None = None) -> tuple[dict[str, object], str, _Pending | None]:
     report = _report(request)
     try:
-        if _safe_id(request.task) is None or _safe_id(request.assignment_id) is None or not is_input_revision(request.revision):
+        if not _valid_request(request):
             raise ValueError("Invalid assignment declaration.")
         _workspace_paths(request, io)
         paths = bind_plan_copy(request.path, request.output, absent=absent)
@@ -213,9 +278,9 @@ def _prepare(request: AssignmentRequest, *, absent: bool,
         strict = strict_manual_draft(document, plan, request.task, request.revision,
                                      lambda: checks.evaluate(request.task, before_dispatch=True), before_dispatch=True)
         report["preparation"] = _preparation_summary(strict, request.revision)
-        if strict["status"] != "prepared" or checks.ci_document_issue is not None:
+        deferred = _deferred_rule(strict, checks, request)
+        if deferred is None:
             return report, "strict_preparation_unconfirmed", None
-        deferred = strict["draft"].get("quality_after_result")
         if not isinstance(deferred, dict) or deferred.get("kind") != CHANGE_SET_MODE:
             return report, "prework_manifest_unconfirmed", None
         prospective = _prospective(document, checks, request, deferred)
@@ -224,7 +289,7 @@ def _prepare(request: AssignmentRequest, *, absent: bool,
         if _source(request, paths, io) != source:
             raise ValueError("Source plan changed.")
         token = _token(request, paths, source, reader, repository, prospective)
-        return report, "fresh_assignment_observation", _Pending(paths, prospective, token)
+        return _finish_pending(report, request, strict, _Pending(paths, prospective, token))
     except (OSError, ValueError):
         return _report(request), "pinned_inputs_unconfirmed", None
 
@@ -285,7 +350,7 @@ def execute_assignment(request: AssignmentRequest, confirmation: str, *,
     except PlanViewError:
         _manual(report, request, "incomplete", "publication_not_permitted")
         return AssignmentExecution(report, 4)
-    _manual(report, request, "published", "new_plan_snapshot", pending, published=published)
+    _manual(report, request, "published", EXCEPTION_KIND if request.exception else "new_plan_snapshot", pending, published=published)
     report["handoff"] = _handoff(request, pending)
     return AssignmentExecution(report, 0, published)
 
