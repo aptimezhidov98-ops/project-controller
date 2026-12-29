@@ -1,0 +1,417 @@
+"""Owner-local immutable dependency maps; independent of dispatch and acceptance."""
+
+import argparse
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from time import monotonic
+
+from .context_imports import _module
+from .dependency_graph import (
+    Graph,
+    carry_suggestions,
+    graph_digest,
+    project_view,
+    relevant,
+    resolve,
+    semantic_record,
+)
+from .dependency_metadata import (
+    ANALYZER,
+    DependencyLimit,
+    Record,
+    canonical,
+    empty_file,
+    parse_file,
+    safe_module,
+    safe_path,
+    sha,
+    span,
+    valid_file,
+)
+from .git_change_inventory import LocalGit, exact_oid, git_blob_digest
+from .json_input import decode_local_json
+from .lesson_git_scope import LessonGitScope, confirm_state_ancestry
+from .lessons import _private_access, _read_private
+from .project_plan_save import publish_plan_bytes
+from .project_plan_view import (
+    BoundPlanBytes,
+    confirm_bound_file,
+    require_project_available,
+)
+from .quality_report import MAX_SOURCE_BYTES
+from .task_plan import is_input_revision
+from .workspace_store import DirectoryBinding, bind_local_directory
+
+_MAX_FILES = 512
+_MAX_BYTES = 16 * 1024 * 1024
+_MAX_SUGGESTIONS = 128
+_ERRORS = (OSError, ValueError, subprocess.SubprocessError, RecursionError, MemoryError)
+_COUNT_KEYS = {"total", "filtered", "omitted"}
+_SNAPSHOT_KEYS = {"schema_version", "kind", "binding", "analyzer", "commit", "tree", "files", "counts", "suggestions"}
+_SUGGESTION_KEYS = {"source", "target", "evidence", "source_span", "target_span", "source_path", "target_path", "status",
+                    "response_sha256", "commit", "tree"}
+
+
+@dataclass(frozen=True)
+class _Binding:
+    repository: DirectoryBinding
+    state: DirectoryBinding
+
+    def confirm(self) -> None:
+        require_project_available(self.repository)
+        with _private_access(self.state):
+            confirm_state_ancestry(self.state)
+
+    @property
+    def digest(self) -> str:
+        return sha(canonical([asdict(self.repository), asdict(self.state)]))
+
+
+def _bind(repository: str, directory: str) -> tuple[_Binding, LocalGit, LessonGitScope]:
+    root, state = bind_local_directory(repository), bind_local_directory(directory)
+    a, b = Path(root.path), Path(state.path)
+    if a.is_relative_to(b) or b.is_relative_to(a) or (root.device, root.inode) == (state.device, state.inode):
+        raise ValueError("State and repository must be separate.")
+    binding = _Binding(root, state)
+    git = LocalGit(root.path, root_check=binding.confirm)
+    return binding, git, LessonGitScope.bind(git, state)
+
+
+def _name(state: DirectoryBinding, path: str) -> str:
+    candidate = Path(path)
+    if not candidate.is_absolute() or candidate.parent != Path(state.path) or not safe_path(candidate.name) or not candidate.name.endswith(".json"):
+        raise ValueError("Choose a JSON file in the private index directory.")
+    return candidate.name
+
+
+def _read_pin(state: DirectoryBinding, pair: list[str], *, index: bool) -> BoundPlanBytes:
+    path, pin = pair
+    name = _name(state, path)
+    if index and name != f"dependency-map-{pin}.json":
+        raise ValueError("Index name must match its exact content pin.")
+    observed = _read_private(state, name, _MAX_BYTES)
+    if observed.digest != pin:
+        raise ValueError("Pinned input was not confirmed.")
+    return observed
+
+
+def _suggestion_shape(row: object) -> bool:
+    return (isinstance(row, dict) and set(row) == _SUGGESTION_KEYS
+            and all(is_input_revision(row[key]) for key in ("source", "target", "response_sha256"))
+            and all(exact_oid(row[key]) for key in ("commit", "tree"))
+            and all(safe_path(row[key]) and row[key].endswith(".py") for key in ("source_path", "target_path"))
+            and all(span(row[key]) for key in ("source_span", "target_span"))
+            and row["evidence"] in ("manual_source_review", "mock_semantic_review") and row["status"] in ("suggested", "stale"))
+
+
+def _counts(value: object, size: int) -> bool:
+    return (isinstance(value, dict) and set(value) == _COUNT_KEYS and all(type(v) is int and 0 <= v <= 65536 for v in value.values())
+            and value["total"] == value["filtered"] + value["omitted"] + size)
+
+
+def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> Record:
+    value = decode_local_json(observed.data, max_depth=12)
+    if (not isinstance(value, dict) or set(value) != _SNAPSHOT_KEYS or type(value["schema_version"]) is not int
+            or value["schema_version"] != 1 or value["kind"] != "dependency_index_v1" or value["binding"] != binding.digest
+            or value["analyzer"] != ANALYZER or not exact_oid(value["commit"]) or not exact_oid(value["tree"])):
+        raise ValueError("Prior snapshot binding or schema unconfirmed.")
+    files, suggestions = value["files"], value["suggestions"]
+    if (not isinstance(files, list) or len(files) > 512 or not all(valid_file(file) for file in files)
+            or len({file["path"] for file in files}) != len(files) or not _counts(value["counts"], len(files))
+            or not isinstance(suggestions, list) or len(suggestions) > _MAX_SUGGESTIONS or not all(_suggestion_shape(row) for row in suggestions)
+            or canonical(value) != observed.data or repository.tree(value["commit"]) != value["tree"]):
+        raise ValueError("Prior snapshot content unconfirmed.")
+    _confirm_prior_listing(repository, value)
+    _confirm_prior_suggestions(value)
+    return value
+
+
+def _confirm_prior_listing(repository: LocalGit, prior: Record) -> None:
+    # The cache is advisory, but every stored path/object identity must still
+    # match the exact prior tree, not the working directory or a bare label.
+    listing = repository.python_files(prior["tree"])
+    expected = {entry.path: entry.blob for entry in sorted(listing, key=lambda row: row.path) if safe_path(entry.path)}
+    modules = Counter(_module(entry.path) for entry in listing)
+    counts = prior["counts"]
+    if (len(listing) != counts["total"] or len(listing) - len(expected) != counts["filtered"]
+            or [row["path"] for row in prior["files"]] != list(expected)[:len(prior["files"])]):
+        raise ValueError("Prior listing changed.")
+    for row in prior["files"]:
+        module = _module(row["path"])
+        if row["path"] not in expected or expected[row["path"]] != row["blob"] or row["unique_module"] != bool(module and safe_module(module) and modules[module] == 1):
+            raise ValueError("Prior file identity unconfirmed.")
+
+
+def _confirm_prior_suggestions(prior: Record) -> None:
+    graph = resolve(prior["files"])
+    for row in prior["suggestions"]:
+        if row["status"] == "stale":
+            continue
+        original = {key: row[key] for key in ("source", "target", "evidence", "source_span", "target_span")}
+        expected = semantic_record(original, graph, response_pin=row["response_sha256"], commit=row["commit"], tree=row["tree"])
+        if expected != row:
+            raise ValueError("Prior semantic endpoints unconfirmed.")
+
+
+def _read_file(repository: LocalGit, path: str, oid: str) -> Record:
+    try:
+        data = repository.blob(oid, MAX_SOURCE_BYTES)
+        if len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
+            raise ValueError("Unconfirmed blob bytes.")
+        return parse_file(path, oid, data)
+    except _ERRORS:
+        return empty_file(path, oid, "unreadable", "read_unavailable_or_size_limit")
+
+
+def _scan(repository: LocalGit, tree: str, prior: Record | None) -> tuple[list[Record], Record, Record]:
+    listing = repository.python_files(tree)
+    allowed = sorted((row for row in listing if safe_path(row.path)), key=lambda row: row.path)
+    modules = Counter(_module(row.path) for row in listing)
+    old = {row["path"]: row for row in prior["files"]} if prior else {}
+    metrics: Record = {"read": 0, "parse_attempts": 0, "parsed": 0, "reused": 0, "reused_paths": []}
+    files = []
+    metadata_bytes = 0
+    for entry in allowed[:_MAX_FILES]:
+        if monotonic() >= repository.deadline - 1:
+            break
+        existing = old.get(entry.path)
+        if entry.blob is None:
+            row = empty_file(entry.path, None, "unsupported", "unsupported_entry")
+        elif existing and existing["blob"] == entry.blob and existing["status"] == "parsed":
+            row = dict(existing)
+            metrics["reused"] += 1
+            metrics["reused_paths"].append(entry.path)
+        else:
+            row = _read_file(repository, entry.path, entry.blob)
+            metrics["read"] += 1
+            metrics["parsed"] += row["status"] == "parsed"
+            metrics["parse_attempts"] += row["status"] in ("parsed", "unparsed")
+        module = _module(entry.path)
+        row["unique_module"] = bool(module and safe_module(module) and modules[module] == 1)
+        if not valid_file(row):
+            raise ValueError("Unsupported derived metadata.")
+        metadata_bytes += len(canonical(row))
+        if metadata_bytes > _MAX_BYTES:
+            break
+        files.append(row)
+    counts = {"total": len(listing), "filtered": len(listing) - len(allowed), "omitted": len(allowed) - len(files)}
+    return files, counts, metrics
+
+
+def _changes(repository: LocalGit, tree: str, prior: Record | None) -> tuple[list[Record], int, bool]:
+    if prior is None or prior["tree"] == tree:
+        return [], 0, True
+    try:
+        rows = repository.changes(prior["tree"], tree)
+    except _ERRORS:
+        return [], 0, False
+    return ([{"path": row.path, "status": row.status} for row in rows if safe_path(row.path)],
+            sum(not safe_path(row.path) for row in rows), True)
+
+
+def _new_suggestions(value: BoundPlanBytes | None, commit: str, tree: str, graph: Graph) -> list[Record]:
+    if value is None:
+        return []
+    records = decode_local_json(value.data, max_depth=10)
+    if (not isinstance(records, dict) or set(records) != {"schema_version", "kind", "analyzer", "commit", "tree", "suggestions"}
+            or type(records["schema_version"]) is not int or records["schema_version"] != 1 or records["kind"] != "dependency_suggestions_v1"
+            or records["analyzer"] != ANALYZER or records["commit"] != commit or records["tree"] != tree
+            or not isinstance(records["suggestions"], list) or not 1 <= len(records["suggestions"]) <= _MAX_SUGGESTIONS):
+        raise ValueError("Semantic response is not pinned to this snapshot.")
+    result = [semantic_record(row, graph, response_pin=value.digest, commit=commit, tree=tree) for row in records["suggestions"]]
+    if len({canonical(row) for row in result}) != len(result):
+        raise ValueError("Duplicate semantic observations.")
+    return result
+
+
+def _coverage(files: list[Record], counts: Record, changes: list[Record], filtered_changes: int, diff_known: bool,
+              graph: Graph) -> Record:
+    stats = Counter(file["status"] for file in files)
+    return {**counts, "file_limit": _MAX_FILES, "artifact_limit_bytes": _MAX_BYTES,
+            "source_limit_bytes": MAX_SOURCE_BYTES, "parsed": stats["parsed"], "unparsed": stats["unparsed"], "unreadable": stats["unreadable"],
+            "unsupported": stats["unsupported"], "uncertain_files": len(graph.issues), "filtered_changes": filtered_changes,
+            "change_inventory": "observed" if diff_known else "unconfirmed",
+            "shared_resources": "changed_unexamined" if any(not row["path"].endswith(".py") for row in changes) else "not_analyzed",
+            "semantic": "not_evaluated", "runtime": "not_observed"}
+
+
+def _report(commit: str, tree: str, prior: Record | None, files: list[Record], counts: Record, metrics: Record,
+            changes: list[Record], filtered_changes: int, diff_known: bool, focus: str | None,
+            suggestion_input: BoundPlanBytes | None) -> tuple[Record, list[Record]]:
+    graph = resolve(files)
+    previous = resolve(prior["files"]) if prior else None
+    changed = {row["path"] for row in changes if row["path"].endswith(".py")}
+    seeds = set(changed)
+    if focus is not None:
+        seeds.add(focus)
+    elif prior is None or not diff_known or not changes:
+        seeds.update(row["path"] for row in files)
+    affected, selected = relevant(graph, previous, seeds)
+    changed_affected, _ = relevant(graph, previous, changed)
+    uncertain_changes = (not diff_known or bool(filtered_changes) or any(not row["path"].endswith(".py") for row in changes))
+    if uncertain_changes and prior:
+        changed_affected.update(row["path"] for row in files + prior["files"])
+    suggestions = carry_suggestions(prior["suggestions"], graph, changed_affected) if prior else []
+    suggestions += _new_suggestions(suggestion_input, commit, tree, graph)
+    suggestions = [row for _, row in sorted({canonical(row): row for row in suggestions}.items())]
+    if len(suggestions) > _MAX_SUGGESTIONS:
+        raise DependencyLimit("Semantic record limit exceeded.")
+    coverage = _coverage(files, counts, changes, filtered_changes, diff_known, graph)
+    incomplete = bool(graph.issues or counts["filtered"] or counts["omitted"] or filtered_changes or not diff_known
+                      or coverage["shared_resources"] == "changed_unexamined" or any(row["status"] == "stale" for row in suggestions))
+    view = project_view(graph, previous, selected, affected)
+    if uncertain_changes:
+        # Shared/non-Python or unavailable diff facts cannot justify excluding
+        # some known Python regions. Keep candidate review scope separate from
+        # the mechanically traversed relevant paths.
+        worklist = {row["path"]: set(row["reasons"]) for row in view["review_worklist"]}
+        for row in files:
+            worklist.setdefault(row["path"], set()).add("candidate_scope_unconfirmed")
+        view["review_worklist"] = [{"path": path, "reasons": sorted(reasons)} for path, reasons in sorted(worklist.items())]
+        view["outside_scope_unexamined"] = []
+    # Record which source bytes were not reread, without making a successful
+    # cached parse a claim of present object availability or runtime semantics.
+    reused = set(metrics["reused_paths"])
+    observations = [{"path": row["path"], "status": row["status"],
+                     "source": "pinned_metadata_not_reread" if row["path"] in reused else
+                     "unsupported_entry" if row["blob"] is None else "read_or_attempted"} for row in files]
+    if view["outside_scope_unexamined"]:
+        regions_outside = ["outside_selected_scope_not_proven_unrelated"]
+    else:
+        regions_outside = []
+    regions = ["non_python_and_shared_resources_not_analyzed", "unobserved_runtime_and_semantics", *regions_outside]
+    if counts["filtered"] or counts["omitted"] or not diff_known:
+        regions.append("unexamined_or_redacted_inventory")
+    if focus is not None and focus not in {row["path"] for row in files}:
+        incomplete = True
+        regions.append("focus_not_observed")
+    report = {"schema_version": 1, "kind": "dependency_map_v1", "analyzer": ANALYZER,
+              "status": "incomplete" if incomplete else "observed", "authority": "not_evaluated",
+              "evidence": "local_derived_advisory_not_attested", "commit": commit, "tree": tree,
+              "base_commit": prior["commit"] if prior else None, "graph_sha256": graph_digest(files, graph, counts),
+              "metrics": {key: value for key, value in metrics.items() if key != "reused_paths"}, "coverage": coverage,
+              "changes": changes, "unexamined_regions": regions, "source_observations": observations,
+              "suggestions": suggestions, **view}
+    return report, suggestions
+
+
+def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
+             pins: list[tuple[list[str], BoundPlanBytes]]) -> BoundPlanBytes:
+    if len(data) > _MAX_BYTES:
+        raise DependencyLimit("Artifact exceeds resource limit.")
+    pin = sha(data)
+    name = f"{prefix}-{pin}.json"
+    path = str(Path(binding.state.path) / name)
+    def current() -> None:
+        scope.confirm()
+        for pair, observed in pins:
+            confirm_bound_file(binding.state, pair[0], observed.stamp)
+        binding.confirm()
+    def reopen() -> BoundPlanBytes:
+        current()
+        result = _read_private(binding.state, name, _MAX_BYTES)
+        if result.data != data:
+            raise ValueError("Existing immutable artifact differs.")
+        current()
+        return result
+    current()
+    try:
+        Path(path).lstat()
+    except FileNotFoundError:
+        return publish_plan_bytes(binding.state, path, data, current=current, reopen=reopen, max_bytes=_MAX_BYTES)
+    return reopen()
+
+
+def _artifact_bytes(report: Record, index: bytes) -> bytes:
+    report["index_sha256"] = sha(index)
+    report["index_bytes"] = len(index)
+    report["output_bytes"] = 0
+    data = canonical(report)
+    # The size field itself has a decimal width. At most two digit-width
+    # transitions are possible under the bounded artifact limit.
+    for _ in range(3):
+        if report["output_bytes"] == len(data):
+            break
+        report["output_bytes"] = len(data)
+        data = canonical(report)
+    if report["output_bytes"] != len(data) or len(data) > _MAX_BYTES or len(index) > _MAX_BYTES:
+        raise DependencyLimit("Artifact exceeds resource limit.")
+    return data
+
+
+def _summary(report: Record, observed: BoundPlanBytes) -> Record:
+    keys = ("schema_version", "kind", "analyzer", "status", "authority", "evidence", "commit", "tree", "base_commit",
+            "graph_sha256", "metrics", "coverage", "index_sha256", "index_bytes")
+    return {**{key: report[key] for key in keys}, "index_file": f"dependency-map-{report['index_sha256']}.json",
+            "report_file": f"dependency-report-{observed.digest}.json", "report_sha256": observed.digest,
+            "report_bytes": len(observed.data), "scope": {key: len(report[key]) for key in (
+                "relevant_paths", "affected_paths", "edges", "candidate_edges", "historical_edges", "functions", "test_references",
+                "review_worklist", "outside_scope_unexamined", "suggestions")}, "unexamined_regions": report["unexamined_regions"]}
+
+
+def _observe(args: argparse.Namespace) -> Record:
+    binding, repository, scope = _bind(args.repository[0], args.state_dir[0])
+    commit = args.commit[0]
+    tree = repository.tree(commit)
+    pins = []
+    prior = None
+    suggestion = None
+    if args.previous:
+        selected = args.previous[0]
+        observed = _read_pin(binding.state, selected, index=True)
+        pins.append((selected, observed))
+        prior = _snapshot(observed, binding, repository)
+    if args.suggestions:
+        selected = args.suggestions[0]
+        suggestion = _read_pin(binding.state, selected, index=False)
+        pins.append((selected, suggestion))
+    files, counts, metrics = _scan(repository, tree, prior)
+    changes, filtered, diff_known = _changes(repository, tree, prior)
+    report, suggestions = _report(commit, tree, prior, files, counts, metrics, changes, filtered, diff_known,
+                                  args.focus[0] if args.focus else None, suggestion)
+    content = {"schema_version": 1, "kind": "dependency_index_v1", "binding": binding.digest, "analyzer": ANALYZER,
+               "commit": commit, "tree": tree, "files": files, "counts": counts, "suggestions": suggestions}
+    # Bound both exact artifacts before publishing either. If the second
+    # publication is unconfirmed, the first immutable index may remain; never
+    # overwrite it or silently substitute another result.
+    index = canonical(content)
+    data = _artifact_bytes(report, index)
+    index_file = _publish(binding, scope, index, "dependency-map", pins)
+    index_path = str(Path(binding.state.path) / f"dependency-map-{index_file.digest}.json")
+    pins.append(([index_path, index_file.digest], index_file))
+    observed = _publish(binding, scope, data, "dependency-report", pins)
+    return report if args.full else _summary(report, observed)
+
+
+def _arguments(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="pc dependency-map", description="Bounded offline lexical dependency map; no runtime or acceptance claim.")
+    for flag in ("repository", "state-dir", "commit", "focus"):
+        parser.add_argument("--" + flag, action="append", required=flag != "focus")
+    for flag in ("previous", "suggestions"):
+        parser.add_argument("--" + flag, action="append", nargs=2, metavar=("FILE", "SHA256"))
+    parser.add_argument("--full", action="count", default=0, help="Print the full local report instead of the compact summary.")
+    args = parser.parse_args(argv)
+    if args.full > 1 or any(v is not None and len(v) != 1 for key, v in vars(args).items() if key != "full") or not exact_oid(args.commit[0]):
+        parser.error("Options must occur once; provide an exact commit.")
+    if args.focus and (not safe_path(args.focus[0]) or not args.focus[0].endswith(".py")):
+        parser.error("Focus must be a permitted repository Python path.")
+    if any(values and not is_input_revision(values[0][1]) for values in (args.previous, args.suggestions)):
+        parser.error("Expected exact SHA-256 pins.")
+    return args
+
+
+def dependency_map_command(argv: list[str]) -> int:
+    args = _arguments(argv)
+    try:
+        report = _observe(args)
+    except KeyboardInterrupt:
+        return 130
+    except _ERRORS as error:
+        report = {"schema_version": 1, "kind": "dependency_map_v1", "status": "incomplete", "authority": "not_evaluated",
+                  "reason": "resource_limit" if isinstance(error, DependencyLimit) else "index_or_observation_unconfirmed", "index_sha256": None,
+                  "coverage": {"semantic": "not_evaluated", "runtime": "not_observed"}}
+    sys.stdout.write(canonical(report).decode("ascii"))
+    return 0 if report["status"] == "observed" else 4

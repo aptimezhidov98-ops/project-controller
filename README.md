@@ -1523,3 +1523,67 @@ JSONL-сессия, один логический `turn/start`. На основ�
 привязки, terminal/interrupt, EOF, восстановления, отказа в разрешениях,
 конфликтов и границ ввода; затем отдельный адаптер и подставной пример;
 целевая проверка и полный `scripts/check_quality.py`.
+
+### Offline dependency map (opt-in, advisory)
+
+`dependency-map` creates a **local immutable derived index** and a separate full
+local report. It does not import/run a project's Python, call an AI/provider,
+dispatch work, inspect secrets, or contribute to the quality/acceptance gate.
+Choose an existing private local directory **outside** all Git worktrees and
+metadata (on POSIX owner-only `0700`; on Windows choose a personal directory,
+not a claim about ACLs). The physical repository and state directory identities
+are bound; use exact commit IDs rather than `HEAD` or a dirty working tree.
+
+```text
+python -B -m project_controller dependency-map --repository /absolute/repository --state-dir /absolute/private-index --commit FULL_COMMIT_SHA
+python -B -m project_controller dependency-map --repository /absolute/repository --state-dir /absolute/private-index --commit NEXT_FULL_COMMIT_SHA --previous /absolute/private-index/dependency-map-PIN.json PIN
+```
+
+The first command scans the allowed pinned Python tree; the second explicitly
+selects a prior content-addressed index and its SHA-256. No cache directory scan,
+implicit latest selection, replacement, or migration. The same exact path/blob
+and analyzer profile (including the interpreter version) can reuse successful
+parse metadata; unreadable/unparsed slots are observed again. A different
+analyzer profile requires a fresh build without the old `--previous` index.
+All endpoints are resolved anew against the current listing. Reused metadata is advisory and does
+**not** assert the old blob bytes remain readable today. Every newly read blob
+is checked against its Git identity. `--focus pkg/module.py` adds a concrete
+review root. The prior tree also supplies a comparison: additions, deletions,
+mode changes and renames (delete/add), including safe non-Python changed paths.
+
+Default stdout is a short JSON summary with counts, exact local relative
+artifact names, byte sizes and SHA-256 pins. The complete bounded report is
+saved beside its index as `dependency-report-PIN.json`; add `--full` to print
+that same report explicitly. Do not copy the full artifact into a model
+prompt by default. Code 0 is an observed narrow static map, **not** a passed
+review; code 4 means incomplete/unconfirmed, including a resource limit.
+No fixed 4 KiB cropping. The new artifacts alone have a 16 MiB byte cap,
+a 512-file scan cap and bounded source parsing (64 KiB, 4096 tokens) and
+lexical facts and a 20,000-edge cap; missing/filtered/unexamined coverage is explicit. A
+failed or oversized publication is not a successful map. Do not overwrite or
+retry a possibly published artifact blindly.
+
+The report distinguishes unique **lexical** imports/calls and qualified
+function definitions with line spans from unconfirmed candidate edges;
+reverse potentially affected paths, forward dependency context and historical
+edges; static test references (not test execution); parsed, unreadable,
+unsupported and unexamined coverage. Every selected region remains in the
+semantic review worklist, even when it has no unresolved edge. Outside-scope
+unknowns are not proven unrelated. Shared/non-Python changes are not resolved
+by this Python map and may require a wider candidate review. Dynamic imports,
+conditional/ambiguous bindings, indirect dispatch and external modules can
+remain unresolved; neither static observation nor suggestions prove runtime
+behavior or complete semantic coverage.
+
+An optional `--suggestions FILE SHA256` imports a strictly pinned local JSON
+response in the private directory of kind `dependency_suggestions_v1`, schema
+1, exact `analyzer`, `commit`, `tree` and a `suggestions` array. Each row has
+`source` and `target` function IDs from the map, `source_span` and
+`target_span` inside those exact definitions, and an evidence label
+`manual_source_review` or `mock_semantic_review`. No raw source, free-form
+instructions, authentication, test-pass or approval claim. The normalized
+records remain **suggested**, not mechanical edges. Passing the previous
+index explicitly can carry unaffected records; affected, missing or ambiguous
+endpoints become stale, never automatically confirmed. Adding evidence to the
+same commit creates another immutable content version. Runtime traces and
+real-provider review are not implemented by this command.
