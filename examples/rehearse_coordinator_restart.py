@@ -205,51 +205,33 @@ class Fixture:
     def receipt_history(self, ticket: Ticket) -> dict[str, tuple[str, str | None]]:
         """Look up durable observations for this exact attempt, without recording new ones."""
         with _db(self.ledger) as db:
-            rows = db.execute(f"SELECT event, source, digest FROM facts WHERE {_TICKET} "
-                              "AND event IN ('sent','accepted','result_received','verified')", ticket)
-            return {event: (source, digest) for event, source, digest in rows}
+            return _receipt_history(db, ticket)
 
     def attempt(self, ticket):
         with _db(self.ledger) as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
-                return None
-            return _attempt(db, ticket)
+            return _existing_attempt(db, ticket)
 
     def submit_fake(self, ticket, generation):
-        # The independent fake commits its count and two observations together.
+        # The independent fake serializes lookup and registration. Its history
+        # can survive restoration of an older coordinator database.
         with _db(self.fake) as db:
+            db.execute("BEGIN IMMEDIATE")
+            evidence, reason, empty = _receiver_evidence(db, ticket, generation)
+            if not empty:
+                return evidence, reason, empty
             db.execute("INSERT INTO submissions VALUES (?, ?, ?)", ticket)
             db.executemany("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)",
                            [(_receipt_id(phase, generation), *ticket, phase, None) for phase in _PHASES[:2]])
+            return _receiver_evidence(db, ticket, generation)
+
+    def observe_receiver(self, ticket, generation):
+        with _db(self.fake) as db:
+            db.execute("BEGIN")
+            return _receiver_evidence(db, ticket, generation)
 
     def fake_evidence(self, ticket):
         attempt = self.attempt(ticket)
-        generation = attempt[1] if attempt else ""
-        if attempt and attempt[0] in ("prepared", "budget_blocked", "budget_reserved", "ready"):
-            return {}, "receipt_missing"
-        with _db(self.fake) as db:
-            rows = db.execute("SELECT id, revision, phase, digest FROM receipts WHERE task=? AND attempt=? "
-                              "ORDER BY rowid", (ticket.task, ticket.attempt)).fetchall()
-            count = db.execute("SELECT count(*) FROM submissions WHERE task=? AND revision=? AND attempt=?",
-                               ticket).fetchone()[0]
-        if not rows:
-            return {}, "receipt_missing"
-        evidence = {}
-        for event_id, revision, phase, digest in rows:
-            if (count != 1 or revision != ticket.revision or phase not in _PHASES or event_id != _receipt_id(phase, generation)
-                    or (phase == "result_received" and (digest is None or not _SHA256.fullmatch(digest)))
-                    or (phase != "result_received" and digest is not None)):
-                return {}, "contradictory_receipts"
-            if phase in evidence:
-                if evidence[phase] != digest:
-                    return {}, "contradictory_receipts"
-                continue  # Exact event replay cannot create a new state or submission.
-            if _PHASES[len(evidence)] != phase:
-                return {}, "contradictory_receipts"
-            evidence[phase] = digest
-        if "accepted" not in evidence:
-            return {}, "receipt_missing"
-        return evidence, "receipt_confirmed"
+        return self.observe_receiver(ticket, attempt[1] if attempt else "")
 
     def preview_review(self, document, ticket, digest):
         data = self.plan_bytes(document)
@@ -289,8 +271,57 @@ def _receipt_id(phase: str, generation: str) -> str:
     return f"{phase}:{generation}" if generation else phase
 
 
+def _receiver_evidence(db, ticket, generation):
+    """Distinguish a new attempt from any nonempty, unconfirmed receiver history."""
+    key = ticket.task, ticket.attempt
+    revisions = db.execute("SELECT revision FROM submissions WHERE task=? AND attempt=?", key).fetchall()
+    rows = db.execute("SELECT id, revision, phase, digest FROM receipts WHERE task=? AND attempt=? "
+                      "ORDER BY rowid", key).fetchall()
+    if not revisions and not rows:
+        return {}, "receipt_missing", True
+    if revisions != [(ticket.revision,)]:
+        return {}, "contradictory_receipts", False
+    evidence = {}
+    for event_id, revision, phase, digest in rows:
+        if (revision != ticket.revision or phase not in _PHASES or event_id != _receipt_id(phase, generation)
+                or (phase == "result_received" and (not isinstance(digest, str) or not _SHA256.fullmatch(digest)))
+                or (phase != "result_received" and digest is not None)):
+            return {}, "contradictory_receipts", False
+        if phase in evidence:
+            if evidence[phase] != digest:
+                return {}, "contradictory_receipts", False
+            continue  # Exact event replay cannot create a new state or submission.
+        if _PHASES[len(evidence)] != phase:
+            return {}, "contradictory_receipts", False
+        evidence[phase] = digest
+    if "accepted" not in evidence:
+        return {}, "receipt_missing", False
+    return evidence, "receipt_confirmed", False
+
+
 def _attempt(db: sqlite3.Connection, ticket: Ticket) -> tuple[str, str] | None:
     return db.execute(f"SELECT state, generation FROM attempts WHERE {_TICKET}", ticket).fetchone()
+
+
+def _existing_attempt(db, ticket):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
+        return None
+    return _attempt(db, ticket)
+
+
+def _receipt_history(db, ticket):
+    rows = db.execute(f"SELECT event, source, digest FROM facts WHERE {_TICKET} "
+                      "AND event IN ('sent','accepted','result_received','verified')", ticket)
+    return {event: (source, digest) for event, source, digest in rows}
+
+
+def _history_consistent(history, evidence):
+    for event, (source, recorded_digest) in history.items():
+        phase = "result_received" if event == "verified" else event
+        expected_source = "scoped_gate_and_review" if event == "verified" else "fake_receipt"
+        if phase not in evidence or evidence[phase] != recorded_digest or source != expected_source:
+            return False
+    return True
 
 
 def _record_fact(db: sqlite3.Connection, ticket: Ticket, event: str,
@@ -306,14 +337,22 @@ def _ticket(tasks, rows, task):
 
 
 def _reconcile(fixture, ticket):
-    evidence, reason = fixture.fake_evidence(ticket)
-    for phase, digest in evidence.items():
-        fixture.fact(ticket, phase, "fake_receipt", digest)
-    attempt = fixture.attempt(ticket)
-    if attempt and attempt[0] in ("dispatch_started", "unknown"):
-        with _db(fixture.ledger) as db:
-            db.execute(f"UPDATE attempts SET state=? WHERE {_TICKET} AND generation=? AND state=?",
-                       ("accepted" if evidence else "unknown", *ticket, attempt[1], attempt[0]))
+    # Confirm the existing observations first; never commit a prefix of a
+    # contradictory history. Only the coordinator writes this transaction.
+    with _db(fixture.ledger) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt = _existing_attempt(db, ticket)
+        evidence, reason, empty = fixture.observe_receiver(ticket, attempt[1] if attempt else "")
+        history = _receipt_history(db, ticket)
+        if (evidence or empty) and not _history_consistent(history, evidence):
+            evidence, reason = {}, "contradictory_receipts"
+        for phase, digest in evidence.items():
+            _record_fact(db, ticket, phase, "fake_receipt", digest)
+        if attempt and (not empty or history or attempt[0] in ("dispatch_started", "unknown", "accepted")):
+            state = "accepted" if evidence else "unknown"
+            if state != attempt[0]:
+                db.execute(f"UPDATE attempts SET state=? WHERE {_TICKET} AND generation=? AND state=?",
+                           (state, *ticket, attempt[1], attempt[0]))
     return evidence, reason
 
 
@@ -337,17 +376,14 @@ def _review_needs_gate(ticket: Ticket, task: dict) -> bool:
 def _inspect(fixture: Fixture, ticket: Ticket, task: dict, pin: str) -> tuple[int, str, str, str]:
     """Describe this attempt from current evidence. Only action commands reconcile the journal."""
     attempt = fixture.attempt(ticket)
-    if attempt and attempt[0] == "budget_blocked":
+    evidence, reason, empty = fixture.observe_receiver(ticket, attempt[1] if attempt else "")
+    history = fixture.receipt_history(ticket)
+    if empty and not history and attempt and attempt[0] == "budget_blocked":
         return _BLOCKED, "blocked", "budget_insufficient", "check_budget"
-    evidence, reason = fixture.fake_evidence(ticket)
+    if (evidence or empty) and not _history_consistent(history, evidence):
+        return _UNKNOWN, "unknown", "contradictory_receipts", "reconcile"
     if not evidence:
         return _UNKNOWN, "unknown", reason, "reconcile"
-    history = fixture.receipt_history(ticket)
-    for event, (source, recorded_digest) in history.items():
-        phase = "result_received" if event == "verified" else event
-        expected_source = "scoped_gate_and_review" if event == "verified" else "fake_receipt"
-        if phase not in evidence or evidence[phase] != recorded_digest or source != expected_source:
-            return _UNKNOWN, "unknown", "contradictory_receipts", "reconcile"
     digest = evidence.get("result_received")
     if digest is None:
         return 0, "accepted", reason, "receive_result"
@@ -446,6 +482,13 @@ def _submit(fixture: Fixture, ticket: Ticket, task: dict, args: argparse.Namespa
         return _BLOCKED, "blocked", "claim_conflict", "inspect_claim"
     if args.interrupt_after_intent:
         os._exit(_INTERRUPTED)
+    _, _, empty = fixture.fake_evidence(ticket)
+    if not empty or fixture.receipt_history(ticket):
+        # A restored pre-send journal is not permission to register again or
+        # make a new budget reservation. Reconcile under the existing claim.
+        if fixture.claim(ticket, "--inspect") != "active":
+            return _BLOCKED, "blocked", "claim_conflict", "inspect_claim"
+        return None
     failure = _make_ready(fixture, ticket, task, args)
     if failure is not None:
         return failure
@@ -455,7 +498,9 @@ def _submit(fixture: Fixture, ticket: Ticket, task: dict, args: argparse.Namespa
     if generation is not None:
         if args.interrupt_before_fake:
             os._exit(_INTERRUPTED)
-        fixture.submit_fake(ticket, generation)
+        evidence, _, _ = fixture.submit_fake(ticket, generation)
+        if not evidence:
+            return None  # Reconcile the unconfirmed receiver observation.
         if args.interrupt_after_accept:
             os._exit(_INTERRUPTED)
         if args.lose_reply:

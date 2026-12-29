@@ -53,6 +53,207 @@ class RestartCoordinatorTests(unittest.TestCase):
         self.assertEqual(snapshot(), before)
         return report
 
+    def _receiver_rows(self, directory=None):
+        root = self.directory if directory is None else directory
+        with closing(sqlite3.connect(f"{(root / 'fake.sqlite3').as_uri()}?mode=ro", uri=True)) as db:
+            return tuple(db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                         for table in ("submissions", "receipts"))
+
+    def _receiver_command(self, revision, generation):
+        # Exercise the receiver itself, independent of the coordinator's send claim.
+        script = ("import sys; from pathlib import Path; "
+                  "sys.path.insert(0, sys.argv[1]); "
+                  "from rehearse_coordinator_restart import Fixture, Ticket; "
+                  "Fixture(Path(sys.argv[2])).submit_fake(Ticket('A', sys.argv[3], 'A-1'), sys.argv[4])")
+        return [sys.executable, "-B", "-c", script, str(EXAMPLE.parent), str(self.directory),
+                revision, generation]
+
+    def _ready_snapshot(self, directory=None, flag="--interrupt-after-ready"):
+        root = self.directory if directory is None else directory
+        self.invoke(75, "submit", "A", flag, directory=root)
+        ledger = root / "coordinator.sqlite3"
+        with closing(sqlite3.connect(f"{ledger.as_uri()}?mode=ro", uri=True)) as db:
+            revision, generation = db.execute(
+                "SELECT revision, generation FROM attempts WHERE task='A' AND attempt='A-1'").fetchone()
+        return ledger, ledger.read_bytes(), revision, generation
+
+    def _competing_submits(self, directory=None):
+        command = self.command("submit", "A", directory=directory)
+        with (subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first,
+              subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as second):
+            reports = []
+            for process in (first, second):
+                out, err = process.communicate(timeout=15)
+                self.assertEqual(err, b"")
+                reports.append((process.returncode, json.loads(out)))
+            return reports
+
+    def test_restored_ready_does_not_duplicate_receiver_submission(self):
+        self.invoke(0, "init")
+        ledger, saved, revision, _ = self._ready_snapshot()
+        self.invoke(4, "submit", "A", "--lose-reply")
+        before = self._receiver_rows()
+        ledger.write_bytes(saved)
+        observed = self.assert_passive_inspect(0)
+        self.assertEqual((observed["status"], observed["revision"], observed["attempt"]),
+                         ("accepted", revision, "A-1"))
+        reports = self._competing_submits()
+        self.assertEqual(len(reports), 2)
+        for code, report in reports:
+            self.assertEqual((code, report["status"], report["submissions"]), (0, "accepted", 1))
+        self.assertEqual(self._receiver_rows(), before)
+        self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
+        self.assertEqual(self.invoke(0, "submit", "D")["submissions"], 1)
+        self.invoke(0, "complete", "A")
+        self.assertEqual(self.invoke(0, "review", "A")["status"], "verified")
+        self.assertEqual(self.invoke(0, "submit", "B")["submissions"], 1)
+
+    def test_receiver_serializes_exact_registration_and_replay(self):
+        self.invoke(0, "init")
+        _, _, revision, generation = self._ready_snapshot()
+        command = self._receiver_command(revision, generation)
+        with (subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first,
+              subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as second):
+            for process in (first, second):
+                self.assertEqual(process.communicate(timeout=15), (b"", b""))
+                self.assertEqual(process.returncode, 0)
+        before = self._receiver_rows()
+        self.assertEqual(len(before[0]), 1)
+        self.assertEqual(len(before[1]), 2)
+        completed = self.invoke(0, "complete", "A")
+        self.assertEqual(completed["status"], "result_received")
+        after_result = self._receiver_rows()
+        self.assertEqual(len(after_result[1]), 3)
+        repeated = subprocess.run(command, capture_output=True, timeout=15, check=False)
+        self.assertEqual((repeated.returncode, repeated.stderr), (0, b""))
+        self.assertEqual(self._receiver_rows(), after_result)
+
+    def test_receiver_nonempty_incompatible_registration_never_writes(self):
+        for case in ("revision", "generation", "incomplete", "missing", "duplicate"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                self.directory = Path(directory)
+                self.invoke(0, "init")
+                _, _, revision, generation = self._ready_snapshot()
+                self.invoke(0, "submit", "A")
+                if case == "revision":
+                    revision = "b" * 64
+                elif case == "generation":
+                    generation = "old-generation"
+                elif case == "incomplete":
+                    self.fake_sql("DELETE FROM receipts WHERE phase='accepted'")
+                elif case == "missing":
+                    self.fake_sql("DELETE FROM receipts")
+                else:
+                    self.fake_sql("INSERT INTO submissions SELECT * FROM submissions")
+                before = self._receiver_rows()
+                result = subprocess.run(self._receiver_command(revision, generation),
+                                        capture_output=True, timeout=15, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self._receiver_rows(), before)
+
+    def test_restored_ready_with_uncertain_receiver_never_dispatches(self):
+        for case, reason in (("revision", "contradictory_receipts"), ("generation", "contradictory_receipts"),
+                             ("incomplete", "receipt_missing"), ("missing", "receipt_missing"),
+                             ("duplicate", "contradictory_receipts"), ("receipts_only", "contradictory_receipts")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                self.directory = Path(directory)
+                self.invoke(0, "init")
+                ledger, saved, _, _ = self._ready_snapshot()
+                self.invoke(0, "submit", "A")
+                if case == "revision":
+                    self.fake_sql("UPDATE submissions SET revision=?", ("b" * 64,))
+                    self.fake_sql("UPDATE receipts SET revision=?", ("b" * 64,))
+                elif case == "generation":
+                    self.fake_sql("UPDATE receipts SET id=phase || ':old-generation'")
+                elif case == "incomplete":
+                    self.fake_sql("DELETE FROM receipts WHERE phase='accepted'")
+                elif case == "missing":
+                    self.fake_sql("DELETE FROM receipts")
+                elif case == "duplicate":
+                    self.fake_sql("INSERT INTO submissions SELECT * FROM submissions")
+                else:
+                    self.fake_sql("DELETE FROM submissions")
+                ledger.write_bytes(saved)
+                before = self._receiver_rows()
+                observed = self.assert_passive_inspect(4)
+                self.assertEqual(observed["reason"], reason)
+                for _ in range(2):
+                    unknown = self.invoke(4, "submit", "A")
+                    self.assertEqual((unknown["status"], unknown["reason"]), ("unknown", reason))
+                    self.assertNotIn("accepted", unknown["observed_facts"])
+                    self.assertEqual(self._receiver_rows(), before)
+                self.assertEqual(self.invoke(3, "submit", "B")["submissions"], 0)
+
+    def test_receiver_conflict_at_send_boundary_is_not_confirmed_acceptance(self):
+        # Establish incompatible receiver history only after the actual
+        # coordinator precheck and send claim, immediately before registration.
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from rehearse_coordinator_restart import Fixture, main
+original = Fixture.submit_fake
+def submit_with_prior_receiver(self, ticket, generation):
+    original(self, ticket, "other-generation")
+    return original(self, ticket, generation)
+Fixture.submit_fake = submit_with_prior_receiver
+sys.argv = ["rehearsal", "--directory", sys.argv[2], "submit", "A", sys.argv[3]]
+raise SystemExit(main())
+"""
+        for flag in ("--interrupt-after-accept", "--lose-reply"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                self.directory = Path(directory)
+                self.invoke(0, "init")
+                result = subprocess.run([sys.executable, "-B", "-c", script, str(EXAMPLE.parent),
+                                         str(self.directory), flag],
+                                        capture_output=True, timeout=15, check=False)
+                self.assertEqual((result.returncode, result.stderr), (4, b""))
+                report = json.loads(result.stdout)
+                self.assertEqual((report["status"], report["reason"], report["submissions"]),
+                                 ("unknown", "contradictory_receipts", 1))
+                self.assertNotIn("accepted", report["observed_facts"])
+                self.assertNotIn("sent", report["observed_facts"])
+                before = self._receiver_rows()
+                self.assertEqual((len(before[0]), len(before[1])), (1, 2))
+                self.assertEqual(self.invoke(4, "submit", "A")["reason"], "contradictory_receipts")
+                self.assertEqual(self._receiver_rows(), before)
+
+    def test_reconcile_contradictory_history_is_all_or_none(self):
+        self.invoke(0, "init")
+        ledger, saved, revision, _ = self._ready_snapshot()
+        self.invoke(0, "submit", "A")
+        ledger.write_bytes(saved)
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("INSERT INTO facts VALUES (?, ?, ?, ?, ?, ?)",
+                       ("A", revision, "A-1", "accepted", "not_a_receipt", None))
+        before = self._receiver_rows()
+        self.assertEqual(self.assert_passive_inspect(4)["reason"], "contradictory_receipts")
+        unknown = self.invoke(4, "submit", "A")
+        self.assertEqual(unknown["reason"], "contradictory_receipts")
+        self.assertNotIn("sent", unknown["observed_facts"])
+        self.assertEqual(self._receiver_rows(), before)
+        with closing(sqlite3.connect(ledger)) as db:
+            self.assertEqual(db.execute("SELECT state FROM attempts WHERE task='A'").fetchall(), [("unknown",)])
+
+    def test_restored_prepared_and_budget_reserved_reconcile_without_new_budget(self):
+        for flag in ("--interrupt-after-intent", "--interrupt-after-ready"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                self.directory = Path(directory)
+                project, shared = self.budgeted_fixture()
+                ledger, saved, revision, _ = self._ready_snapshot(project, flag)
+                self.invoke(0, "submit", "A", directory=project)
+                records = self._receiver_rows(project)
+                budget, = shared.glob("*.sqlite3")
+                budget_snapshot = budget.read_bytes(), budget.stat().st_mtime_ns
+                ledger.write_bytes(saved)
+                self.assertEqual(self.assert_passive_inspect(0, project)["status"], "accepted")
+                reports = self._competing_submits(project)
+                self.assertEqual(len(reports), 2)
+                for code, report in reports:
+                    self.assertEqual((code, report["revision"], report["submissions"]), (0, revision, 1))
+                self.assertEqual(self._receiver_rows(project), records)
+                self.assertEqual((budget.read_bytes(), budget.stat().st_mtime_ns), budget_snapshot)
+                self.assert_budget_debited_once(shared)
+
     def test_restart_inspects_verified_result_without_repeating_work(self):
         project, shared = self.budgeted_fixture()
         self.invoke(0, "submit", "A", directory=project)
