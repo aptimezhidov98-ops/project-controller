@@ -123,6 +123,9 @@ def _manual_choice(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
 
 def _snapshot_selection(parser: argparse.ArgumentParser, args: argparse.Namespace) -> SnapshotSelection | None:
     options = getattr(args, "reservation_snapshot", None)
+    checkpoint = getattr(args, "checkpoint_dir", None)
+    if checkpoint is not None and (options is None or len(checkpoint) != 1 or not checkpoint[0]):
+        parser.error("--checkpoint-dir requires one directory and --reservation-snapshot")
     if options is None:
         return None
     if len(options) != 1 or args.choice is None:
@@ -130,7 +133,7 @@ def _snapshot_selection(parser: argparse.ArgumentParser, args: argparse.Namespac
     directory, project, task, period = options[0]
     if not directory or not all(map(is_task_id, (project, task, period))):
         parser.error("Provide a state directory and valid project, task and period IDs.")
-    return SnapshotSelection(directory, project, task, period)
+    return SnapshotSelection(directory, project, task, period, checkpoint[0] if checkpoint is not None else None)
 
 
 def _review_effort(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str | None:
@@ -165,6 +168,9 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     if "--reservation-snapshot" in argv:
         parser.add_argument("--reservation-snapshot", nargs=4, action="append",
                             metavar=("STATE_DIR", "PROJECT", "TASK", "PERIOD"))
+    if any(arg in ("-h", "--help", "--checkpoint-dir") or arg.startswith("--checkpoint-dir=") for arg in argv):
+        parser.add_argument("--checkpoint-dir", action="append", metavar="CHECKPOINT_DIR",
+                            help="explicit independent checkpoint for a protected reservation snapshot")
     if any(arg in ("-h", "--help", "--review-minimum-effort") or arg.startswith("--review-minimum-effort=") for arg in argv):
         parser.add_argument("--review-minimum-effort", choices=EFFORT_ORDER, action="append",
                             help="estimate work and review together against all three reported balances")
@@ -320,8 +326,18 @@ def _run_budget_reserve(argv: list[str]) -> int:
     return budget_reserve_command(argv)
 
 
+def _run_budget_checkpoint(argv: list[str]) -> int:
+    try:
+        from .budget_checkpoint import budget_checkpoint_command
+    except ImportError:
+        print("project-controller: Local reservations require Python SQLite support.", file=sys.stderr)
+        return 1
+    return budget_checkpoint_command(argv)
+
+
 _LOCAL_COMMANDS = {
     "activity": activity_command,
+    "budget-checkpoint": _run_budget_checkpoint,
     "budget-reserve": _run_budget_reserve,
     "claim": claim_command,
     "diff-coverage": diff_coverage_command,

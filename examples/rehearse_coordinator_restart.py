@@ -87,12 +87,14 @@ class Fixture:
     def candidate(self, task):
         return self.directory / f"candidate-{task}.py"
 
-    def initialize(self, budget_dir, budget_project):
+    def initialize(self, budget_dir, budget_project, budget_checkpoint_dir=None):
         if any(self.directory.iterdir()):
             raise ValueError("Initialize only an empty, private, local directory.")
         if (budget_dir is None) != (budget_project is None):
             raise ValueError("Budget directory and project must be supplied together.")
-        budget_pin = self.configure_budget(budget_dir, budget_project) if budget_dir is not None else None
+        if budget_checkpoint_dir is not None and budget_dir is None:
+            raise ValueError("A protected budget requires both explicit directories.")
+        budget_pin = self.configure_budget(budget_dir, budget_project, budget_checkpoint_dir) if budget_dir is not None else None
         self.state.mkdir()
         self.original.write_bytes(b"import math\n")
         self.policy.write_text(json.dumps({"schema_version": 1, "rule": {
@@ -124,16 +126,23 @@ class Fixture:
             """)
         self.publish({"schema_version": 1, "project": "restart-rehearsal", "tasks": tasks})
 
-    def configure_budget(self, directory, project):
+    def configure_budget(self, directory, project, checkpoint_dir=None):
         root = directory.resolve(strict=True)
         if (not root.is_dir() or root == self.directory or self.directory in root.parents
                 or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", project)):
             raise ValueError("Use a separate budget directory and a fixture project label.")
-        data = self.plan_bytes({"directory": str(root), "project": project, "identity": _directory_identity(root)})
+        config = {"directory": str(root), "project": project, "identity": _directory_identity(root)}
+        if checkpoint_dir is not None:
+            anchor = checkpoint_dir.resolve(strict=True)
+            if anchor == self.directory or self.directory in anchor.parents:
+                raise ValueError("Use a separate checkpoint outside the fixture directory.")
+            _local("budget-checkpoint", "status", "--state-dir", root, "--checkpoint-dir", anchor)
+            config.update(checkpoint_directory=str(anchor), checkpoint_identity=_directory_identity(anchor))
+        data = self.plan_bytes(config)
         self.budget_config.write_bytes(data)
         return _sha(data)
 
-    def budget_root(self, pin: str) -> tuple[Path, str]:
+    def budget_root(self, pin: str) -> tuple[Path, str, Path | None]:
         with self.budget_config.open("rb") as stream:
             data = stream.read(32 * 1024 + 1)
         if _sha(data) != pin:
@@ -142,10 +151,15 @@ class Fixture:
         root = Path(budget["directory"])
         if _directory_identity(root) != budget["identity"]:
             raise ValueError("Fixture budget directory changed.")
-        return root, budget["project"]
+        anchor = None
+        if "checkpoint_directory" in budget or "checkpoint_identity" in budget:
+            anchor = Path(budget["checkpoint_directory"])
+            if _directory_identity(anchor) != budget["checkpoint_identity"]:
+                raise ValueError("Fixture checkpoint directory changed.")
+        return root, budget["project"], anchor
 
     def budget_proof(self, pin: str) -> str:
-        root, _ = self.budget_root(pin)
+        root, _, _ = self.budget_root(pin)
         # This rehearsal uses the public CLI and its single documented local ledger.
         file = root / "budget-reservations-v1.sqlite3"
         info = file.lstat()
@@ -156,13 +170,14 @@ class Fixture:
     def reserve_budget(self, ticket: Ticket, pin: str) -> tuple[str, str | None]:
         """Get evidence of a simulated reserve, not authorization to dispatch."""
         try:
-            root, project = self.budget_root(pin)
+            root, project, anchor = self.budget_root(pin)
+            checkpoint_args = () if anchor is None else ("--checkpoint-dir", anchor)
             receipt = _local("budget-reserve", "--state-dir", root, "--project", project,
                              "--task", ticket.task, "--period", "rehearsal", "--attempt", ticket.attempt,
                              "--units", simulation_units(ticket.task), "--task-limit", SIMULATION_BUDGET_LIMIT,
                              "--project-limit", SIMULATION_BUDGET_LIMIT, "--period-limit", SIMULATION_BUDGET_LIMIT, "--input-revision", ticket.revision,
-                             "--claim-state-dir", self.state, expected=(0, 4))
-            if self.budget_root(pin) != (root, project):
+                             "--claim-state-dir", self.state, *checkpoint_args, expected=(0, 4))
+            if self.budget_root(pin) != (root, project, anchor):
                 return "unconfirmed", None
             if (not isinstance(receipt, dict) or receipt.get("accounting") != "simulation_only"
                     or receipt.get("authorization") != "not_evaluated"):
@@ -482,12 +497,13 @@ def _claim_send(fixture: Fixture, ticket: Ticket, pin: str | None) -> str | None
             row = db.execute(f"SELECT source, digest FROM facts WHERE {_TICKET} AND event='budget_reserved'",
                              ticket).fetchone()
             try:
-                root, project = fixture.budget_root(pin)
+                root, project, anchor = fixture.budget_root(pin)
                 limits = (SIMULATION_BUDGET_LIMIT,) * 3
                 request = Reservation(project, ticket.task, "rehearsal", ticket.attempt, simulation_units(ticket.task),
                                       scoped_budgets(project, ticket.task, "rehearsal", limits))
                 binding = ClaimBinding(str(fixture.state), ticket.revision)
-                confirm = proof.enter_context(locked_existing_reservation(str(root), request, binding))
+                confirm = proof.enter_context(locked_existing_reservation(
+                    str(root), request, binding, checkpoint_dir=None if anchor is None else str(anchor)))
             except (OSError, sqlite3.Error, ValueError):
                 return None
         changed = db.execute(f"UPDATE attempts SET state='dispatch_started' WHERE {_TICKET} "
@@ -495,7 +511,7 @@ def _claim_send(fixture: Fixture, ticket: Ticket, pin: str | None) -> str | None
         if pin is not None:
             try:
                 current = _budget_identity_proof(pin, confirm())
-                confirmed = fixture.budget_root(pin) == (root, project) and row == ("simulated_budget", current)
+                confirmed = fixture.budget_root(pin) == (root, project, anchor) and row == ("simulated_budget", current)
             except (OSError, ValueError):
                 confirmed = False
             if not confirmed:
@@ -546,7 +562,7 @@ def _submit(fixture: Fixture, ticket: Ticket, task: dict, args: argparse.Namespa
 
 def _run(fixture, args):
     if args.command == "init":
-        fixture.initialize(args.budget_dir, args.budget_project)
+        fixture.initialize(args.budget_dir, args.budget_project, args.budget_checkpoint_dir)
         return 0, fixture.report(None, "initialized", "empty_fixture_created", "submit")
     document, pin = fixture.trusted_plan()
     tasks = {item["id"]: item for item in document["tasks"]}
@@ -631,6 +647,8 @@ def main():
     init = commands.add_parser("init", allow_abbrev=False)
     init.add_argument("--budget-dir", type=Path, help="existing shared local simulation ledger directory")
     init.add_argument("--budget-project", help="distinct project label in the simulation ledger")
+    init.add_argument("--budget-checkpoint-dir", type=Path, action="append",
+                      help="explicit independent checkpoint of a protected budget")
     for command in ("submit", "inspect", "complete", "review", "reassign"):
         entry = commands.add_parser(command, allow_abbrev=False)
         entry.add_argument("task", choices=_TASKS)
@@ -639,6 +657,10 @@ def main():
             for flag in _DISPATCH_FLAGS:
                 interruptions.add_argument(flag, action="store_true")
     args = parser.parse_args()
+    if args.command == "init" and args.budget_checkpoint_dir is not None:
+        if len(args.budget_checkpoint_dir) != 1 or args.budget_dir is None:
+            parser.error("--budget-checkpoint-dir requires one value and --budget-dir")
+        args.budget_checkpoint_dir = args.budget_checkpoint_dir[0]
     directory = args.directory.resolve(strict=False)
     fixture = Fixture(directory)
     try:
