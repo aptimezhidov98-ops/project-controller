@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from typing import Generic, TypeVar
 from uuid import UUID, uuid4
 
 from .local_file import validate_local_path
+from .windows_probe_pin import lock_directory_path
 
 _BODY_LIMIT = 16 * 1024
 _PAGE_LIMIT = 50
@@ -233,12 +235,77 @@ def bind_local_directory(value: str) -> DirectoryBinding:
     return DirectoryBinding(str(path), device, inode)
 
 
-def _file_identity(path: Path) -> tuple[int, int]:
-    info = path.lstat()
+def _regular_identity(info: os.stat_result) -> tuple[int, int]:
     if not stat.S_ISREG(info.st_mode) or _is_redirected(info) or info.st_nlink != 1 or not info.st_ino:
         raise WorkspaceError("Небезопасный файл локального хранилища.")
     _private(info)
     return info.st_dev, info.st_ino
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    return _regular_identity(path.lstat())
+
+
+def _optional_file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        return _file_identity(path)
+    except FileNotFoundError:
+        return None
+
+
+def _directory_stamp(info: os.stat_result) -> tuple[int, int]:
+    _private(info)
+    if not stat.S_ISDIR(info.st_mode) or _is_redirected(info) or not info.st_ino:
+        raise WorkspaceError("Не удалось подтвердить папку хранилища.")
+    return info.st_dev, info.st_ino
+
+
+def _confirm_directory(path: Path, expected: tuple[int, int]) -> None:
+    if _directory_stamp(_directory_info(path)) != expected:
+        raise WorkspaceError("Папка хранилища заменена.")
+
+
+@contextmanager
+def _initialization_parent(directory: Path, stamp: tuple[int, int]) -> Iterator[int | None]:
+    """Pin the selected same-parent directory for the new-file transition only."""
+    if os.name == "nt":
+        with lock_directory_path(directory):
+            _confirm_directory(directory, stamp)
+            yield None
+        return
+    if sys.platform != "linux" or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise WorkspaceError("Безопасное создание нового хранилища на этой платформе недоступно.")
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if _directory_stamp(os.fstat(parent)) != stamp:
+            raise WorkspaceError("Папка хранилища заменена.")
+        _confirm_directory(directory, stamp)
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def _entry_identity(path: Path, parent: int | None) -> tuple[int, int]:
+    return (_file_identity(path) if parent is None
+            else _regular_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)))
+
+
+def _publish_no_replace(temp: Path, final: Path, parent: int | None) -> None:
+    """Consume the private sibling name atomically, never replace an existing final."""
+    if os.name == "nt" and parent is None:
+        os.rename(temp, final)
+        return
+    if sys.platform != "linux" or parent is None:
+        raise WorkspaceError("Безопасная публикация хранилища недоступна.")
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as error:
+        raise WorkspaceError("Системная операция публикации без замены недоступна.") from error
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(parent, os.fsencode(temp.name), parent, os.fsencode(final.name), 1) != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number))
 
 
 def _check_sidecars(path: Path) -> None:
@@ -249,6 +316,66 @@ def _check_sidecars(path: Path) -> None:
             continue
         if suffix != "-journal":
             raise WorkspaceError("Неожиданный режим локального хранилища.")
+
+
+def _require_no_sidecars(path: Path, parent: int | None) -> None:
+    for suffix in ("-journal", "-wal", "-shm"):
+        name = path.with_name(path.name + suffix)
+        try:
+            if parent is None:
+                name.lstat()
+            else:
+                os.stat(name.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise WorkspaceError("Найдена отдельная запись SQLite. Данные не сброшены.")
+
+
+@dataclass(frozen=True)
+class _DatabaseLocation:
+    path: Path
+    identity: tuple[int, int]
+    directory_stamp: tuple[int, int] | None = None
+
+
+def _verify_new_file(location: _DatabaseLocation, parent: int | None) -> None:
+    assert location.directory_stamp is not None
+    _confirm_directory(location.path.parent, location.directory_stamp)
+    if (_file_identity(location.path) != location.identity or _entry_identity(location.path, parent) != location.identity):
+        raise WorkspaceError("Временная запись хранилища заменена.")
+    _require_no_sidecars(location.path, parent)
+
+
+def _cleanup_sibling(location: _DatabaseLocation, parent: int | None) -> None:
+    # Only this invocation's unchanged private file, and never its sidecars.
+    # An absent name is normal after successful publication. An unknown
+    # remainder is deliberately preserved, not repaired or swept later.
+    try:
+        _verify_new_file(location, parent)
+        if parent is None:
+            location.path.unlink()
+        else:
+            os.unlink(location.path.name, dir_fd=parent)
+    except (OSError, WorkspaceError):
+        return
+
+
+@contextmanager
+def _initializing_sibling(directory: Path, stamp: tuple[int, int], parent: int | None) -> Iterator[_DatabaseLocation]:
+    _confirm_directory(directory, stamp)
+    path = directory / (".workspace-" + uuid4().hex + ".sqlite3.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path if parent is None else path.name, flags, 0o600, dir_fd=parent)
+    try:
+        identity = _regular_identity(os.fstat(fd))
+    finally:
+        os.close(fd)
+    location = _DatabaseLocation(path, identity, stamp)
+    try:
+        _verify_new_file(location, parent)
+        yield location
+    finally:
+        _cleanup_sibling(location, parent)
 
 
 def _id(value: str) -> None:
@@ -309,47 +436,73 @@ class WorkspaceStore:
         self.directory = _absolute(str(directory))
         self.path = self.directory / "workspace.sqlite3"
         try:
-            _private(_directory_info(self.directory, create=True))
-            created = self._reserve_file()
-            self._file = _file_identity(self.path)
-            with self._transaction(write=created, initializing=created) as db:
-                if created:
-                    for statement in _SCHEMA.values():
-                        db.execute(statement)
-                    db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
-                    db.execute("PRAGMA user_version = 1")
-                else:
-                    if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
-                        raise WorkspaceError("Повреждено локальное хранилище.")
-                    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
-                        raise WorkspaceError("Нарушена привязка записей.")
+            directory_info = _directory_info(self.directory, create=True)
+            _private(directory_info)
+            existing = _optional_file_identity(self.path)
+            if existing is None:
+                self._file = self._initialize_new(_directory_stamp(directory_info))
+            else:
+                self._file = existing
+                self._validate_database(_DatabaseLocation(self.path, existing))
         except (OSError, sqlite3.Error) as error:
             raise WorkspaceError("Не удалось открыть локальное хранилище.") from error
 
-    def _reserve_file(self) -> bool:
-        _check_sidecars(self.path)
-        try:
-            self.path.lstat()
-        except FileNotFoundError:
-            try:
-                self.path.with_name(self.path.name + "-journal").lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                raise WorkspaceError("Найден журнал без базы данных. Данные не сброшены.")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(self.path, flags, 0o600)
-        except FileExistsError:
-            return False
-        os.close(fd)
-        return True
+    def _validate_database(self, location: _DatabaseLocation) -> None:
+        with self._transaction(location=location) as db:
+            if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
+                raise WorkspaceError("Повреждено локальное хранилище.")
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise WorkspaceError("Нарушена привязка записей.")
 
-    def _verify_storage(self) -> None:
-        _private(_directory_info(self.directory))
-        if _file_identity(self.path) != self._file:
+    def _initialize_sibling(self, location: _DatabaseLocation, parent: int | None) -> None:
+        with self._transaction(write=True, initializing=True, location=location) as db:
+            for statement in _SCHEMA.values():
+                db.execute(statement)
+            db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+            db.execute("PRAGMA user_version = 1")
+        # No final name yet. Check the closed database through the same schema
+        # and integrity checks used for a normal reopen, then close again.
+        _verify_new_file(location, parent)
+        self._validate_database(location)
+        _verify_new_file(location, parent)
+
+    def _publish_sibling(self, location: _DatabaseLocation, parent: int | None) -> tuple[int, int]:
+        _verify_new_file(location, parent)
+        winner = _optional_file_identity(self.path)
+        if winner is not None:
+            return winner
+        _require_no_sidecars(self.path, parent)
+        try:
+            _publish_no_replace(location.path, self.path, parent)
+        except FileExistsError:
+            # A cooperating first opener may have published its checked file.
+            # Do not retry publication; validate the actual winner instead.
+            return _file_identity(self.path)
+        published = _DatabaseLocation(self.path, location.identity, location.directory_stamp)
+        _verify_new_file(published, parent)
+        return published.identity
+
+    def _initialize_new(self, stamp: tuple[int, int]) -> tuple[int, int]:
+        with _initialization_parent(self.directory, stamp) as parent:
+            existing = _optional_file_identity(self.path)
+            if existing is None:
+                _require_no_sidecars(self.path, parent)
+                with _initializing_sibling(self.directory, stamp, parent) as location:
+                    self._initialize_sibling(location, parent)
+                    existing = self._publish_sibling(location, parent)
+            final = _DatabaseLocation(self.path, existing, stamp)
+            self._validate_database(final)
+            self._verify_storage(final)
+            return existing
+
+    def _verify_storage(self, location: _DatabaseLocation) -> None:
+        if location.directory_stamp is None:
+            _private(_directory_info(self.directory))
+        else:
+            _confirm_directory(self.directory, location.directory_stamp)
+        if _file_identity(location.path) != location.identity:
             raise WorkspaceError("Файл хранилища заменён.")
-        _check_sidecars(self.path)
+        _check_sidecars(location.path)
 
     @staticmethod
     def _schema(db: sqlite3.Connection) -> None:
@@ -366,12 +519,14 @@ class WorkspaceStore:
             raise WorkspaceError("Неизвестный формат локального хранилища. Данные не сброшены.")
 
     @contextmanager
-    def _transaction(self, *, write: bool = False, initializing: bool = False) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, write: bool = False, initializing: bool = False,
+                     location: _DatabaseLocation | None = None) -> Iterator[sqlite3.Connection]:
         db: sqlite3.Connection | None = None
+        location = location if location is not None else _DatabaseLocation(self.path, self._file)
         try:
-            self._verify_storage()
-            db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=0.25, isolation_level=None)
-            self._verify_storage()
+            self._verify_storage(location)
+            db = sqlite3.connect(location.path.as_uri() + "?mode=rw", uri=True, timeout=0.25, isolation_level=None)
+            self._verify_storage(location)
             deadline = monotonic() + 2
             db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
             db.execute("PRAGMA trusted_schema = OFF")

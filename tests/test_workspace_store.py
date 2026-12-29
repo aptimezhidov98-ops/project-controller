@@ -3,16 +3,19 @@
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter, sleep
 from unittest.mock import patch
 from uuid import uuid4
 
 from workspace_sqlite_fixture import fixture_connection, require_explicit_sqlite_close
 
+from project_controller import workspace_store
 from project_controller.workspace_store import (
     WorkspaceError,
     WorkspaceStore,
@@ -201,6 +204,429 @@ class WorkspaceStoreTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual({m.body for m in self.store.messages(project.id, cid).items}, {"first", "0", "1"})
+
+    def test_interrupted_first_schema_commit_leaves_final_absent_and_reopen_works(self):
+        directory = self.root / "interrupted first open"
+        final = directory / "workspace.sqlite3"
+        self.assertFalse(directory.exists())
+        # Run the real initializer in a separate interpreter. Terminating the
+        # process before SQLite commits avoids every ordinary finally/rollback
+        # path; the connection sees the newly initialized, still-private schema.
+        worker = """
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+from project_controller.workspace_store import WorkspaceStore
+
+connect = sqlite3.connect
+
+class InterruptedCommit(sqlite3.Connection):
+    def commit(self):
+        objects = self.execute("SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").fetchone()[0]
+        print(json.dumps({
+            "schema_objects": objects,
+            "user_version": self.execute("PRAGMA user_version").fetchone()[0],
+            "application_id": self.execute("PRAGMA application_id").fetchone()[0],
+            "in_transaction": self.in_transaction,
+        }), flush=True)
+        os._exit(73)
+
+def interrupted_connect(*args, **kwargs):
+    return connect(*args, **kwargs, factory=InterruptedCommit)
+
+sqlite3.connect = interrupted_connect
+WorkspaceStore(Path(sys.argv[1]))
+raise SystemExit(90)
+"""
+        process = subprocess.run([sys.executable, "-B", "-c", worker, str(directory)],
+                                 cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                                 timeout=20, check=False)
+        self.assertEqual((process.returncode, process.stderr), (73, b""))
+        transaction = json.loads(process.stdout)
+        self.assertEqual(transaction, {"schema_objects": 5, "user_version": 1,
+                                       "application_id": 0x50435731, "in_transaction": True})
+        facts = {"interruption": transaction, "process_exit": process.returncode,
+                 "final_existed": final.exists(), "final_bytes": final.stat().st_size if final.exists() else None,
+                 "final_journal_existed": final.with_name(final.name + "-journal").exists()}
+        remnants = {path: (path.stat(), path.read_bytes()) for path in directory.iterdir()}
+        reopened = None
+        try:
+            reopened = WorkspaceStore(directory)
+        except WorkspaceError as error:
+            facts["reopen_error"] = _worker_error(error)
+        facts["reopened"] = reopened is not None
+        # Do not repair or delete an unknown database: the final name should
+        # never have been published before the first successful schema commit.
+        self.assertEqual((facts["final_existed"], facts["reopened"]), (False, True),
+                         json.dumps(facts, sort_keys=True))
+        self.assertIsNotNone(reopened)
+        self.assertTrue(remnants)
+        for path, (stamp, content) in remnants.items():
+            current = path.stat()
+            self.assertEqual((current.st_dev, current.st_ino), (stamp.st_dev, stamp.st_ino))
+            self.assertEqual(path.read_bytes(), content)
+        self.assertEqual(reopened.projects().items, ())
+        project = reopened.add_project(str(self.first))
+        cid = uid()
+        message = reopened.save_draft(project.id, cid, uid(), "after interruption", new_conversation=True)
+        self.assertEqual(WorkspaceStore(directory).messages(project.id, cid).items, (message,))
+
+    def test_first_initialization_write_commit_and_lost_commit_failures_do_not_publish(self):
+        original = sqlite3.connect
+
+        class FailedDDL(sqlite3.Connection):
+            def execute(self, statement, *args, **kwargs):
+                if statement.startswith("CREATE TABLE projects"):
+                    raise sqlite3.OperationalError("fixture schema write failed")
+                return super().execute(statement, *args, **kwargs)
+
+        class FailedCommit(sqlite3.Connection):
+            def commit(self):
+                raise sqlite3.OperationalError("fixture initial commit failed")
+
+        class LostCommit(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                raise sqlite3.OperationalError("fixture initial commit acknowledgement lost")
+
+        for factory in (FailedDDL, FailedCommit, LostCommit):
+            with self.subTest(failure=factory.__name__):
+                directory = self.root / factory.__name__
+                final = directory / "workspace.sqlite3"
+
+                def connect(*args, _factory=factory, **kwargs):
+                    return original(*args, **kwargs, factory=_factory)
+
+                with (patch("project_controller.workspace_store.sqlite3.connect", side_effect=connect),
+                      self.assertRaises(WorkspaceError)):
+                    WorkspaceStore(directory)
+                self.assertFalse(final.exists(), "Initial schema was not confirmed for publication")
+                self.assertEqual(WorkspaceStore(directory).projects().items, ())
+
+    def test_first_open_preserves_all_existing_orphan_sidecars(self):
+        for suffix in ("-journal", "-wal", "-shm"):
+            with self.subTest(suffix=suffix):
+                directory = self.root / ("orphan" + suffix)
+                directory.mkdir(mode=0o700)
+                final = directory / "workspace.sqlite3"
+                sidecar = final.with_name(final.name + suffix)
+                sidecar.write_bytes(b"existing recovery bytes")
+                os.chmod(sidecar, 0o600)
+                before = sidecar.stat()
+                with self.assertRaises(WorkspaceError):
+                    WorkspaceStore(directory)
+                self.assertFalse(final.exists())
+                self.assertEqual(sidecar.read_bytes(), b"existing recovery bytes")
+                after = sidecar.stat()
+                self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
+                self.assertEqual(set(directory.iterdir()), {sidecar})
+
+    def test_abrupt_process_before_and_after_atomic_publication(self):
+        worker = """
+import json
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+from project_controller import workspace_store
+
+stage = sys.argv[2]
+publish = workspace_store._publish_no_replace
+
+def interrupted(temp, final, parent):
+    with closing(sqlite3.connect(temp.as_uri() + "?mode=ro", uri=True)) as db:
+        facts = {
+            "committed_version": db.execute("PRAGMA user_version").fetchone()[0],
+            "application_id": db.execute("PRAGMA application_id").fetchone()[0],
+            "quick_check": db.execute("PRAGMA quick_check(1)").fetchone()[0],
+            "schema_objects": db.execute("SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").fetchone()[0],
+        }
+    info = temp.stat()
+    facts.update(final_absent_before=not final.exists(), temp_links=info.st_nlink)
+    if stage == "after":
+        publish(temp, final, parent)
+        moved = final.stat()
+        facts.update(temp_absent_after=not temp.exists(), final_links=moved.st_nlink,
+                     same_file=(moved.st_dev, moved.st_ino) == (info.st_dev, info.st_ino))
+    print(json.dumps(facts), flush=True)
+    os._exit(74 if stage == "before" else 75)
+
+workspace_store._publish_no_replace = interrupted
+workspace_store.WorkspaceStore(Path(sys.argv[1]))
+raise SystemExit(90)
+"""
+        for stage, exit_code in (("before", 74), ("after", 75)):
+            with self.subTest(stage=stage):
+                directory = self.root / ("publish-" + stage)
+                final = directory / "workspace.sqlite3"
+                process = subprocess.run([sys.executable, "-B", "-c", worker, str(directory), stage],
+                                         cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                                         timeout=20, check=False)
+                self.assertEqual((process.returncode, process.stderr), (exit_code, b""))
+                expected = {"committed_version": 1, "application_id": 0x50435731, "quick_check": "ok",
+                            "schema_objects": 5, "final_absent_before": True, "temp_links": 1}
+                if stage == "after":
+                    expected.update(temp_absent_after=True, final_links=1, same_file=True)
+                self.assertEqual(json.loads(process.stdout), expected)
+                self.assertEqual(final.exists(), stage == "after")
+                remaining = list(directory.iterdir())
+                self.assertEqual(len(remaining), 1)
+                retained = remaining[0]
+                stamp, content = retained.stat(), retained.read_bytes()
+                reopened = WorkspaceStore(directory)
+                self.assertEqual(reopened.projects().items, ())
+                # A before-publication orphan is not silently promoted, removed,
+                # or rewritten. After publication the exact final opens normally.
+                actual = retained.stat()
+                self.assertEqual((actual.st_dev, actual.st_ino), (stamp.st_dev, stamp.st_ino))
+                self.assertEqual(retained.read_bytes(), content)
+                self.assertEqual(final.stat().st_nlink, 1)
+                self.assertEqual(retained == final, stage == "after")
+                self.assertEqual(len(list(directory.iterdir())), 2 if stage == "before" else 1)
+
+    def test_two_independent_first_openers_publish_one_unchanged_database(self):
+        worker = """
+import json
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+
+from project_controller import workspace_store
+
+ready, go = Path(sys.argv[2]), Path(sys.argv[3])
+publish = workspace_store._publish_no_replace
+
+def collide(temp, final, parent):
+    if final.exists():
+        raise AssertionError("fixture did not reach missing destination")
+    ready.write_bytes(b"ready")
+    deadline = monotonic() + 15
+    while not go.exists():
+        if monotonic() >= deadline:
+            raise TimeoutError("fixture synchronization")
+        sleep(0.01)
+    try:
+        publish(temp, final, parent)
+    finally:
+        # Keep either process from opening the winner until both actual
+        # no-clobber calls returned (including the expected EEXIST).
+        ready.with_suffix(".done").write_bytes(b"done")
+        while not all((ready.parent / name).exists() for name in ("ready-a.done", "ready-b.done")):
+            if monotonic() >= deadline:
+                raise TimeoutError("fixture completion synchronization")
+            sleep(0.01)
+
+workspace_store._publish_no_replace = collide
+store = workspace_store.WorkspaceStore(Path(sys.argv[1]))
+info = store.path.stat()
+print(json.dumps({"device": info.st_dev, "inode": info.st_ino, "links": info.st_nlink,
+                  "projects": len(store.projects().items)}))
+"""
+        directory, sync = self.root / "competing first open", self.root / "publish synchronization"
+        sync.mkdir()
+        go = sync / "go"
+        ready = [sync / "ready-a", sync / "ready-b"]
+        processes = []
+        reports = []
+        try:
+            for marker in ready:
+                processes.append(subprocess.Popen(
+                    [sys.executable, "-B", "-c", worker, str(directory), str(marker), str(go)],
+                    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            deadline = monotonic() + 12
+            while not all(marker.exists() for marker in ready) and monotonic() < deadline:
+                if any(process.poll() is not None for process in processes):
+                    break
+                sleep(0.01)
+            self.assertTrue(all(marker.exists() for marker in ready), "Both independent publishers must reach the boundary")
+            self.assertFalse((directory / "workspace.sqlite3").exists())
+            go.touch()
+            for process in processes:
+                out, err = process.communicate(timeout=20)
+                self.assertEqual((process.returncode, err), (0, b""))
+                reports.append(json.loads(out))
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=10)
+        store = WorkspaceStore(directory)
+        info = store.path.stat()
+        self.assertEqual(reports, [{"device": info.st_dev, "inode": info.st_ino, "links": 1, "projects": 0}]*2)
+        self.assertEqual(set(directory.iterdir()), {store.path})
+        created = store.add_project(str(self.first))
+        self.assertEqual(WorkspaceStore(directory).projects().items, (created,))
+
+    def test_competing_unknown_database_wins_name_but_is_never_reinitialized(self):
+        directory = self.root / "unknown competing final"
+        final = directory / "workspace.sqlite3"
+        publish = workspace_store._publish_no_replace
+
+        def unknown_winner(temp, destination, parent):
+            with destination.open("xb") as file:
+                file.write(b"existing different database")
+            os.chmod(destination, 0o600)
+            return publish(temp, destination, parent)
+
+        with (patch.object(workspace_store, "_publish_no_replace", side_effect=unknown_winner) as attempt,
+              self.assertRaises(WorkspaceError)):
+            WorkspaceStore(directory)
+        attempt.assert_called_once()
+        stamp = final.stat()
+        self.assertEqual(final.read_bytes(), b"existing different database")
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(directory)
+        current = final.stat()
+        self.assertEqual((current.st_dev, current.st_ino), (stamp.st_dev, stamp.st_ino))
+        self.assertEqual(final.read_bytes(), b"existing different database")
+        self.assertEqual(set(directory.iterdir()), {final})
+
+    def test_uncertain_publication_error_never_retries_or_removes_final(self):
+        publish = workspace_store._publish_no_replace
+        for after in (False, True):
+            with self.subTest(after=after):
+                directory = self.root / f"rename-error-{after}"
+                final = directory / "workspace.sqlite3"
+
+                def uncertain(temp, destination, parent, _after=after):
+                    if _after:
+                        publish(temp, destination, parent)
+                    raise OSError("fixture uncertain publication")
+
+                with (patch.object(workspace_store, "_publish_no_replace", side_effect=uncertain) as attempt,
+                      self.assertRaises(WorkspaceError)):
+                    WorkspaceStore(directory)
+                attempt.assert_called_once()
+                self.assertEqual(final.exists(), after)
+                stamp = final.stat() if after else None
+                reopened = WorkspaceStore(directory)
+                self.assertEqual(reopened.projects().items, ())
+                if stamp is not None:
+                    self.assertEqual((reopened.path.stat().st_dev, reopened.path.stat().st_ino), (stamp.st_dev, stamp.st_ino))
+                self.assertEqual(set(directory.iterdir()), {final})
+
+    def test_unavailable_atomic_primitive_never_falls_back_or_blocks_existing_open(self):
+        directory = self.root / "unsupported publication"
+        final = directory / "workspace.sqlite3"
+        unavailable = (patch.object(workspace_store.os, "rename", side_effect=OSError("fixture unsupported rename"))
+                       if os.name == "nt" else patch.object(workspace_store.ctypes, "CDLL", return_value=object()))
+        with unavailable:
+            with self.assertRaises(WorkspaceError):
+                WorkspaceStore(directory)
+            self.assertFalse(final.exists())
+            self.assertEqual(WorkspaceStore(self.data).projects().items, ())
+        self.assertEqual(WorkspaceStore(directory).projects().items, ())
+
+    def test_new_database_is_reopened_checked_and_not_published_if_unconfirmed(self):
+        connect = sqlite3.connect
+
+        class WrongSchema(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                self.execute("PRAGMA user_version = 9")
+
+        class WrongForeignKey(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                self.execute("PRAGMA foreign_keys = OFF")
+                self.execute("INSERT INTO conversations(id, project_id, title, created_at) VALUES(?, ?, ?, ?)",
+                             (uid(), uid(), "fixture", "2026-01-01T00:00:00+00:00"))
+
+        class FailedQuickCheck(sqlite3.Connection):
+            def execute(self, statement, *args, **kwargs):
+                if statement == "PRAGMA quick_check(1)":
+                    return super().execute("SELECT 'fixture integrity failure'")
+                return super().execute(statement, *args, **kwargs)
+
+        for factory in (WrongSchema, WrongForeignKey, FailedQuickCheck):
+            with self.subTest(validation=factory.__name__):
+                directory = self.root / factory.__name__
+                final = directory / "workspace.sqlite3"
+
+                def open_db(*args, _factory=factory, **kwargs):
+                    return connect(*args, **kwargs, factory=_factory)
+
+                with (patch("project_controller.workspace_store.sqlite3.connect", side_effect=open_db),
+                      self.assertRaises(WorkspaceError)):
+                    WorkspaceStore(directory)
+                self.assertFalse(final.exists())
+                self.assertEqual(WorkspaceStore(directory).projects().items, ())
+
+    def test_replaced_sibling_is_never_published_or_deleted(self):
+        directory = self.root / "changed sibling"
+        final = directory / "workspace.sqlite3"
+        moved = self.root / "retained-owned.sqlite3"
+        initialize = WorkspaceStore._initialize_sibling
+        replacement = []
+
+        def replaced(instance, location, parent):
+            initialize(instance, location, parent)
+            location.path.rename(moved)
+            location.path.write_bytes(b"another file")
+            os.chmod(location.path, 0o600)
+            replacement.append(location.path)
+
+        with (patch.object(WorkspaceStore, "_initialize_sibling", replaced),
+              self.assertRaises(WorkspaceError)):
+            WorkspaceStore(directory)
+        self.assertFalse(final.exists())
+        self.assertTrue(moved.is_file())
+        self.assertEqual(len(replacement), 1)
+        self.assertEqual(replacement[0].read_bytes(), b"another file")
+        WorkspaceStore(directory)
+        self.assertEqual(replacement[0].read_bytes(), b"another file")
+
+    def test_changed_parent_cannot_publish_or_remove_other_file(self):
+        directory = self.root / "changed parent"
+        moved = self.root / "retained directory"
+        initialize = WorkspaceStore._initialize_sibling
+        replacement = []
+
+        def replaced(instance, location, parent):
+            initialize(instance, location, parent)
+            # Windows directory pinning may refuse the rename itself.
+            directory.rename(moved)
+            directory.mkdir(mode=0o700)
+            location.path.write_bytes(b"not the owned sibling")
+            os.chmod(location.path, 0o600)
+            replacement.append(location.path)
+
+        with (patch.object(WorkspaceStore, "_initialize_sibling", replaced),
+              self.assertRaises(WorkspaceError)):
+            WorkspaceStore(directory)
+        self.assertFalse((directory / "workspace.sqlite3").exists())
+        self.assertFalse((moved / "workspace.sqlite3").exists())
+        if replacement:
+            self.assertEqual(replacement[0].read_bytes(), b"not the owned sibling")
+            self.assertTrue(moved.joinpath(replacement[0].name).is_file())
+        else:
+            self.assertEqual(os.name, "nt")
+            self.assertFalse(moved.exists())
+
+    def test_orphan_final_journal_appearing_before_publication_is_preserved(self):
+        directory = self.root / "late orphan"
+        final = directory / "workspace.sqlite3"
+        journal = final.with_name(final.name + "-journal")
+        initialize = WorkspaceStore._initialize_sibling
+
+        def late_journal(instance, location, parent):
+            initialize(instance, location, parent)
+            journal.write_bytes(b"unknown recovery data")
+            os.chmod(journal, 0o600)
+
+        with (patch.object(WorkspaceStore, "_initialize_sibling", late_journal),
+              self.assertRaises(WorkspaceError)):
+            WorkspaceStore(directory)
+        self.assertFalse(final.exists())
+        self.assertEqual(journal.read_bytes(), b"unknown recovery data")
+        with self.assertRaises(WorkspaceError):
+            WorkspaceStore(directory)
+        self.assertEqual(journal.read_bytes(), b"unknown recovery data")
 
     def test_incompatible_schema_and_corrupt_file_are_never_reinitialized(self):
         with fixture_connection(self.store.path) as db:
