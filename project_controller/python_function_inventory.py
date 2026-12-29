@@ -146,6 +146,16 @@ def _source_definitions(data: bytes, *, max_tokens: int, with_locations: bool) -
     return result, result.issue
 
 
+def tree_definition_locations(tree: ast.Module) -> tuple[dict[str, DefinitionLocation], str | None]:
+    """Use the same bounded definition visitor on an already parsed tree."""
+    result = _Definitions(with_body=False, with_locations=True)
+    try:
+        result.visit(tree)
+    except (RecursionError, MemoryError):
+        return {}, "source_too_complex"
+    return result.locations, result.issue
+
+
 def definition_locations(data: bytes, *, max_tokens: int) -> tuple[dict[str, DefinitionLocation], str | None]:
     """Locate unambiguous Python functions using the existing bounded visitor."""
     result, issue = _source_definitions(data, max_tokens=max_tokens, with_locations=True)

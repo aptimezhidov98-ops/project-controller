@@ -20,12 +20,14 @@ from .project_plan_view import (
     PlanViewError,
     load_plan,
     project_root_access,
+    read_bound_file,
     read_bound_plan,
     read_observed_plan,
     require_project_available,
     selected_project_path,
 )
 from .source_paths import permitted_manifest_path
+from .task_plan import MAX_BYTES
 from .workspace_store import (
     DirectoryBinding,
     DirectoryRef,
@@ -165,7 +167,7 @@ _T = TypeVar("_T", bound=_PublishedObservation)
 
 
 def publish_plan_bytes(project: DirectoryRef, path: str, data: bytes, *,
-                       current: Callable[[], None], reopen: Callable[[], _T]) -> _T:
+                       current: Callable[[], None], reopen: Callable[[], _T], max_bytes: int = MAX_BYTES) -> _T:
     """Publish exactly one new plan; callers provide their own fresh source verification."""
     name = _name(project, path)
     digest = hashlib.sha256(data).hexdigest()
@@ -177,7 +179,9 @@ def publish_plan_bytes(project: DirectoryRef, path: str, data: bytes, *,
             _ensure_absent(target, parent)
             with _temporary(project, parent, data) as (temp, identity):
                 current()
-                staged = read_bound_plan(project, str(Path(project.path) / Path(temp).name))
+                staged_path = str(Path(project.path) / Path(temp).name)
+                staged = (read_bound_plan(project, staged_path) if max_bytes == MAX_BYTES
+                          else read_bound_file(project, staged_path, max_bytes))
                 if staged.digest != digest or (staged.stamp.device, staged.stamp.inode) != identity:
                     raise PlanViewError("Временная запись не подтверждена.")
                 publication_possible = True

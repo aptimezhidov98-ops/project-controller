@@ -297,3 +297,5 @@ CLI вернул код `0`, `summary: passed` и [Tests №50483901301, поп�
 ## Передача следующей задачи
 
 В конце этапа зафиксировать результат, ссылку на PR, проверенный SHA, состояние CI, открытые риски и один следующий сценарий. При возобновлении сверить GitHub и прочитать только затронутые файлы. Состояние очереди вспомогательных ревью ведётся отдельно от релизов продукта. Правила разработки и разрешений — в [AGENTS.md](AGENTS.md).
+
+- Offline dependency-map v1: explicit pinned, immutable per-project Python lexical index and full local report; incremental reuse of identical path/object/profile metadata, current graph re-resolution, reverse/forward and candidate review scope, static test references, pinned suggested semantic records and stale tracking. Local advisory evidence only. Runtime instrumentation, real AI review and graphical integration remain separate future work; no claimed complete semantic coverage, provider/token savings or native Windows acceptance.
