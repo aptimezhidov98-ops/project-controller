@@ -3,7 +3,8 @@
 import os
 import sqlite3
 import stat
-from contextlib import closing, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -177,11 +178,11 @@ def _read_balance(db: sqlite3.Connection, budget: Budget) -> tuple[int, int] | N
     return initial, left
 
 
-def read_budget_rows(directory: str, budgets: tuple[Budget, Budget, Budget]) -> dict[Scope, tuple[int, int] | None]:
-    """Observe three existing balances at one instant; do not initialize, migrate or reserve."""
-    path = _ledger_path(directory)
+@contextmanager
+def _read_only_ledger(path: Path) -> Iterator[tuple[sqlite3.Connection, int, os.stat_result]]:
     with path.open("rb") as stream:
         header = stream.read(20)
+        info = os.fstat(stream.fileno())
     # Reject WAL before attaching SQLite, so even an archived WAL database
     # without sidecars cannot cause the reader to create shared-memory files.
     if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
@@ -191,8 +192,18 @@ def read_budget_rows(directory: str, budgets: tuple[Budget, Budget, Budget]) -> 
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete" or _schema_version(db) == 0:
+        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
             raise ValueError("Uninitialized or unsupported budget ledger.")
+        version = _schema_version(db)
+        if version == 0:
+            raise ValueError("Uninitialized or unsupported budget ledger.")
+        yield db, version, info
+
+
+def read_budget_rows(directory: str, budgets: tuple[Budget, Budget, Budget]) -> dict[Scope, tuple[int, int] | None]:
+    """Observe three existing balances at one instant; do not initialize, migrate or reserve."""
+    path = _ledger_path(directory)
+    with _read_only_ledger(path) as (db, _, _):
         return {budget.kind: _read_balance(db, budget) for budget in budgets}
 
 
@@ -350,6 +361,55 @@ def _apply_request(db: sqlite3.Connection, request: Reservation, binding: ClaimB
     if returning and previous is not None and saved is not None:
         return _return_credit(db, request, previous[1], returned=bool(saved[3]))
     return _new_or_replayed(db, request, replay=previous is not None, exact=exact, worktree=worktree)
+
+
+def _confirm_existing(db: sqlite3.Connection, request: Reservation, binding: ClaimBinding,
+                      observed: ClaimObservation, version: int) -> None:
+    if version < 2:
+        raise ValueError("Existing claim-bound reservation required.")
+    previous = _previous(db, request)
+    saved = _saved_binding(db, request, version)
+    if previous is None or saved is None or _replay_conflict(request, previous, saved, True, False) is not None:
+        raise ValueError("Existing exact unreturned reservation required.")
+    if _saved_worktree(db, request, version) != _worktree_values(observed.worktree):
+        raise ValueError("Existing reservation worktree does not match.")
+    failure, _ = _verify_binding(db, request, binding, observed, saved, returning=False)
+    if failure is not None:
+        raise ValueError("Existing reservation claim does not match.")
+    balances = _balances(db, request, True)
+    if balances is None or any(balances[budget.kind] > budget.initial - request.units for budget in request.budgets):
+        raise ValueError("Existing reservation is not covered by observed balances.")
+
+
+@contextmanager
+def locked_existing_reservation(directory: str, request: Reservation, binding: ClaimBinding
+                                ) -> Iterator[Callable[[], os.stat_result]]:
+    """Hold claim and read-only ledger snapshot through a local consumer's commit.
+
+    The consumer calls the yielded physical-identity check immediately before
+    committing. This is not a new reservation or a proof of global budget history.
+    """
+    path = _ledger_path(directory)
+    directory_info = path.parent.stat()
+    file_info = path.lstat()
+    if not directory_info.st_ino or not file_info.st_ino:
+        raise ValueError("Budget ledger identity is unavailable.")
+    with (locked_private_claim(binding.directory, request.task, binding.revision, request.attempt,
+                               timeout=_LEDGER_BUSY_TIMEOUT, worktree=binding.worktree) as observed,
+          _read_only_ledger(path) as (db, version, opened)):
+        if not os.path.samestat(file_info, opened):
+            raise ValueError("Budget ledger changed while opening.")
+        _confirm_existing(db, request, binding, observed, version)
+
+        def confirm() -> os.stat_result:
+            observed.ensure_current(binding.directory, binding.worktree)
+            if (_ledger_path(directory) != path or not os.path.samestat(directory_info, path.parent.stat())
+                    or not os.path.samestat(file_info, path.lstat())):
+                raise ValueError("Budget ledger identity changed.")
+            return file_info
+
+        confirm()
+        yield confirm
 
 
 def reserve_locally(directory: str, request: Reservation, *, binding: ClaimBinding | None = None,
