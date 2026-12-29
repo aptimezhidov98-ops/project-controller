@@ -611,7 +611,7 @@ class WorkspaceViewTests(unittest.TestCase):
         view.sections.grid.assert_called()
         routes = [c.kwargs["text"] for c in view.project_tree.insert.call_args_list
                   if c.args[0] == first_id]
-        self.assertEqual(routes, ["Рабочая область", "Чат с ИИ · не подключён", "Заметки и поручения",
+        self.assertEqual(routes, ["Рабочая область", "Чат · локальные черновики", "Заметки и поручения",
                                   "План задач", "Проверка и приёмка", "Лимиты (оценка)"])
         self.assertIn(str(self.first), view.location.get())
         self.assertIn("доступна", view.location.get())
@@ -730,7 +730,8 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIn("Сохранено локально", view.status.get())
         labels = [c.kwargs for c in self.widgets.Label.call_args_list if c.args and c.args[0] is view.context_header]
         self.assertTrue(any(label.get("textvariable") is view.status for label in labels))
-        view.chat_composer.configure.assert_called_with(state="disabled")
+        self.assertIs(view.pages["chat"], view.pages["notes"])
+        view.composer.configure.assert_called_with(state="normal")
         self.assertEqual(len(self.store.conversations(view.project.id).items), 1)
         self.make_task_files()
         view.open_section("plan")
@@ -753,6 +754,212 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIsNotNone(view.resources.result_card)
         view.resources.conditions_card.grid.assert_called_with(row=0, column=0, sticky="ew", padx=4, pady=4)
         view.resources.result_card.grid.assert_called_with(row=1, column=0, sticky="nsew", padx=4, pady=4)
+
+    def test_chat_and_notes_share_one_v1_history_across_projects_conversations_and_restart(self):
+        view = self.view
+        self.add(self.first)
+        project = view.project
+        view.open_section("chat")
+        self.assertIs(view.pages["chat"], view.pages["notes"])
+        view.groups.grid.assert_called()
+        view.new_conversation()
+        self.assertEqual(view.section, "chat")
+        first = view.conversation_id
+        body = "  Локальное поручение\nстрока 2 \n"
+        view.composer.content = body
+        view.save()
+        self.drain()
+        saved = self.store.messages(project.id, first).items
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].body, body)
+        view.open_section("notes")
+        self.assertIn(body, view.history.content)
+        view.open_section("chat")
+        view.new_conversation()
+        second = view.conversation_id
+        view.composer.content = "Другая беседа"
+        view.save()
+        self.drain()
+        view.project_tree.selection_set("note:" + first)
+        view.project_selected()
+        self.drain()
+        self.assertEqual(view.section, "chat")
+        self.assertIn(body, view.history.content)
+        self.assertNotIn("Другая беседа", view.history.content)
+        self.add(self.second)
+        other = view.project
+        view.open_section("chat")
+        view.new_conversation()
+        view.composer.content = "Другой проект"
+        view.save()
+        self.drain()
+        with fixture_connection(self.store.path) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 3)
+        restarted, _, _ = self.build()
+        self.drain()
+        restarted.project_tree.selection_set(project.id)
+        restarted.project_selected()
+        self.drain()
+        restarted.open_section("chat")
+        restarted.project_tree.selection_set("note:" + first)
+        restarted.project_selected()
+        self.drain()
+        self.assertEqual(restarted.section, "chat")
+        self.assertEqual(self.store.messages(project.id, first).items, saved)
+        self.assertEqual(self.store.messages(project.id, second).items[0].body, "Другая беседа")
+        self.assertNotIn("Другой проект", restarted.history.content)
+        self.assertEqual(len(self.store.conversations(other.id).items), 1)
+        self.assertIn("не подключён", restarted.chat_message.get())
+        self.assertNotIn("Ответ ИИ", restarted.history.content)
+
+    def _chat_with_draft(self):
+        self.add(self.first)
+        view = self.view
+        view.open_section("chat")
+        view.new_conversation()
+        view.composer.content = "Проверить локальный план — это текст, не команда"
+        return view
+
+    def test_chat_local_plan_action_uses_same_panel_exact_snapshot_and_no_implicit_save(self):
+        view = self._chat_with_draft()
+        files = self.make_task_files()
+        path = Path(files["plan"])
+        source = path.read_bytes()
+        database = self.store.path.read_bytes()
+        with (patch.object(view.store, "save_draft", side_effect=AssertionError("unexpected write")),
+              patch("subprocess.Popen", side_effect=AssertionError("unexpected execution")),
+              patch("socket.create_connection", side_effect=AssertionError("unexpected network"))):
+            operation = next(c.kwargs["command"] for c in self.widgets.Button.call_args_list
+                             if c.kwargs.get("text") == "Открыть/сверить локальный план…")
+            operation()
+            self.drain()
+        plan = view.tasks.observation
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.digest, hashlib.sha256(source).hexdigest())
+        status = view.chat_plan_status.get()
+        self.assertIn(plan.digest, status)
+        self.assertIn(view._time(plan.observed_at), status)
+        self.assertIn("Задач: 2", status)
+        task = next(item for item in plan.tasks if item.id == view.tasks.task_id)
+        self.assertIn(task.id, status)
+        self.assertIn(task.reason, status)
+        self.assertIn(task.explanation, status)
+        self.assertIn("не разреш", status.lower())
+        self.assertEqual(view.section, "chat")
+        self.assertEqual(path.read_bytes(), source)
+        self.assertEqual(self.store.path.read_bytes(), database)
+        self.assertIn("это текст, не команда", view.composer.content)
+        self.assertNotIn(plan.digest, view.history.content)
+        self.assertEqual(self.store.conversations(view.project.id).items, ())
+        self.task_file.assert_called_once_with("plan", str(self.first))
+        # Explicit reread, not an automatic observer or reuse of the old digest.
+        changed = json.loads(source)
+        changed["tasks"][0]["goal"] = "Новая цель"
+        path.write_text(json.dumps(changed), encoding="utf-8")
+        old_digest = plan.digest
+        view.observe_chat_plan()
+        self.drain()
+        self.assertNotEqual(view.tasks.observation.digest, old_digest)
+        self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), view.chat_plan_status.get())
+        self.assertNotIn(old_digest, view.chat_plan_status.get())
+        self.task_file.assert_called_once_with("plan", str(self.first))
+
+    def test_chat_plan_cancel_missing_invalid_unreadable_is_not_an_observation(self):
+        view = self._chat_with_draft()
+        view.observe_chat_plan()
+        self.drain()
+        self.assertIsNone(view.tasks.observation)
+        self.assertIn("не подтвержд", view.chat_plan_status.get().lower())
+        path = Path(self.make_task_files()["plan"])
+        path.unlink()
+        view.observe_chat_plan()
+        self.drain()
+        self.assertIsNone(view.tasks.observation)
+        self.assertIn("RECHECK", view.chat_plan_status.get())
+        path.write_bytes(b"not-json")
+        view.observe_chat_plan()
+        self.drain()
+        self.assertIsNone(view.tasks.observation)
+        self.assertIn("RECHECK", view.chat_plan_status.get())
+        self.assertNotIn("SHA-256:", view.chat_plan_status.get())
+        self.make_task_files()
+        with patch("project_controller.project_task_panel.load_plan", side_effect=PermissionError("private path")):
+            view.observe_chat_plan()
+            self.drain()
+        self.assertIsNone(view.tasks.observation)
+        self.assertIn("RECHECK", view.chat_plan_status.get())
+        self.assertNotIn("private path", view.chat_plan_status.get())
+        self.assertIn("это текст, не команда", view.composer.content)
+        self.assertEqual(self.store.conversations(view.project.id).items, ())
+
+    def test_chat_plan_failed_save_and_stale_callbacks_keep_local_history_and_scope(self):
+        view = self._chat_with_draft()
+        self.make_task_files()
+        with patch.object(view.store, "save_draft", side_effect=WorkspaceError("Сохранение не подтверждено.")):
+            view.save()
+            self.drain()
+        intent = view.pending
+        self.assertIsNotNone(intent)
+        view.observe_chat_plan()
+        self.drain()
+        self.assertEqual(view.pending, intent)
+        self.assertEqual(view.composer.content, intent.body)
+        self.assertIn("Сохранение не подтверждено", view.status.get())
+        digest = view.tasks.observation.digest
+        self.assertIn(digest, view.chat_plan_status.get())
+        view.tasks.tree.selection_set("B")
+        view.tasks.task_selected()
+        self.assertIn("устарел", view.chat_plan_status.get().lower())
+        self.assertNotIn(digest, view.chat_plan_status.get())
+        view.save()
+        self.drain()
+        self.assertEqual(self.store.messages(view.project.id, intent.conversation_id).items[0].id, intent.message_id)
+        view.observe_chat_plan()
+        # Normal UI blocks the switch while busy. Force the stale callback boundary only.
+        other = self.store.add_project(str(self.second))
+        view._project_loaded(SimpleNamespace(project=other, available=True, conversations=self.store.conversations(other.id)))
+        self.drain()
+        self.assertIsNone(view.tasks.observation)
+        self.assertNotIn(digest, view.chat_plan_status.get())
+        self.assertEqual(self.store.conversations(other.id).items, ())
+
+    def test_chat_plan_observation_is_not_replayed_for_another_conversation_or_restart(self):
+        view = self._chat_with_draft()
+        self.make_task_files()
+        view.save()
+        self.drain()
+        first = view.conversation_id
+        view.observe_chat_plan()
+        self.drain()
+        digest = view.tasks.observation.digest
+        self.assertIn(digest, view.chat_plan_status.get())
+        with patch("project_controller.project_task_panel.load_plan", side_effect=AssertionError("automatic read")):
+            view.new_conversation()
+            self.assertNotIn(digest, view.chat_plan_status.get())
+            view.project_tree.selection_set("note:" + first)
+            view.project_selected()
+            self.drain()
+            self.assertEqual(view.conversation_id, first)
+            self.assertNotIn(digest, view.chat_plan_status.get())
+        view.observe_chat_plan()
+        # Force the otherwise disabled conversation transition before completion.
+        view._new_conversation()
+        self.drain()
+        self.assertNotEqual(view.conversation_id, first)
+        self.assertNotIn(digest, view.chat_plan_status.get())
+        restarted, _, _ = self.build()
+        self.drain()
+        restarted.project_tree.selection_set(view.project.id)
+        restarted.project_selected()
+        self.drain()
+        restarted.open_section("chat")
+        restarted.project_tree.selection_set("note:" + first)
+        restarted.project_selected()
+        self.drain()
+        self.assertIsNone(restarted.tasks.observation)
+        self.assertNotIn(digest, restarted.chat_plan_status.get())
+        self.assertIn("это текст, не команда", restarted.history.content)
 
     def test_plan_editor_has_single_form_and_no_tab_switch(self):
         self.add(self.first)
