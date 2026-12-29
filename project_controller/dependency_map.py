@@ -112,7 +112,7 @@ def _counts(value: object, size: int) -> bool:
             and value["total"] == value["filtered"] + value["omitted"] + size)
 
 
-def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> Record:
+def _snapshot_metadata(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> Record:
     value = decode_local_json(observed.data, max_depth=12)
     if (not isinstance(value, dict) or set(value) != _SNAPSHOT_KEYS or type(value["schema_version"]) is not int
             or value["schema_version"] != 1 or value["kind"] != "dependency_index_v1" or value["binding"] != binding.digest
@@ -125,6 +125,11 @@ def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit)
             or canonical(value) != observed.data or repository.tree(value["commit"]) != value["tree"]):
         raise ValueError("Prior snapshot content unconfirmed.")
     _confirm_prior_listing(repository, value)
+    return value
+
+
+def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit) -> Record:
+    value = _snapshot_metadata(observed, binding, repository)
     _confirm_prior_suggestions(value)
     return value
 
@@ -267,7 +272,10 @@ def _report(commit: str, tree: str, prior: Record | None, files: list[Record], c
         # Shared/non-Python or unavailable diff facts cannot justify excluding
         # some known Python regions. Keep candidate review scope separate from
         # the mechanically traversed relevant paths.
-        worklist = {row["path"]: set(row["reasons"]) for row in view["review_worklist"]}
+        # project_view partitions these two lists. Promotion must preserve
+        # reasons already recorded outside the mechanically selected scope.
+        worklist = {row["path"]: set(row["reasons"])
+                    for row in view["review_worklist"] + view["outside_scope_unexamined"]}
         for row in files:
             worklist.setdefault(row["path"], set()).add("candidate_scope_unconfirmed")
         view["review_worklist"] = [{"path": path, "reasons": sorted(reasons)} for path, reasons in sorted(worklist.items())]

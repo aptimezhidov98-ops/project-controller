@@ -1589,3 +1589,49 @@ index explicitly can carry unaffected records; affected, missing or ambiguous
 endpoints become stale, never automatically confirmed. Adding evidence to the
 same commit creates another immutable content version. Runtime traces and
 real-provider review are not implemented by this command.
+
+#### Read recorded links for one symbol (offline)
+
+Use the explicit `dependency-links` command or **Чат · локальные черновики →
+Связи функции…**. Both use the same fixed typed operation `dependency-links-v1`.
+Enter the report file and its exact SHA-256 from the map summary, the exact
+`tree`, the relative Python path and the exact local function name from
+`functions[].name` (for example `wrapper`, `Class.method`, `outer.<locals>.inner`).
+The chat takes the registered project's physical identity and the selected
+report's private parent directory; choosing a file or typing a message never
+executes an arbitrary command. Only the explicit button reads the report.
+
+```text
+python -B -m project_controller dependency-links --repository /absolute/repository --state-dir /absolute/private-index --tree FULL_TREE_SHA --report /absolute/private-index/dependency-report-PIN.json PIN --path pkg/use.py --symbol wrapper
+```
+
+The reader confirms the canonical report name/content, companion index name,
+SHA-256 and size, exact analyzer, local project/directory binding and Git
+commit/tree/listing. It checks recorded metadata and endpoint identities,
+including consistency of issue paths/counts, shared-resource change labels and
+uniqueness of nonstale suggestion endpoints. Contradictory older reports remain
+unconfirmed; an explicitly generated new report can preserve previously omitted
+worklist reasons without rewriting the old artifact. The reader **does not**
+reconstruct the graph, parse/read source blobs, or independently
+prove that every recorded edge is correct or complete. It uses only bounded
+local Git metadata reads, writes no report or history, does not call a model or
+executor, and never authorizes or approves work. An older pinned commit remains
+historical; a matching HEAD is not verification of the dirty working tree or
+runtime. Repeating the operation rechecks the supplied pins; no implicit latest
+report, automatic retry or cache of query results.
+
+Output distinguishes exact incident lexical links (including static test
+references), module-level candidate context, declared suggestions, stale
+file-level context and historical symbol links. A stale suggestion's symbol
+cannot be inferred from its old ID. The result gives definition/edge line
+spans, source and coverage status, per-category totals and displayed counts,
+and explicit omitted rows. The compact JSON is at most 4,096 bytes including
+CRLF, with at most 12 complete rows; the full selected report stays local.
+Code 0 means the narrow recorded observation was available, not a passed
+review; code 4 means incomplete/unconfirmed (including missing/unreadable/
+unparsed slot, outside selected scope, unknown symbol or bounded omissions).
+Only an observed definition in scope with no recorded connections can display
+that narrow zero, which is not proof of no dependencies. Invalid arguments
+return code 2; interruption returns 130. The chat's output stays separate from
+saved text and is discarded on conversation/project changes or restart. Native
+Windows manual acceptance remains separate.
