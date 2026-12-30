@@ -1,7 +1,7 @@
 """Resolve metadata against one complete observed module inventory, lexical only."""
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .context_imports import _module
 from .dependency_metadata import (
@@ -66,53 +66,68 @@ def _candidate(source: Record, target: Record, location: list[int]) -> Record:
             "evidence": "unconfirmed_lexical_candidate"}
 
 
+@dataclass
+class _Emissions:
+    """One raw graph budget, before canonical deduplication."""
+
+    edges: list[Record] = field(default_factory=list)
+    candidates: list[Record] = field(default_factory=list)
+
+    def add(self, kind: str, source: Record, target: Record, location: list[int]) -> None:
+        if len(self.edges) + len(self.candidates) >= _MAX_EDGES:
+            raise DependencyLimit("Dependency edge limit exceeded.")
+        if kind == "candidate_import":
+            self.candidates.append(_candidate(source, target, location))
+        else:
+            self.edges.append(_edge(kind, source, target, location))
+
+    def possible(self, source: Record, options: list[Record], location: list[int]) -> None:
+        for option in options:
+            self.add("candidate_import", source, option, location)
+
+
 def _imports(file: Record, source: Record, modules: dict[str, Record], functions: dict[tuple[str, str], Record],
-             possibilities: dict[str, list[Record]], candidates: list[Record], issues: set[str]) -> list[Record]:
-    edges = []
+             possibilities: dict[str, list[Record]], emissions: _Emissions, issues: set[str]) -> None:
     for module, members, location in file["imports"]:
         target = modules.get(module)
         if target is None:
             issues.add("module_unavailable")
-            candidates.extend(_candidate(source, option, location) for option in possibilities.get(module, []))
+            emissions.possible(source, possibilities.get(module, []), location)
             # A missing or ambiguous package parent does not erase a known
             # child-module possibility (including namespace packages).
             for member in members:
-                candidates.extend(_candidate(source, option, location) for option in possibilities.get(f"{module}.{member}", []))
+                emissions.possible(source, possibilities.get(f"{module}.{member}", []), location)
             if members:
                 issues.add("member_unresolved")
             continue
-        edges.append(_edge("import", source, target, location))
+        emissions.add("import", source, target, location)
         for member in members:
             function = functions.get((module, member))
             submodule = modules.get(f"{module}.{member}")
             if function is not None and submodule is None:
-                edges.append(_edge("import", source, function, location))
+                emissions.add("import", source, function, location)
             else:
                 # A literal from-import can mean an attribute/re-export or a
                 # child module. Preserve candidates without mechanical claims.
                 issues.add("member_unresolved")
-                candidates.extend(_candidate(source, option, location) for option in possibilities.get(f"{module}.{member}", []))
-    return edges
+                emissions.possible(source, possibilities.get(f"{module}.{member}", []), location)
 
 
 def _calls(file: Record, by_file: dict[tuple[str, str], Record], modules: dict[str, Record],
-           functions: dict[tuple[str, str], Record], issues: set[str]) -> list[Record]:
-    edges = []
+           functions: dict[tuple[str, str], Record], emissions: _Emissions, issues: set[str]) -> None:
     for name, module, member, location in file["calls"]:
         source = by_file.get((file["path"], name))
         target = functions.get((module, member))
         if source is None or target is None or f"{module}.{member}" in modules:
             issues.add("call_target_unresolved")
             continue
-        edges.append(_edge("call", source, target, location))
-    return edges
+        emissions.add("call", source, target, location)
 
 
 def resolve(files: list[Record], *, profile: DependencyProfile = COMPACT_PROFILE) -> Graph:
     by_file, modules, functions = _symbols(files, profile)
     issues = {}
-    edges: list[Record] = []
-    candidates: list[Record] = []
+    emissions = _Emissions()
     possibilities: dict[str, list[Record]] = defaultdict(list)
     for (path, name), node in by_file.items():
         module = _module(path)
@@ -125,16 +140,14 @@ def resolve(files: list[Record], *, profile: DependencyProfile = COMPACT_PROFILE
             reasons.add("module_ambiguous")
         source = by_file.get((label, "<module>"))
         if source is not None:
-            edges.extend(_imports(file, source, modules, functions, possibilities, candidates, reasons))
-            edges.extend(_calls(file, by_file, modules, functions, reasons))
-            if len(edges) + len(candidates) > _MAX_EDGES:
-                raise DependencyLimit("Dependency edge limit exceeded.")
+            _imports(file, source, modules, functions, possibilities, emissions, reasons)
+            _calls(file, by_file, modules, functions, emissions, reasons)
         if reasons:
             issues[label] = reasons
     def distinct(values: list[Record]) -> list[Record]:
         rows = {canonical(edge): edge for edge in values}
         return [rows[key] for key in sorted(rows)]
-    return Graph({node["id"]: node for node in by_file.values()}, distinct(edges), distinct(candidates), issues)
+    return Graph({node["id"]: node for node in by_file.values()}, distinct(emissions.edges), distinct(emissions.candidates), issues)
 
 
 def closure(edges: list[Record], seeds: set[str], *, reverse: bool) -> set[str]:
