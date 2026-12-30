@@ -527,11 +527,11 @@ class DependencyMapTests(unittest.TestCase):
     def test_legacy_analyzer_profile_is_not_reused(self):
         current = self.call(self.base, code=4)
         index, _ = self.index(current)
-        for version in ("v1", "v2", "v3"):
+        for version in ("v1", "v2", "v3", "v4"):
             with self.subTest(version=version):
                 old = json.loads(index.read_bytes())
-                self.assertIn("lexical-v4-", old["analyzer"])
-                old["analyzer"] = old["analyzer"].replace("lexical-v4-", f"lexical-{version}-")
+                self.assertIn("lexical-v5-", old["analyzer"])
+                old["analyzer"] = old["analyzer"].replace("lexical-v5-", f"lexical-{version}-")
                 data = canonical(old)
                 pin = hashlib.sha256(data).hexdigest()
                 path = self.state / f"dependency-map-{pin}.json"

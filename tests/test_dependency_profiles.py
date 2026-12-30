@@ -3,7 +3,6 @@
 import hashlib
 import json
 import unittest
-from dataclasses import replace
 from unittest.mock import patch
 
 import test_dependency_map as maps
@@ -15,7 +14,9 @@ from project_controller.dependency_metadata import (
     COMPACT_PROFILE,
     canonical,
     parse_file,
+    profile_for_analyzer,
     safe_path,
+    valid_file,
 )
 from project_controller.git_change_inventory import InventoryError, LocalGit
 from project_controller.python_function_inventory import definition_locations
@@ -111,8 +112,8 @@ class DependencyProfileTests(unittest.TestCase):
             self.assertEqual(files["pkg/oversize.py"]["status"], "unreadable")
             self.assertNotIn("function_limit", files["pkg/defs.py"]["issues"])
             self.assertEqual(len(files["pkg/defs.py"]["functions"]), 65)
-            self.assertIn("fact_limit", files["pkg/facts.py"]["issues"])
-            self.assertEqual(len(files["pkg/facts.py"]["imports"]), 128)
+            self.assertNotIn("fact_limit", files["pkg/facts.py"]["issues"])
+            self.assertEqual(len(files["pkg/facts.py"]["imports"]), 129)
             self.assertEqual(report["coverage"]["file_limit"], 512)
             self.assertEqual(report["coverage"]["source_limit_bytes"], 65536)
         def core(report):
@@ -266,7 +267,7 @@ class DependencyProfileTests(unittest.TestCase):
             late = self._links(report, "pkg/functions_128.py", "zcaller")
             self.assertIsNotNone(late["definition"])
             self.assertEqual(late["counts"]["lexical"]["total"], 1)
-            self.assertIn("lexical-v4-", report["analyzer"])
+            self.assertIn("lexical-v5-", report["analyzer"])
             incremental = self.fixture.call(revision, *flags, "--previous", *self.fixture.index(report), code=4)
             self.assertEqual(incremental["graph_sha256"], report["graph_sha256"])
             self.assertEqual(self._index(incremental)["files"], self._index(report)["files"])
@@ -313,38 +314,40 @@ class DependencyProfileTests(unittest.TestCase):
         self.assertEqual(row["functions"], [["sample", 1, 2, False]])
 
     def test_exact_legacy_analyzer_read_only_and_new_cache_invalidation(self):
-        # Construct a v3-format fixture from unchanged small-file metadata and
+        # Construct v3/v4-format fixtures from unchanged small-file metadata and
         # exact historical node identities, not a relabel of a production file.
         current = self.fixture.call(self.fixture.base, code=4)
-        self.assertIn("lexical-v4-", current["analyzer"])
-        for flags, tokens in (([], 4096), (["--profile", "broad"], 6144)):
-            with self.subTest(tokens=tokens):
-                current = self.fixture.call(self.fixture.base, *flags, code=4)
-                index = self._index(current)
-                legacy = current["analyzer"].replace("lexical-v4-", "lexical-v3-")
-                old_profile = replace(COMPACT_PROFILE, analyzer=legacy, max_tokens=tokens, function_limit=64)
-                metrics = {**current["metrics"], "reused_paths": []}
-                old, _ = dependency_map._report(current["commit"], current["tree"], None, None,
-                    index["files"], index["counts"], metrics, [], 0, True, None, None, profile=old_profile)
-                index["analyzer"] = legacy
-                self._repin(old, index)
-                response = self._response(old, f"legacy-{tokens}.json")
-                before = {path.name: path.read_bytes() for path in self.state.iterdir()}
-                with (patch.object(LocalGit, "blobs", side_effect=AssertionError("source read")),
-                      patch.object(LocalGit, "blob", side_effect=AssertionError("source read")),
-                      patch.object(dependency_map, "resolve", side_effect=AssertionError("graph rebuild")),
-                      patch.object(dependency_graph, "resolve", side_effect=AssertionError("graph rebuild")),
-                      patch.object(dependency_map, "_publish", side_effect=AssertionError("publication"))):
-                    observed = self._links(old, "pkg/use.py", "wrapper")
-                    self.assertEqual(observed["analyzer"], legacy)
-                    self.assertEqual(observed["counts"], self._links(current, "pkg/use.py", "wrapper")["counts"])
-                    self.assertNotEqual(observed["definition"]["id"], self._links(current, "pkg/use.py", "wrapper")["definition"]["id"])
-                    for option, pair in (("--previous", self.fixture.index(old)), ("--suggestions", response)):
-                        failure = self.fixture.call(self.fixture.base, *flags, option, *pair, code=4)
-                        self.assertIsNone(failure["index_sha256"])
-                self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
-                mismatched = self._repin(json.loads(canonical(old)), self._index(current))
-                self.assertEqual(self._links(mismatched, "pkg/use.py", "wrapper")["status"], "recheck")
+        self.assertIn("lexical-v5-", current["analyzer"])
+        for version in (3, 4):
+            for flags, tokens in (([], 4096), (["--profile", "broad"], 6144)):
+                with self.subTest(tokens=tokens, version=version):
+                    current = self.fixture.call(self.fixture.base, *flags, code=4)
+                    index = self._index(current)
+                    legacy = current["analyzer"].replace("lexical-v5-", f"lexical-v{version}-")
+                    old_profile = profile_for_analyzer(legacy)
+                    self.assertIsNotNone(old_profile)
+                    metrics = {**current["metrics"], "reused_paths": []}
+                    old, _ = dependency_map._report(current["commit"], current["tree"], None, None,
+                        index["files"], index["counts"], metrics, [], 0, True, None, None, profile=old_profile)
+                    index["analyzer"] = legacy
+                    self._repin(old, index)
+                    response = self._response(old, f"legacy-{version}-{tokens}.json")
+                    before = {path.name: path.read_bytes() for path in self.state.iterdir()}
+                    with (patch.object(LocalGit, "blobs", side_effect=AssertionError("source read")),
+                          patch.object(LocalGit, "blob", side_effect=AssertionError("source read")),
+                          patch.object(dependency_map, "resolve", side_effect=AssertionError("graph rebuild")),
+                          patch.object(dependency_graph, "resolve", side_effect=AssertionError("graph rebuild")),
+                          patch.object(dependency_map, "_publish", side_effect=AssertionError("publication"))):
+                        observed = self._links(old, "pkg/use.py", "wrapper")
+                        self.assertEqual(observed["analyzer"], legacy)
+                        self.assertEqual(observed["counts"], self._links(current, "pkg/use.py", "wrapper")["counts"])
+                        self.assertNotEqual(observed["definition"]["id"], self._links(current, "pkg/use.py", "wrapper")["definition"]["id"])
+                        for option, pair in (("--previous", self.fixture.index(old)), ("--suggestions", response)):
+                            failure = self.fixture.call(self.fixture.base, *flags, option, *pair, code=4)
+                            self.assertIsNone(failure["index_sha256"])
+                    self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
+                    mismatched = self._repin(json.loads(canonical(old)), self._index(current))
+                    self.assertEqual(self._links(mismatched, "pkg/use.py", "wrapper")["status"], "recheck")
 
     def test_map_whole_location_scan_ignores_deep_unrelated_value_expressions(self):
         expression = b"value = " + b" + ".join([b"1"] * 400) + b"\n"
@@ -416,3 +419,132 @@ match 1:
         self.assertEqual(row["functions"],
                          [[name, location.def_line, location.end_line, True] for name, location in sorted(old.items())])
         self.assertEqual(len(row["functions"]), 5)
+
+    def test_all_admitted_import_rows_members_and_call_occurrences_roundtrip(self):
+        for count in (127, 128, 129):
+            self.repo.put(f"pkg/imports_{count}.py", b"import pkg.core\n" * count)
+            self.repo.put(f"pkg/calls_{count}.py",
+                          b"from pkg.core import calculate as calc\ndef wrapper():\n" + b"    calc()\n" * count)
+        members = [f"missing{i:03}" for i in range(128)] + ["calculate"]
+        self.repo.put("pkg/members.py", ("from pkg.core import " + ", ".join(members) + "\n").encode())
+        self.repo.put("pkg/same_line.py", b"from pkg.core import calculate as calc\n" + b"calc(); " * 128 + b"calc()\n")
+        revision = self.repo.commit()
+        for flags in ([], ["--profile", "broad"]):
+            report = self.fixture.call(revision, *flags, code=4)
+            rows = {row["path"]: row for row in self._index(report)["files"]}
+            for count in (127, 128, 129):
+                with self.subTest(count=count, flags=flags):
+                    imports = rows[f"pkg/imports_{count}.py"]
+                    calls = rows[f"pkg/calls_{count}.py"]
+                    self.assertEqual(len(imports["imports"]), count)
+                    self.assertEqual(len(calls["calls"]), count)
+                    self.assertEqual([row[3][0] for row in calls["calls"]], list(range(3, 3 + count)))
+                    self.assertNotIn("fact_limit", imports["issues"] + calls["issues"])
+            self.assertEqual(rows["pkg/members.py"]["imports"][0][1], members)
+            self.assertNotIn("fact_limit", rows["pkg/members.py"]["issues"])
+            self.assertTrue(any(edge["source"]["path"] == "pkg/members.py" and edge["target"]["name"] == "calculate"
+                                for edge in report["edges"]))
+            same_line = rows["pkg/same_line.py"]["calls"]
+            self.assertEqual(len(same_line), 129)
+            self.assertTrue(all(call == same_line[0] for call in same_line))
+            self.assertEqual(sum(edge["source"]["path"] == "pkg/same_line.py" and edge["kind"] == "call"
+                                 for edge in report["edges"]), 1)
+            links = self._links(report, "pkg/core.py", "calculate")
+            total = sum(edge["target"]["path"] == "pkg/core.py" and edge["target"]["name"] == "calculate"
+                        for edge in report["edges"])
+            self.assertEqual(links["counts"]["lexical"]["total"], total)
+            self.assertGreater(total, 384)
+            self.assertLess(links["counts"]["lexical"]["shown"], total)
+            incremental = self.fixture.call(revision, *flags, "--previous", *self.fixture.index(report), code=4)
+            self.assertEqual(self._index(incremental)["files"], self._index(report)["files"])
+            self.assertEqual(incremental["graph_sha256"], report["graph_sha256"])
+
+    def test_call_bound_is_source_bytes_not_outer_fstring_token_count(self):
+        data = b"def c():\n    pass\n" + (b'f"' + b"{c()}" * 160 + b'"\n') * 27
+        self.assertTrue(_within_limits(data.decode(), 4096))
+        row = parse_file("pkg/fstrings.py", "1" * 40, data)
+        self.assertEqual(row["status"], "parsed")
+        self.assertEqual(len(row["calls"]), 4320)
+        self.assertNotIn("fact_limit", row["issues"])
+        self.assertTrue(valid_file(row))
+        for version in (3, 4):
+            old = profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("lexical-v5-", f"lexical-v{version}-"))
+            self.assertIsNotNone(old)
+            self.assertFalse(valid_file(row, profile=old))
+
+    def test_late_whole_ast_binding_and_mutation_remain_conservative(self):
+        prefix = b"import pkg.core as core\nfrom pkg.core import calculate as calc\n"
+        filler = b"core.calculate()\n" * 129
+        cases = {
+            "late_mutation": prefix + filler + b"core.calculate = None\ncalc()\n",
+            "late_rebind": prefix + b"calc()\n" * 129 + b"calc = None\n",
+            "conditional": prefix + b"if True:\n    import pkg.core\n" + b"calc()\n" * 129,
+            "wildcard": prefix + filler + b"from pkg.core import *\n",
+        }
+        for name, source in cases.items():
+            row = parse_file(f"pkg/{name}.py", "1" * 40, source)
+            with self.subTest(name=name):
+                self.assertNotIn("fact_limit", row["issues"])
+                if name == "conditional":
+                    self.assertIn("conditional_import", row["issues"])
+                    self.assertEqual(len(row["calls"]), 129)
+                else:
+                    self.assertEqual(row["calls"], [])
+                    self.assertIn("wildcard_import_unresolved" if name == "wildcard" else "lexical_call_unresolved", row["issues"])
+
+    def test_raw_edge_budget_stops_before_constructing_next_emission(self):
+        # A small exact budget makes the boundary deterministic. Count actual
+        # edge construction, including ambiguous-module candidate expansions.
+        self.repo.put("pkg/amb.py", b"pass\n")
+        self.repo.put("pkg/amb/__init__.py", b"pass\n")
+        self.repo.put("pkg/abefore.py", b"import pkg.core\n")
+        self.repo.put("pkg/use.py", b"import pkg.amb\nimport pkg.amb\n")
+        revision = self.repo.commit()
+        with (patch.object(dependency_graph, "_MAX_EDGES", 3),
+              patch.object(dependency_graph, "_edge", wraps=dependency_graph._edge) as mechanical,
+              patch.object(dependency_graph, "_candidate", wraps=dependency_graph._candidate) as candidate,
+              patch.object(dependency_map, "_publish", side_effect=AssertionError("partial graph publication"))):
+            failed = self.fixture.call(revision, code=4)
+        self.assertEqual(failed["reason"], "resource_limit")
+        self.assertEqual(mechanical.call_count + candidate.call_count, 3)
+        self.assertEqual(candidate.call_count, 2)
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_whole_file_metadata_budget_and_profile_validation(self):
+        data = b"import pkg.core\n" * 129
+        path = "aaa_many.py"
+        self.repo.put(path, data)
+        revision = self.repo.commit()
+        repository = LocalGit(str(self.repo.root))
+        tree = repository.tree(revision)
+        files, counts, _ = dependency_map._scan(repository, tree, None)
+        first = files[0]
+        self.assertEqual(first["path"], path)
+        self.assertEqual(len(first["imports"]), 129)
+        # A complete row exceeding the remaining budget is not cropped.
+        with patch.object(dependency_map, "_MAX_BYTES", len(canonical(first)) - 1):
+            omitted, bounded, _ = dependency_map._scan(repository, tree, None)
+        self.assertEqual(omitted, [])
+        self.assertEqual(bounded["omitted"], counts["total"] - counts["filtered"])
+        old = profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("lexical-v5-", "lexical-v4-"))
+        self.assertIsNotNone(old)
+        self.assertFalse(valid_file(first, profile=old))
+        for profile in (COMPACT_PROFILE, profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("-t4096-", "-t6144-"))):
+            with self.subTest(profile=profile.analyzer):
+                over = {**first, "imports": [["pkg.core", ["calculate"] * profile.max_tokens, [1, 1]]]}
+                self.assertFalse(valid_file(over, profile=profile))
+                over["imports"] = [["pkg.core", [], [1, 1]]] * (profile.max_tokens + 1)
+                self.assertFalse(valid_file(over, profile=profile))
+
+    def test_raw_call_occurrences_share_edge_budget_before_deduplication(self):
+        row = parse_file("pkg/use.py", "1" * 40, b"def c():\n    pass\nc(); c(); c()\n")
+        row["unique_module"] = True
+        self.assertEqual(len(row["calls"]), 3)
+        with patch.object(dependency_graph, "_MAX_EDGES", 3):
+            graph = dependency_graph.resolve([row])
+        self.assertEqual(len(graph.edges), 1)
+        with (patch.object(dependency_graph, "_MAX_EDGES", 2),
+              patch.object(dependency_graph, "_edge", wraps=dependency_graph._edge) as edge,
+              self.assertRaises(dependency_graph.DependencyLimit)):
+            dependency_graph.resolve([row])
+        self.assertEqual(edge.call_count, 2)

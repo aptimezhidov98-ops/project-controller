@@ -13,7 +13,7 @@ from .git_change_inventory import exact_oid
 from .python_call_hints import bound_names, unknown_namespace
 from .python_function_inventory import MAP_FUNCTION_LIMIT, map_definition_locations
 from .python_imports import CONTEXT_MAX_TOKENS, parse_python_source, resolve_from_import
-from .quality_report import is_module_component
+from .quality_report import MAX_SOURCE_BYTES, is_module_component
 from .source_paths import permitted_manifest_path
 
 Record = dict[str, Any]
@@ -28,27 +28,29 @@ class DependencyProfile:
     max_tokens: int
     analyzer: str
     function_limit: int
+    import_limit: int
+    call_limit: int
 
 
-def _profile(name: str, max_tokens: int, *, legacy: bool = False) -> DependencyProfile:
-    version, functions = (3, 64) if legacy else (4, MAP_FUNCTION_LIMIT)
+def _profile(name: str, max_tokens: int, *, version: int = 5) -> DependencyProfile:
+    functions = 64 if version == 3 else MAP_FUNCTION_LIMIT
+    imports, calls = (128, 128) if version < 5 else (max_tokens, MAX_SOURCE_BYTES)
     return DependencyProfile(name, max_tokens, f"python-3.10-lexical-v{version}-t{max_tokens}-{sys.implementation.name}-"
-                             f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", functions)
+                             f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", functions, imports, calls)
 
 
 COMPACT_PROFILE = _profile("compact", CONTEXT_MAX_TOKENS)
 BROAD_PROFILE = _profile("broad", 6144)
 PROFILES = {profile.name: profile for profile in (COMPACT_PROFILE, BROAD_PROFILE)}
 ANALYZER = COMPACT_PROFILE.analyzer
-_READ_PROFILES = (COMPACT_PROFILE, BROAD_PROFILE, _profile("compact", CONTEXT_MAX_TOKENS, legacy=True),
-                  _profile("broad", 6144, legacy=True))
+_READ_PROFILES = (COMPACT_PROFILE, BROAD_PROFILE, *(_profile(name, tokens, version=version)
+                  for version in (3, 4) for name, tokens in (("compact", CONTEXT_MAX_TOKENS), ("broad", 6144))))
 
 
 def profile_for_analyzer(value: object) -> DependencyProfile | None:
     """Recognize only exact-runtime current or read-only legacy analyzers."""
     return next((profile for profile in _READ_PROFILES if value == profile.analyzer), None)
 
-_MAX_FACTS = 128
 _MAX_LINE = 65537
 _ISSUES = {"unsupported_source", "unparseable_source", "source_too_complex", "relative_import_unresolved",
            "dynamic_import_unresolved", "wildcard_import_unresolved", "ambiguous_function_name", "function_limit",
@@ -121,9 +123,7 @@ def _from_import(node: ast.ImportFrom, direct: bool, path: str, facts: list,
     if not safe_module(ref.module) or not all(name == "*" or safe_name(name, qualified=False) for name in ref.members):
         issues.add("redacted_or_unsupported_label")
         return
-    if len(ref.members) > _MAX_FACTS:
-        issues.add("fact_limit")
-    facts.append([ref.module, list(ref.members[:_MAX_FACTS]), _position(node)])
+    facts.append([ref.module, list(ref.members), _position(node)])
     if "*" in ref.members:
         issues.add("wildcard_import_unresolved")
     for alias in node.names:
@@ -255,11 +255,9 @@ def parse_file(path: str, oid: str, data: bytes, *, profile: DependencyProfile =
     functions = _function_rows(tree, bindings, issues)
     module = _module(path)
     calls = _calls(tree, module, aliases, functions, bindings, all_calls, issues) if module and safe_module(module) else []
-    if max(len(functions), len(imports), len(calls)) > _MAX_FACTS:
-        issues.add("fact_limit")
     return {"path": path, "blob": oid, "status": "parsed", "unique_module": False,
-            "functions": sorted(functions)[:_MAX_FACTS], "imports": sorted(imports)[:_MAX_FACTS],
-            "calls": sorted(calls)[:_MAX_FACTS], "issues": sorted(issues)}
+            "functions": sorted(functions), "imports": sorted(imports),
+            "calls": sorted(calls), "issues": sorted(issues)}
 
 
 def _function(value: object) -> bool:
@@ -267,9 +265,18 @@ def _function(value: object) -> bool:
             and type(value[3]) is bool)
 
 
-def _import(value: object) -> bool:
+def _import(value: object, limit: int) -> bool:
     return (isinstance(value, list) and len(value) == 3 and safe_module(value[0]) and isinstance(value[1], list)
-            and len(value[1]) <= _MAX_FACTS and all(v == "*" or safe_name(v, qualified=False) for v in value[1]) and span(value[2]))
+            and len(value[1]) <= limit and all(v == "*" or safe_name(v, qualified=False) for v in value[1]) and span(value[2]))
+
+
+def _valid_imports(rows: object, profile: DependencyProfile) -> bool:
+    return (isinstance(rows, list) and len(rows) <= profile.import_limit
+            and all(_import(row, profile.import_limit) for row in rows)
+            # Every current row and member needs at least one lexical token.
+            # Historical profiles retain their original per-list limits.
+            and (profile.import_limit != profile.max_tokens
+                 or len(rows) + sum(len(row[1]) for row in rows) <= profile.max_tokens))
 
 
 def _call(value: object) -> bool:
@@ -287,13 +294,14 @@ def valid_file(value: object, *, profile: DependencyProfile = COMPACT_PROFILE) -
             return False
     elif not exact_oid(value["blob"]):
         return False
-    if not all(isinstance(value[key], list) and len(value[key]) <= limit and all(check(item) for item in value[key])
-               for key, check, limit in (("functions", _function, profile.function_limit), ("imports", _import, _MAX_FACTS),
-                                         ("calls", _call, _MAX_FACTS))):
+    if not _valid_imports(value["imports"], profile) or not all(
+            isinstance(value[key], list) and len(value[key]) <= limit and all(check(item) for item in value[key])
+            for key, check, limit in (("functions", _function, profile.function_limit), ("calls", _call, profile.call_limit))):
         return False
     issues = value["issues"]
+    names = {f[0] for f in value["functions"]}
     return (isinstance(issues, list) and len(issues) <= len(_ISSUES) and all(isinstance(i, str) and i in _ISSUES for i in issues)
             and (value["status"] == "parsed" or (not value["functions"] and not value["imports"] and not value["calls"] and bool(issues)))
-            and len({f[0] for f in value["functions"]}) == len(value["functions"])
+            and len(names) == len(value["functions"])
             and all(value[key] == sorted(value[key]) for key in ("functions", "imports", "calls"))
-            and all(call[0] == "<module>" or any(f[0] == call[0] for f in value["functions"]) for call in value["calls"]))
+            and all(call[0] == "<module>" or call[0] in names for call in value["calls"]))
