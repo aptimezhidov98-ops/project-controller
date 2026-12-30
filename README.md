@@ -1669,6 +1669,35 @@ existing session deadline still apply. An Event can cancel work between
 records. Failure can leave immutable unreferenced pages. Run the focused
 checks with `python -B -m unittest discover -s tests -p "test_dependency_join.py"`.
 
+#### Opt-in large Python modules (3c.6)
+
+Select `--profile large` in `dependency-map`, or `profile="large"` for
+a checkpointed analysis. Default compact, broad and admission checks stay
+unchanged. For files up to and including 65,536 bytes this profile uses the
+broad 6,144-token pass once. For a larger regular blob, Git must report its
+exact object ID, type and size **before** its content is loaded. At most
+512 KiB and 65,536 significant tokens are admitted; the application checks
+the whole Git blob digest and parses the whole module once, never a slice.
+Nested/excessive syntax and the existing definition and graph budgets still
+apply. Stored facts, line coordinates and graph pins belong to this versioned
+profile; do not reuse other profiles' pins.
+
+A large module uses one short-lived local Python process, not a model.
+It reads source as data without importing it. Linux virtual address space
+or Windows Job Object process memory is hard-limited to 256 MiB before
+reading the input. If the limit cannot be installed or the OS is unsupported,
+the file is listed as `parser_unavailable`; there is no unbounded fallback.
+The child has a four-second deadline, subject to the enclosing step's earlier
+deadline. Its fact response is capped at 1 MiB. A timed-out, cancelled or
+over-budget child is killed and waited for. Memory, time, size, malformed
+responses and other skips remain explicit; the rest of the project can still
+be analyzed. A cancellation or exhausted *step* instead stops without
+publishing that step. Missing pinned inputs in a managed scan still stop
+the scan. File status `parsed` is never proof of a complete dependency map.
+
+Run `python -B -m unittest discover -s tests -p "test_dependency_large.py"`
+to check boundaries, continued processing, cancellation and historical reads.
+
 #### Running bounded steps (internal, opt-in)
 
 Use `dependency_run.managed_analysis(repository_path, state_dir, pin,

@@ -24,8 +24,8 @@ from .dependency_inventory import (
 from .dependency_map import (
     _MAX_BYTES,
     _check_deadline,
+    _file_facts,
     _publish,
-    _read_file,
     _read_windows,
 )
 from .dependency_metadata import (
@@ -144,7 +144,7 @@ class _Analysis:
             if entry.blob is None:
                 row = empty_file(entry.path, None, "unsupported", "unsupported_entry")
             else:
-                row = _read_file(entry.path, entry.blob, data, self.profile, managed=managed)
+                row = _file_facts(repository, entry.path, entry.blob, data, self.profile, managed=managed, cancel=cancel)
             row["unique_module"] = entries[len(rows)]["unique_module"]
             if not valid_file(row, profile=self.profile):
                 raise ValueError("Invalid analysis facts.")

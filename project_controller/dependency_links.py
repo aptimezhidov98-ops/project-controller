@@ -27,7 +27,6 @@ from .dependency_metadata import (
 from .git_change_inventory import MAX_CHANGES, LocalGit, exact_oid
 from .json_input import decode_local_json
 from .project_plan_view import BoundPlanBytes, confirm_bound_file
-from .quality_report import MAX_SOURCE_BYTES
 from .source_paths import is_test_path
 from .task_plan import is_input_revision
 from .workspace_store import DirectoryBinding, Project
@@ -104,11 +103,11 @@ def _header(report: Record, observed: BoundPlanBytes, request: DependencyLinksRe
             and report["output_bytes"] == len(observed.data) and canonical(report) == observed.data)
 
 
-def _coverage(report: Record, index: Record) -> bool:
+def _coverage(report: Record, index: Record, profile: DependencyProfile) -> bool:
     value = report["coverage"]
     stats = Counter(file["status"] for file in index["files"])
     fixed = {**index["counts"], "file_limit": _MAX_FILES, "artifact_limit_bytes": _MAX_BYTES,
-             "source_limit_bytes": MAX_SOURCE_BYTES, **{key: stats[key] for key in ("parsed", "unparsed", "unreadable", "unsupported")},
+             "source_limit_bytes": profile.source_bytes, **{key: stats[key] for key in ("parsed", "unparsed", "unreadable", "unsupported")},
              "semantic": "not_evaluated", "runtime": "not_observed"}
     return (_row(value, set(fixed) | {"uncertain_files", "filtered_changes", "change_inventory", "shared_resources"})
             and all(value[key] == expected and type(value[key]) is type(expected) for key, expected in fixed.items())
@@ -237,7 +236,7 @@ def _consistent_status(report: Record) -> bool:
 
 
 def _check_report(report: Record, index: Record, nodes: dict[str, Record], profile: DependencyProfile) -> None:
-    if (report["commit"] != index["commit"] or report["tree"] != index["tree"] or not _coverage(report, index)
+    if (report["commit"] != index["commit"] or report["tree"] != index["tree"] or not _coverage(report, index, profile)
             or not _source_rows(report, index) or not _paths(report["relevant_paths"]) or not _paths(report["affected_paths"])
             or not set(report["affected_paths"]) <= set(report["relevant_paths"]) or not _other_rows(report)
             or not _worklist_coverage(report, index)):

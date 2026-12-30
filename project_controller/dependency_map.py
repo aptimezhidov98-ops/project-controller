@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from threading import Event
 from time import monotonic
 
 from .dependency_graph import (
@@ -18,9 +19,11 @@ from .dependency_graph import (
     resolve,
     semantic_record,
 )
+from .dependency_large import read_large_file
 from .dependency_listing import MapListing, observe_listing
 from .dependency_metadata import (
     COMPACT_PROFILE,
+    LARGE_PROFILE,
     PROFILES,
     DependencyLimit,
     DependencyProfile,
@@ -33,6 +36,7 @@ from .dependency_metadata import (
     span,
     valid_file,
 )
+from .dependency_metadata import StepExpired as StepExpired
 from .git_blob_batch import _MAX_OBJECTS
 from .git_change_inventory import LocalGit, TreePythonFile, exact_oid, git_blob_digest
 from .json_input import decode_local_json
@@ -102,12 +106,12 @@ def _read_pin(state: DirectoryBinding, pair: list[str], *, index: bool) -> Bound
     return observed
 
 
-def _suggestion_shape(row: object) -> bool:
+def _suggestion_shape(row: object, profile: DependencyProfile) -> bool:
     return (isinstance(row, dict) and set(row) == _SUGGESTION_KEYS
             and all(is_input_revision(row[key]) for key in ("source", "target", "response_sha256"))
             and all(exact_oid(row[key]) for key in ("commit", "tree"))
             and all(safe_path(row[key]) and row[key].endswith(".py") for key in ("source_path", "target_path"))
-            and all(span(row[key]) for key in ("source_span", "target_span"))
+            and all(span(row[key], profile) for key in ("source_span", "target_span"))
             and row["evidence"] in ("manual_source_review", "mock_semantic_review") and row["status"] in ("suggested", "stale"))
 
 
@@ -126,7 +130,7 @@ def _snapshot_metadata(observed: BoundPlanBytes, binding: _Binding, repository: 
     files, suggestions = value["files"], value["suggestions"]
     if (not isinstance(files, list) or len(files) > 512 or not all(valid_file(file, profile=profile) for file in files)
             or len({file["path"] for file in files}) != len(files) or not _counts(value["counts"], len(files))
-            or not isinstance(suggestions, list) or len(suggestions) > _MAX_SUGGESTIONS or not all(_suggestion_shape(row) for row in suggestions)
+            or not isinstance(suggestions, list) or len(suggestions) > _MAX_SUGGESTIONS or not all(_suggestion_shape(row, profile) for row in suggestions)
             or canonical(value) != observed.data or repository.tree(value["commit"]) != value["tree"]):
         raise ValueError("Prior snapshot content unconfirmed.")
     _confirm_prior_listing(repository, value)
@@ -164,14 +168,10 @@ def _confirm_prior_suggestions(prior: Record, profile: DependencyProfile) -> Gra
         if row["status"] == "stale":
             continue
         original = {key: row[key] for key in ("source", "target", "evidence", "source_span", "target_span")}
-        expected = semantic_record(original, graph, response_pin=row["response_sha256"], commit=row["commit"], tree=row["tree"])
+        expected = semantic_record(original, graph, response_pin=row["response_sha256"], commit=row["commit"], tree=row["tree"], profile=profile)
         if expected != row:
             raise ValueError("Prior semantic endpoints unconfirmed.")
     return graph
-
-
-class StepExpired(DependencyLimit):
-    """The current step exhausted its time or its publication reserve."""
 
 
 def _check_deadline(repository: LocalGit, *, reserve: float = 0) -> float:
@@ -192,6 +192,15 @@ def _read_file(path: str, oid: str, data: bytes | None, profile: DependencyProfi
         if managed and data is not None:
             raise
         return empty_file(path, oid, "unreadable", "read_unavailable_or_size_limit")
+
+
+def _file_facts(repository: LocalGit, path: str, oid: str, data: bytes | None, profile: DependencyProfile, *,
+                managed: bool = False, cancel: Event | None = None) -> Record:
+    # Batch preflight admits only the original 64 KiB. Larger files use a
+    # separate bounded single-blob operation, never a project-wide retry.
+    if data is None and profile == LARGE_PROFILE:
+        return read_large_file(repository, path, oid, cancel=cancel, require_present=managed)
+    return _read_file(path, oid, data, profile, managed=managed)
 
 
 def _cached_file(entry: TreePythonFile, old: dict[str, Record]) -> Record | None:
@@ -234,7 +243,7 @@ def _scan(repository: LocalGit, tree: str, prior: Record | None, *,
             metrics["reused"] += 1
             metrics["reused_paths"].append(entry.path)
         else:
-            row = _read_file(entry.path, entry.blob, data, profile)
+            row = _file_facts(repository, entry.path, entry.blob, data, profile)
             metrics["read"] += 1
             metrics["parsed"] += row["status"] == "parsed"
             metrics["parse_attempts"] += row["status"] in ("parsed", "unparsed")
@@ -276,20 +285,20 @@ def _suggestion_input(value: BoundPlanBytes, commit: str, tree: str, profile: De
     return _SuggestionInput(records["suggestions"], value.digest)
 
 
-def _new_suggestions(value: _SuggestionInput | None, commit: str, tree: str, graph: Graph) -> list[Record]:
+def _new_suggestions(value: _SuggestionInput | None, commit: str, tree: str, graph: Graph, profile: DependencyProfile) -> list[Record]:
     if value is None:
         return []
-    result = [semantic_record(row, graph, response_pin=value.response_pin, commit=commit, tree=tree) for row in value.rows]
+    result = [semantic_record(row, graph, response_pin=value.response_pin, commit=commit, tree=tree, profile=profile) for row in value.rows]
     if len({canonical(row) for row in result}) != len(result):
         raise ValueError("Duplicate semantic observations.")
     return result
 
 
 def _coverage(files: list[Record], counts: Record, changes: list[Record], filtered_changes: int, diff_known: bool,
-              graph: Graph) -> Record:
+              graph: Graph, profile: DependencyProfile) -> Record:
     stats = Counter(file["status"] for file in files)
     return {**counts, "file_limit": _MAX_FILES, "artifact_limit_bytes": _MAX_BYTES,
-            "source_limit_bytes": MAX_SOURCE_BYTES, "parsed": stats["parsed"], "unparsed": stats["unparsed"], "unreadable": stats["unreadable"],
+            "source_limit_bytes": profile.source_bytes, "parsed": stats["parsed"], "unparsed": stats["unparsed"], "unreadable": stats["unreadable"],
             "unsupported": stats["unsupported"], "uncertain_files": len(graph.issues), "filtered_changes": filtered_changes,
             "change_inventory": "observed" if diff_known else "unconfirmed",
             "shared_resources": "changed_unexamined" if any(not row["path"].endswith(".py") for row in changes) else "not_analyzed",
@@ -312,11 +321,11 @@ def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None
     if uncertain_changes and prior:
         changed_affected.update(row["path"] for row in files + prior["files"])
     suggestions = carry_suggestions(prior["suggestions"], graph, changed_affected) if prior else []
-    suggestions += _new_suggestions(suggestion_input, commit, tree, graph)
+    suggestions += _new_suggestions(suggestion_input, commit, tree, graph, profile)
     suggestions = [row for _, row in sorted({canonical(row): row for row in suggestions}.items())]
     if len(suggestions) > _MAX_SUGGESTIONS:
         raise DependencyLimit("Semantic record limit exceeded.")
-    coverage = _coverage(files, counts, changes, filtered_changes, diff_known, graph)
+    coverage = _coverage(files, counts, changes, filtered_changes, diff_known, graph, profile)
     incomplete = bool(graph.issues or counts["filtered"] or counts["omitted"] or filtered_changes or not diff_known
                       or coverage["shared_resources"] == "changed_unexamined" or any(row["status"] == "stale" for row in suggestions))
     view = project_view(graph, previous, selected, affected)
@@ -465,7 +474,7 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
     for flag in ("previous", "suggestions"):
         parser.add_argument("--" + flag, action="append", nargs=2, metavar=("FILE", "SHA256"))
     parser.add_argument("--profile", action="append", choices=tuple(PROFILES),
-                        help="Per-file lexical limit: compact (default, 4096) or broad (6144).")
+                        help="compact (default, 4096), broad (6144), or large (isolated large modules).")
     parser.add_argument("--full", action="count", default=0, help="Print the full local report instead of the compact summary.")
     args = parser.parse_args(argv)
     if args.full > 1 or any(v is not None and len(v) != 1 for key, v in vars(args).items() if key != "full") or not exact_oid(args.commit[0]):

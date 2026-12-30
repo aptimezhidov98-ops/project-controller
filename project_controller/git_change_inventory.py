@@ -14,7 +14,7 @@ from time import monotonic
 from typing import IO, Literal, TypeVar
 
 from .git_blob_batch import exact_oid as exact_oid
-from .git_blob_batch import read_blob_batch
+from .git_blob_batch import pinned_blob_size, read_blob_batch
 from .local_file import validate_local_path
 
 MAX_CHANGES = 256
@@ -388,6 +388,12 @@ class LocalGit:
         if monotonic() >= deadline:
             raise GitTimeout("Local Git comparison deadline exceeded.")
         return result
+
+    def pinned_blob_size(self, oid: str) -> int | None:
+        if not exact_oid(oid):
+            raise InventoryError("Expected a complete blob ID.")
+        data = self._read(("cat-file", "--batch-check"), 96, input_data=(oid + "\n").encode("ascii"))
+        return pinned_blob_size(data, oid)
 
     def blob(self, oid: str, limit: int) -> bytes:
         if not exact_oid(oid):

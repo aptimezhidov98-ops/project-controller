@@ -22,6 +22,10 @@ Record = dict[str, Any]
 class DependencyLimit(ValueError):
     """The new dependency artifact exceeded its explicit resource boundary."""
 
+class StepExpired(DependencyLimit):
+    """The current step exhausted its time or its publication reserve."""
+
+
 @dataclass(frozen=True)
 class DependencyProfile:
     name: str
@@ -30,6 +34,10 @@ class DependencyProfile:
     function_limit: int
     import_limit: int
     call_limit: int
+
+    @property
+    def source_bytes(self) -> int:
+        return LARGE_SOURCE_BYTES if self.name == "large" else MAX_SOURCE_BYTES
 
 
 def _profile(name: str, max_tokens: int, *, version: int = 5) -> DependencyProfile:
@@ -41,9 +49,11 @@ def _profile(name: str, max_tokens: int, *, version: int = 5) -> DependencyProfi
 
 COMPACT_PROFILE = _profile("compact", CONTEXT_MAX_TOKENS)
 BROAD_PROFILE = _profile("broad", 6144)
-PROFILES = {profile.name: profile for profile in (COMPACT_PROFILE, BROAD_PROFILE)}
+LARGE_SOURCE_BYTES = 512 * 1024
+LARGE_PROFILE = _profile("large", 65536, version=6)
+PROFILES = {profile.name: profile for profile in (COMPACT_PROFILE, BROAD_PROFILE, LARGE_PROFILE)}
 ANALYZER = COMPACT_PROFILE.analyzer
-_READ_PROFILES = (COMPACT_PROFILE, BROAD_PROFILE, *(_profile(name, tokens, version=version)
+_READ_PROFILES = (COMPACT_PROFILE, BROAD_PROFILE, LARGE_PROFILE, *(_profile(name, tokens, version=version)
                   for version in (3, 4) for name, tokens in (("compact", CONTEXT_MAX_TOKENS), ("broad", 6144))))
 
 
@@ -51,13 +61,14 @@ def profile_for_analyzer(value: object) -> DependencyProfile | None:
     """Recognize only exact-runtime current or read-only legacy analyzers."""
     return next((profile for profile in _READ_PROFILES if value == profile.analyzer), None)
 
-_MAX_LINE = 65537
+LARGE_ISSUES = {"source_missing", "source_size_limit", "parser_unavailable", "parser_timeout",
+                "parser_memory_limit", "parser_result_limit", "parser_failed", "parser_io_unavailable"}
 _ISSUES = {"unsupported_source", "unparseable_source", "source_too_complex", "relative_import_unresolved",
            "dynamic_import_unresolved", "wildcard_import_unresolved", "ambiguous_function_name", "function_limit",
            "redacted_or_unsupported_label", "fact_limit", "lexical_call_unresolved", "conditional_import",
            "unsupported_entry", "read_unavailable_or_size_limit", "module_ambiguous", "module_unavailable",
            "ambiguous_function_binding",
-           "member_unresolved", "call_target_unresolved", "shared_resources_not_analyzed"}
+           "member_unresolved", "call_target_unresolved", "shared_resources_not_analyzed"} | LARGE_ISSUES
 _STATUS = {"parsed", "unparsed", "unreadable", "unsupported"}
 _FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
 _INNER_SCOPE = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
@@ -86,9 +97,9 @@ def safe_module(value: object) -> bool:
     return isinstance(value, str) and safe_name(value) and "<locals>" not in value
 
 
-def span(value: object) -> bool:
+def span(value: object, profile: DependencyProfile = COMPACT_PROFILE) -> bool:
     return (isinstance(value, list) and len(value) == 2 and all(type(item) is int for item in value)
-            and 1 <= value[0] <= value[1] <= _MAX_LINE)
+            and 1 <= value[0] <= value[1] <= profile.source_bytes + 1)
 
 
 def _position(node: ast.AST) -> list[int]:
@@ -247,7 +258,8 @@ def _function_rows(tree: ast.Module, bindings: Counter[str], issues: set[str], *
 
 def parse_file(path: str, oid: str, data: bytes, *, profile: DependencyProfile = COMPACT_PROFILE,
                propagate_memory: bool = False) -> Record:
-    tree, parse_issues = parse_python_source(data, max_tokens=profile.max_tokens, propagate_memory=propagate_memory)
+    tokens = BROAD_PROFILE.max_tokens if profile == LARGE_PROFILE and len(data) <= MAX_SOURCE_BYTES else profile.max_tokens
+    tree, parse_issues = parse_python_source(data, max_tokens=tokens, propagate_memory=propagate_memory)
     if tree is None:
         return empty_file(path, oid, "unparsed", min(parse_issues, default="unparseable_source"))
     issues: set[str] = set()
@@ -261,28 +273,28 @@ def parse_file(path: str, oid: str, data: bytes, *, profile: DependencyProfile =
             "calls": sorted(calls), "issues": sorted(issues)}
 
 
-def _function(value: object) -> bool:
-    return (isinstance(value, list) and len(value) == 4 and safe_name(value[0]) and span(value[1:3])
+def _function(value: object, profile: DependencyProfile) -> bool:
+    return (isinstance(value, list) and len(value) == 4 and safe_name(value[0]) and span(value[1:3], profile)
             and type(value[3]) is bool)
 
 
-def _import(value: object, limit: int) -> bool:
+def _import(value: object, profile: DependencyProfile) -> bool:
     return (isinstance(value, list) and len(value) == 3 and safe_module(value[0]) and isinstance(value[1], list)
-            and len(value[1]) <= limit and all(v == "*" or safe_name(v, qualified=False) for v in value[1]) and span(value[2]))
+            and len(value[1]) <= profile.import_limit and all(v == "*" or safe_name(v, qualified=False) for v in value[1]) and span(value[2], profile))
 
 
 def _valid_imports(rows: object, profile: DependencyProfile) -> bool:
     return (isinstance(rows, list) and len(rows) <= profile.import_limit
-            and all(_import(row, profile.import_limit) for row in rows)
+            and all(_import(row, profile) for row in rows)
             # Every current row and member needs at least one lexical token.
             # Historical profiles retain their original per-list limits.
             and (profile.import_limit != profile.max_tokens
                  or len(rows) + sum(len(row[1]) for row in rows) <= profile.max_tokens))
 
 
-def _call(value: object) -> bool:
+def _call(value: object, profile: DependencyProfile) -> bool:
     return (isinstance(value, list) and len(value) == 4 and (value[0] == "<module>" or safe_name(value[0]))
-            and safe_module(value[1]) and safe_name(value[2], qualified=False) and span(value[3]))
+            and safe_module(value[1]) and safe_name(value[2], qualified=False) and span(value[3], profile))
 
 
 def valid_file(value: object, *, profile: DependencyProfile = COMPACT_PROFILE) -> bool:
@@ -296,12 +308,13 @@ def valid_file(value: object, *, profile: DependencyProfile = COMPACT_PROFILE) -
     elif not exact_oid(value["blob"]):
         return False
     if not _valid_imports(value["imports"], profile) or not all(
-            isinstance(value[key], list) and len(value[key]) <= limit and all(check(item) for item in value[key])
+            isinstance(value[key], list) and len(value[key]) <= limit and all(check(item, profile) for item in value[key])
             for key, check, limit in (("functions", _function, profile.function_limit), ("calls", _call, profile.call_limit))):
         return False
     issues = value["issues"]
     names = {f[0] for f in value["functions"]}
-    return (isinstance(issues, list) and len(issues) <= len(_ISSUES) and all(isinstance(i, str) and i in _ISSUES for i in issues)
+    allowed = _ISSUES if profile == LARGE_PROFILE else _ISSUES - LARGE_ISSUES
+    return (isinstance(issues, list) and len(issues) <= len(allowed) and all(isinstance(i, str) and i in allowed for i in issues)
             and (value["status"] == "parsed" or (not value["functions"] and not value["imports"] and not value["calls"] and bool(issues)))
             and len(names) == len(value["functions"])
             and all(value[key] == sorted(value[key]) for key in ("functions", "imports", "calls"))
