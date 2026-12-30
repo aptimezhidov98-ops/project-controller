@@ -1,6 +1,7 @@
 """Private, pinned inventory pages for future bounded map work; no analysis or CLI."""
 
 import hashlib
+import io
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -55,25 +56,45 @@ class _Spool:
     size: int = 0
 
     def __post_init__(self) -> None:
-        self.digest = hashlib.sha256()
+        self._blocks: list[tuple[int, bytes]] = []
+        self._block_size = 0
+        self._digest = hashlib.sha256()
+
+    def _seal_block(self) -> None:
+        if self._block_size:
+            self._blocks.append((self._block_size, self._digest.digest()))
+            self._block_size = 0
+            self._digest = hashlib.sha256()
 
     def append(self, entry: TreePythonFile) -> None:
         row = canonical(asdict(entry))
         self.size += len(row)
         if len(row) > _ROW_BYTES or self.size > _TOTAL_BYTES:
             raise DependencyLimit("Inventory spool exceeds its derived row bound.")
+        if self._block_size + len(row) > _PAGE_BYTES:
+            self._seal_block()
         if self.stream.write(row) != len(row):
             raise OSError("Incomplete inventory spool write.")
-        self.digest.update(row)
+        self._block_size += len(row)
+        self._digest.update(row)
+
+    def _verified_lines(self) -> Iterator[bytes]:
+        # Output pages can be persisted before EOF. Verify the exact bytes
+        # we will decode, in bounded blocks ending at a row boundary.
+        self._seal_block()
+        self.stream.seek(0)
+        for size, digest in self._blocks:
+            data = self.stream.read(size)
+            if len(data) != size or hashlib.sha256(data).digest() != digest:
+                raise ValueError("Inventory spool block changed.")
+            yield from io.BytesIO(data)
+        if self.stream.read(1):
+            raise ValueError("Inventory spool has trailing data.")
 
     def pages(self, listing: MapListing) -> Iterator[tuple[bytes, int]]:
-        self.stream.seek(0)
         rows: list[bytes] = []
-        size, count, consumed = 3, 0, 0
-        digest = hashlib.sha256()
-        for line in iter(lambda: self.stream.readline(_ROW_BYTES + 1), b""):
-            consumed += len(line)
-            digest.update(line)
+        size, count = 3, 0
+        for line in self._verified_lines():
             row = decode_local_json(line, max_depth=3)
             row["unique_module"] = listing.unique(row["path"])
             data = canonical(row)[:-1]
@@ -85,8 +106,7 @@ class _Spool:
             size += len(data) + bool(rows)
             rows.append(data)
             count += 1
-        if (consumed != self.size or count != listing.total - listing.filtered
-                or digest.digest() != self.digest.digest()):
+        if count != listing.total - listing.filtered:
             raise ValueError("Inventory spool is incomplete.")
         if rows:
             yield b"[" + b",".join(rows) + b"]\n", len(rows)
@@ -203,7 +223,7 @@ class OpenInventory:
 
     def page(self, index: int) -> list[Record]:
         """Read one verified part. Confirm all stamps again before finalizing derived work."""
-        if not 0 <= index < len(self.parts):
+        if not _bounded_int(index, 0, len(self.parts) - 1):
             raise ValueError("Inventory page is out of range.")
         stamps = self._stamps[:1] + self._stamps[index + 1:index + 2]
         _confirm_stamps(self._binding, self._scope, stamps)

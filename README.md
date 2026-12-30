@@ -1604,8 +1604,10 @@ are not usable. Quick context/manifest modes retain their existing limits.
 An internal inventory primitive (not a command or map analysis) can also
 retain the entire permitted Python composition in immutable private pages,
 up to 512 rows and 512 KiB each. It uses the same verified Git stream, a
-bounded temporary spool, and the same global module-collision counts. Filtered
-paths contribute counts, not labels. A manifest records the exact input
+bounded temporary spool, and the same global module-collision counts. Each
+spool block (up to 512 KiB) is verified in memory before any of its rows
+can reach a persisted page. Page indexes must be zero-based integers,
+excluding booleans. Filtered paths contribute counts only. A manifest records the exact input
 binding, commit, tree and ordered page digests; only that manifest, written
 last, confirms the complete inventory. Interrupted publication can leave
 unreferenced parts; it does not overwrite prior verified artifacts. Reopening
