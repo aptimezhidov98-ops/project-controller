@@ -36,12 +36,19 @@ _MANIFEST = "dependency-graph-v2"
 _PAGE = "dependency-graph-page-v2"
 
 
+def _prefix(kind: str, copy: int) -> str:
+    if not _bounded_int(copy, 0, 2**63 - 1):
+        raise ValueError("Invalid graph copy.")
+    return f"{kind}-{copy}" if copy else kind
+
+
 @dataclass(frozen=True)
 class GraphPin:
     inventory: InventoryPin
     checkpoint: str
     profile: str
     digest: str
+    copy: int = 0
 
 
 @dataclass(frozen=True)
@@ -92,6 +99,7 @@ class _Writer:
     checkpoint: str
     remaining: int
     cancel: Event | None
+    copy: int = 0
     counts: Counter[str] = field(default_factory=Counter)
     stamps: list[tuple[str, FileStamp]] = field(default_factory=list)
     tail: _Page | None = None
@@ -140,8 +148,9 @@ class _Writer:
         data = b'{"previous":' + self._header() + b',"rows":[' + b",".join(self.rows) + b"]}\n"
         if len(data) != self.size or not self.rows:
             raise ValueError("Invalid graph page size or progress.")
-        result = self._save(_PAGE, data, [])
-        self.stamps.append(_remember(self.work.inventory._binding, _PAGE, result))
+        prefix = _prefix(_PAGE, self.copy)
+        result = self._save(prefix, data, [])
+        self.stamps.append(_remember(self.work.inventory._binding, prefix, result))
         start = self.tail.start + self.tail.count if self.tail else 0
         self.tail = _Page(start, len(self.rows), len(data), result.digest)
         self.rows.clear()
@@ -153,8 +162,8 @@ class _Writer:
         if self.counts["files"] != inv.total - inv.filtered:
             raise ValueError("Incomplete graph.")
         data = _manifest(inv, self.checkpoint, self.profile, self.counts, self.tail, len(self.stamps))
-        saved = self._save(_MANIFEST, data, [*inv._stamps, *self.work.stamps, *self.stamps])
-        return GraphPin(inv.pin, self.checkpoint, self.profile.name, saved.digest)
+        saved = self._save(_prefix(_MANIFEST, self.copy), data, [*inv._stamps, *self.work.stamps, *self.stamps])
+        return GraphPin(inv.pin, self.checkpoint, self.profile.name, saved.digest, self.copy)
 
 
 def _descriptor(raw: object) -> _Page:
@@ -166,8 +175,8 @@ def _descriptor(raw: object) -> _Page:
     return _Page(**raw)
 
 
-def _read_page(inv: OpenInventory, page: _Page) -> tuple[BoundPlanBytes, Record]:
-    observed = _read(inv._binding, _PAGE, page.digest, page.size)
+def _read_page(inv: OpenInventory, page: _Page, prefix: str) -> tuple[BoundPlanBytes, Record]:
+    observed = _read(inv._binding, prefix, page.digest, page.size)
     data = decode_local_json(observed.data, max_depth=8)
     if (len(observed.data) != page.size or not isinstance(data, dict) or set(data) != {"previous", "rows"}
             or not isinstance(data["rows"], list) or len(data["rows"]) != page.count
@@ -199,6 +208,7 @@ class OpenGraph:
             start = cursor.next_row
         self.confirm()
         end = 0
+        prefix = _prefix(_PAGE, self.pin.copy)
         for index, page in enumerate(self._pages):
             _check(self._inventory, cancel)
             end = page.start + page.count
@@ -206,8 +216,8 @@ class OpenGraph:
                 continue
             if page.start != start:
                 raise ValueError("Not a graph page boundary.")
-            observed, data = _read_page(self._inventory, page)
-            if _remember(self._inventory._binding, _PAGE, observed) != self._stamps[index]:
+            observed, data = _read_page(self._inventory, page, prefix)
+            if _remember(self._inventory._binding, prefix, observed) != self._stamps[index]:
                 raise ValueError("Graph page replaced.")
             _check(self._inventory, cancel)
             start = end
@@ -273,7 +283,9 @@ def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: E
         raise ValueError("Invalid graph input.")
     inv = open_inventory(repository_path, state_dir, pin.inventory)
     _check(inv, cancel)
-    saved = _read(inv._binding, _MANIFEST, pin.digest, _MAX_BYTES)
+    manifest = _prefix(_MANIFEST, pin.copy)
+    prefix = _prefix(_PAGE, pin.copy)
+    saved = _read(inv._binding, manifest, pin.digest, _MAX_BYTES)
     index = decode_local_json(saved.data, max_depth=6)
     if not isinstance(index, dict) or "tail" not in index:
         raise ValueError("Invalid graph manifest.")
@@ -282,12 +294,12 @@ def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: E
     paths = {r["path"]: (r["blob"], r["unique_module"]) for r in _entries(inv)}
     verifier = _Verifier(PROFILES[pin.profile], paths)
     pages: list[_Page] = []
-    stamps = [_remember(inv._binding, _MANIFEST, saved)]
+    stamps = [_remember(inv._binding, manifest, saved)]
     while current is not None:
         _check(inv, cancel)
-        observed, data = _read_page(inv, current)
+        observed, data = _read_page(inv, current, prefix)
         pages.append(current)
-        stamps.append(_remember(inv._binding, _PAGE, observed))
+        stamps.append(_remember(inv._binding, prefix, observed))
         for row in reversed(data["rows"]):
             _check(inv, cancel)
             verifier.accept(row)

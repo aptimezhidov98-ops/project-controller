@@ -3,13 +3,14 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
+from secrets import randbelow
 from shutil import disk_usage
 from tempfile import TemporaryFile
 from threading import Event
 from typing import IO
 
 from .context_imports import _module
-from .dependency_checkpoint import _Analysis, _entries, _restore
+from .dependency_checkpoint import _Analysis, _verify_complete
 from .dependency_graph import _candidate, _edge, _resolve_file, _symbols, _Targets
 from .dependency_inventory import InventoryPin, open_inventory
 from .dependency_metadata import (
@@ -101,18 +102,20 @@ def _emit_file(row: Record, targets: _Targets, writer: _Writer) -> None:
 
 
 def build_graph(repository_path: str, state_dir: str, pin: InventoryPin, *, checkpoint: str,
-                profile: str, byte_budget: int, cancel: Event | None = None) -> GraphPin:
+                profile: str, byte_budget: int, cancel: Event | None = None, rebuild: bool = False) -> GraphPin:
     """Budget includes scratch and graph bytes. Only a returned pin identifies a result."""
     if type(byte_budget) is not int or byte_budget <= 0 or not isinstance(profile, str) or profile not in PROFILES:
         raise ValueError("Invalid graph budget or profile.")
+    if type(rebuild) is not bool:
+        raise TypeError("Expected a boolean rebuild option.")
     inv = open_inventory(repository_path, state_dir, pin)
     work = _Analysis(inv, PROFILES[profile])
-    writer = _Writer(work, checkpoint, min(byte_budget, disk_usage(state_dir).free), cancel)
+    # An explicit rebuild never depends on or replaces existing graph objects.
+    copy = 1 + randbelow(2**63 - 1) if rebuild else 0
+    writer = _Writer(work, checkpoint, min(byte_budget, disk_usage(state_dir).free), cancel, copy=copy)
     writer.check()
     with TemporaryFile(dir=state_dir) as stream:
         facts = _Facts(stream, writer)
-        _restore(work, checkpoint, _entries(inv), cancel, collect=facts.collect)
-        if work.cursor != inv.total - inv.filtered:
-            raise ValueError("Graph requires a complete checkpoint.")
+        _verify_complete(work, checkpoint, cancel, collect=facts.collect)
         facts.resolve()
     return writer.finish()
