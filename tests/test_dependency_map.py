@@ -14,6 +14,14 @@ from project_controller import lesson_git_scope
 from project_controller.git_change_inventory import LocalGit
 
 
+def observed_listing(entries, limit=512):
+    from project_controller.dependency_listing import MapListing
+    result = MapListing()
+    for entry in sorted(entries, key=lambda row: row.path):
+        result.observe(entry.path, entry.blob, limit)
+    return result
+
+
 def canonical(value):
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -67,6 +75,32 @@ class DependencyMapTests(unittest.TestCase):
         path = self.state / f"dependency-map-{pin}.json"
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), pin)
         return path, pin
+
+    def test_large_historical_tree_publishes_and_reopens_only_after_verified_listing(self):
+        import subprocess
+
+        oid = self.repo.git("rev-parse", self.base + ":pkg/core.py")
+        prefix = ("100644 blob " + oid + "\t").encode()
+        raw = b"".join(prefix + f"file{i:05}.txt\0".encode() for i in range(4500)) + prefix + b"ok.py\0"
+        tree = subprocess.check_output((git_fixture.GIT, "mktree", "-z"), cwd=self.repo.root, input=raw).decode().strip()
+        historical = self.repo.git("commit-tree", tree, "-m", "other pinned tree")
+        first = self.call(historical, code=0)
+        index, pin = self.index(first)
+        self.assertEqual(first["coverage"]["total"], 1)
+        self.assertEqual(first["metrics"]["parse_attempts"], 1)
+        cached = self.call(historical, "--previous", index, pin, code=0)
+        self.assertEqual(cached["graph_sha256"], first["graph_sha256"])
+        self.assertEqual((cached["metrics"]["reused"], cached["metrics"]["read"]), (1, 0))
+
+        before = {p.name: p.read_bytes() for p in self.state.iterdir()}
+        from io import BytesIO
+        def incomplete(repo, tree, consume):
+            return consume(BytesIO(prefix + b"ok.py\0" + prefix + b"z.txt"))
+        with (patch.object(LocalGit, "read_map_tree", new=incomplete),
+              patch.object(LocalGit, "blobs", side_effect=AssertionError("premature blob read"))):
+            failed = self.call(historical, code=4)
+        self.assertIsNone(failed["index_sha256"])
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.state.iterdir()})
 
     def test_graph_spans_reverse_and_forward_worklist_and_unknown_regions(self):
         report = self.call(self.base, "--focus", "pkg/core.py", code=4)
@@ -204,7 +238,7 @@ class DependencyMapTests(unittest.TestCase):
         entries = [TreePythonFile(f"pkg/{name}.py", oid) for name, oid in (
             ("empty", empty), ("absent", absent), ("nonblob", wrong_kind), ("wrong", wrong_digest), ("oversized", too_large))]
         repository = LocalGit(str(self.repo.root))
-        with (patch.object(repository, "python_files", return_value=entries),
+        with (patch.object(dependency_map, "_map_listing", return_value=observed_listing(entries)),
               patch.object(repository, "blobs", return_value={empty: b"", absent: None, wrong_kind: None,
                                                                 wrong_digest: b"bad bytes", too_large: b"x" * (MAX_SOURCE_BYTES+1)}) as batch,
               patch.object(repository, "blob", side_effect=AssertionError("unexpected fallback"))):
@@ -229,7 +263,7 @@ class DependencyMapTests(unittest.TestCase):
         repository = LocalGit(str(self.repo.root))
         listing = [TreePythonFile("secrets/private.py", filtered), TreePythonFile("pkg/core/__init__.py", omitted),
                    TreePythonFile("pkg/core.py", oid)]
-        with (patch.object(repository, "python_files", return_value=listing), patch.object(dependency_map, "_MAX_FILES", 1),
+        with (patch.object(dependency_map, "_map_listing", return_value=observed_listing(listing, 1)),
               patch.object(repository, "blobs", return_value={oid: data}) as batch):
             files, counts, metrics = dependency_map._scan(repository, self.repo.git("rev-parse", self.base + "^{tree}"), None)
         self.assertEqual(len(files), 1)

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import BinaryIO, Literal
+from typing import IO, Literal, TypeVar
 
 from .git_blob_batch import exact_oid as exact_oid
 from .git_blob_batch import read_blob_batch
@@ -24,6 +24,7 @@ COMPARISON_SECONDS = 25
 _MAX_PATH_BYTES = 512
 _MODES = {"000000", "100644", "100755", "120000", "160000"}
 _ZERO = "0" * 40
+_T = TypeVar("_T")
 _Status = Literal["added", "modified", "deleted", "type_changed"]
 _STATUS: dict[str, _Status] = {
     "A": "added", "M": "modified", "D": "deleted", "T": "type_changed",
@@ -82,7 +83,7 @@ def _environment() -> dict[str, str]:
 
 
 @contextmanager
-def _git_stdin(data: bytes | None) -> Iterator[BinaryIO | int]:
+def _git_stdin(data: bytes | None) -> Iterator[IO[bytes] | int]:
     if data is None:
         yield subprocess.DEVNULL
         return
@@ -95,6 +96,17 @@ def _git_stdin(data: bytes | None) -> Iterator[BinaryIO | int]:
 
 def _run_git(executable: str, root: Path, args: tuple[str, ...], limit: int, deadline: float,
              *, input_data: bytes | None = None) -> bytes:
+    def bounded(stream: IO[bytes]) -> bytes:
+        output = stream.read(limit + 1)
+        if len(output) > limit:
+            raise InventoryError("Local Git output exceeds the comparison limit.")
+        return output
+
+    return _consume_git(executable, root, args, bounded, deadline, input_data=input_data)
+
+
+def _consume_git(executable: str, root: Path, args: tuple[str, ...], consume: Callable[[IO[bytes]], _T],
+                 deadline: float, *, input_data: bytes | None = None) -> _T:
     command = [executable, "--no-pager", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", *args]
     with (_git_stdin(input_data) as stdin,
           subprocess.Popen(command, cwd=root, env=_environment(), stdin=stdin,
@@ -103,11 +115,9 @@ def _run_git(executable: str, root: Path, args: tuple[str, ...], limit: int, dea
         if stream is None:
             raise InventoryError("Cannot read local Git output.")
         with ThreadPoolExecutor(max_workers=1) as reader:
-            pending = reader.submit(stream.read, limit + 1)
             try:
+                pending = reader.submit(consume, stream)
                 output = pending.result(timeout=max(0, deadline - monotonic()))
-                if len(output) > limit:
-                    raise InventoryError("Local Git output exceeds the comparison limit.")
                 if process.wait(timeout=max(0, deadline - monotonic())) != 0:
                     raise InventoryError("Local Git could not read the pinned objects.")
             except (ReaderTimeout, subprocess.TimeoutExpired) as error:
@@ -355,6 +365,19 @@ class LocalGit:
         output = self._read(("ls-tree", "-r", "-z", "--full-tree", tree, "--"), 256 * 1024)
         return [_tree_python_file(row) for row in output.split(b"\0") if row.endswith(b".py")]
 
+    def read_map_tree(self, tree: str, consume: Callable[[IO[bytes]], _T]) -> _T:
+        """Consume the exact recursive listing; return only after exit and root checks."""
+        if not exact_oid(tree):
+            raise InventoryError("Invalid local tree identity.")
+        deadline = self._read_deadline()
+        result = _consume_git(self.executable, self.root, ("ls-tree", "-r", "-z", "--full-tree", tree, "--"),
+                              consume, deadline)
+        if self._root_check is not None:
+            self._root_check()
+        if monotonic() >= deadline:
+            raise InventoryError("Local Git comparison deadline exceeded.")
+        return result
+
     def blob(self, oid: str, limit: int) -> bytes:
         if not exact_oid(oid):
             raise InventoryError("Expected a complete blob ID.")
@@ -367,13 +390,16 @@ class LocalGit:
 
         return read_blob_batch(oids, limit, batch_read)
 
-    def _read(self, args: tuple[str, ...], limit: int, *, input_data: bytes | None = None) -> bytes:
+    def _read_deadline(self) -> float:
         now = monotonic()
         if now >= self.deadline:
             raise InventoryError("Local Git comparison deadline exceeded.")
         if self._root_check is not None:
             self._root_check()
-        output = _run_git(self.executable, self.root, args, limit, min(self.deadline, now + _TIMEOUT_SECONDS),
+        return min(self.deadline, now + _TIMEOUT_SECONDS)
+
+    def _read(self, args: tuple[str, ...], limit: int, *, input_data: bytes | None = None) -> bytes:
+        output = _run_git(self.executable, self.root, args, limit, self._read_deadline(),
                           input_data=input_data)
         if self._root_check is not None:
             self._root_check()

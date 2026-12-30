@@ -1594,6 +1594,13 @@ same invocation for report construction, not across calls. `--focus pkg/module.p
 review root. The prior tree also supplies a comparison: additions, deletions,
 mode changes and renames (delete/add), including safe non-Python changed paths.
 
+For the dependency map only, the complete pinned Git tree listing is read in
+chunks before any source blob is opened. The 256 KiB limit is per tree record,
+not per checkout. Non-Python names do not consume the 512 analyzed file slots;
+later Python paths still count towards omissions and module ambiguity. An
+omitted focus is not reported as analyzed. Malformed or unfinished listings
+are not usable. Quick context/manifest modes retain their existing limits.
+
 Default stdout is a short JSON summary with counts, exact local relative
 artifact names, byte sizes and SHA-256 pins. The complete bounded report is
 saved beside its index as `dependency-report-PIN.json`; add `--full` to print
