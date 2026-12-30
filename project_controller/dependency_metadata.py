@@ -226,8 +226,8 @@ def _calls(tree: ast.Module, module: str, aliases: dict[str, tuple[str, str, int
     return found
 
 
-def _function_rows(tree: ast.Module, bindings: Counter[str], issues: set[str]) -> list:
-    locations, issue = map_definition_locations(tree)
+def _function_rows(tree: ast.Module, bindings: Counter[str], issues: set[str], *, propagate_memory: bool) -> list:
+    locations, issue = map_definition_locations(tree, propagate_memory=propagate_memory)
     if issue is not None:
         issues.add(issue)
         if issue != "function_limit":
@@ -245,14 +245,15 @@ def _function_rows(tree: ast.Module, bindings: Counter[str], issues: set[str]) -
     return functions
 
 
-def parse_file(path: str, oid: str, data: bytes, *, profile: DependencyProfile = COMPACT_PROFILE) -> Record:
-    tree, parse_issues = parse_python_source(data, max_tokens=profile.max_tokens)
+def parse_file(path: str, oid: str, data: bytes, *, profile: DependencyProfile = COMPACT_PROFILE,
+               propagate_memory: bool = False) -> Record:
+    tree, parse_issues = parse_python_source(data, max_tokens=profile.max_tokens, propagate_memory=propagate_memory)
     if tree is None:
         return empty_file(path, oid, "unparsed", min(parse_issues, default="unparseable_source"))
     issues: set[str] = set()
     imports, aliases = _imports(tree, path, issues)
     bindings, all_calls = _binding_facts(tree, issues)
-    functions = _function_rows(tree, bindings, issues)
+    functions = _function_rows(tree, bindings, issues, propagate_memory=propagate_memory)
     module = _module(path)
     calls = _calls(tree, module, aliases, functions, bindings, all_calls, issues) if module and safe_module(module) else []
     return {"path": path, "blob": oid, "status": "parsed", "unique_module": False,

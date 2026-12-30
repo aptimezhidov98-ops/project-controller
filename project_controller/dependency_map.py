@@ -74,13 +74,13 @@ class _Binding:
         return sha(canonical([asdict(self.repository), asdict(self.state)]))
 
 
-def _bind(repository: str, directory: str) -> tuple[_Binding, LocalGit, LessonGitScope]:
+def _bind(repository: str, directory: str, *, deadline: float | None = None) -> tuple[_Binding, LocalGit, LessonGitScope]:
     root, state = bind_local_directory(repository), bind_local_directory(directory)
     a, b = Path(root.path), Path(state.path)
     if a.is_relative_to(b) or b.is_relative_to(a) or (root.device, root.inode) == (state.device, state.inode):
         raise ValueError("State and repository must be separate.")
     binding = _Binding(root, state)
-    git = LocalGit(root.path, root_check=binding.confirm)
+    git = LocalGit(root.path, root_check=binding.confirm, deadline=deadline)
     return binding, git, LessonGitScope.bind(git, state)
 
 
@@ -170,17 +170,27 @@ def _confirm_prior_suggestions(prior: Record, profile: DependencyProfile) -> Gra
     return graph
 
 
-def _check_deadline(repository: LocalGit, *, reserve: float = 0) -> None:
-    if monotonic() >= repository.deadline - reserve:
-        raise DependencyLimit("Local dependency observation deadline exceeded.")
+class StepExpired(DependencyLimit):
+    """The current step exhausted its time or its publication reserve."""
 
 
-def _read_file(path: str, oid: str, data: bytes | None, profile: DependencyProfile) -> Record:
+def _check_deadline(repository: LocalGit, *, reserve: float = 0) -> float:
+    now = monotonic()
+    if now >= repository.deadline - reserve:
+        raise StepExpired("Local dependency observation deadline exceeded.")
+    return now
+
+
+def _read_file(path: str, oid: str, data: bytes | None, profile: DependencyProfile, *, managed: bool = False) -> Record:
     try:
         if data is None or len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
             raise ValueError("Unconfirmed blob bytes.")
+        if managed:
+            return parse_file(path, oid, data, profile=profile, propagate_memory=True)
         return parse_file(path, oid, data, profile=profile)
     except _ERRORS:
+        if managed and data is not None:
+            raise
         return empty_file(path, oid, "unreadable", "read_unavailable_or_size_limit")
 
 
@@ -189,15 +199,19 @@ def _cached_file(entry: TreePythonFile, old: dict[str, Record]) -> Record | None
     return existing if existing and existing["blob"] == entry.blob and existing["status"] == "parsed" else None
 
 
-def _read_windows(repository: LocalGit, entries: list[TreePythonFile], old: dict[str, Record]) -> Iterator[tuple[TreePythonFile, Record | None, bytes | None]]:
+def _read_windows(repository: LocalGit, entries: list[TreePythonFile], old: dict[str, Record], *,
+                  width: int = _MAX_OBJECTS, managed: bool = False) -> Iterator[tuple[TreePythonFile, Record | None, bytes | None]]:
     # Only the current bounded window is prefetched. Cached paths and
     # unsupported entries do not request blobs; equal OIDs still get separate
     # path-dependent parses in _scan. Group errors abort the observation.
-    for offset in range(0, len(entries), _MAX_OBJECTS):
+    for offset in range(0, len(entries), width):
         _check_deadline(repository, reserve=1)
-        prepared = [(entry, _cached_file(entry, old)) for entry in entries[offset:offset + _MAX_OBJECTS]]
+        prepared = [(entry, _cached_file(entry, old)) for entry in entries[offset:offset + width]]
         oids = tuple(dict.fromkeys(entry.blob for entry, existing in prepared if entry.blob is not None and existing is None))
-        found = repository.blobs(oids, MAX_SOURCE_BYTES) if oids else {}
+        if managed and oids:
+            found = repository.blobs(oids, MAX_SOURCE_BYTES, require_present=True)
+        else:
+            found = repository.blobs(oids, MAX_SOURCE_BYTES) if oids else {}
         if set(found) != set(oids):
             raise ValueError("Unconfirmed local Git batch slots.")
         for entry, existing in prepared:
@@ -352,6 +366,8 @@ def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
     pin = sha(data)
     name = f"{prefix}-{pin}.json"
     path = str(Path(binding.state.path) / name)
+    def before_publish() -> None:
+        _check_deadline(scope.repository)
     def current() -> None:
         _check_deadline(scope.repository)
         scope.confirm()
@@ -371,7 +387,7 @@ def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
         Path(path).lstat()
     except FileNotFoundError:
         return publish_plan_bytes(binding.state, path, data, current=current, reopen=reopen, max_bytes=max_bytes,
-                                  before_publish=lambda: _check_deadline(scope.repository))
+                                  before_publish=before_publish)
     return reopen()
 
 

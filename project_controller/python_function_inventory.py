@@ -168,12 +168,14 @@ class _MapDefinitions(_Definitions):
 MAP_FUNCTION_LIMIT = 128
 
 
-def map_definition_locations(tree: ast.Module) -> tuple[dict[str, DefinitionLocation], str | None]:
+def map_definition_locations(tree: ast.Module, *, propagate_memory: bool = False) -> tuple[dict[str, DefinitionLocation], str | None]:
     """Inspect all scoped names before retaining a deterministic safe prefix."""
     result = _MapDefinitions()
     try:
         result.visit(tree)
-    except (RecursionError, MemoryError):
+    except (RecursionError, MemoryError) as error:
+        if propagate_memory and isinstance(error, MemoryError):
+            raise
         return {}, "source_too_complex"
     if result.issue is not None:
         return {}, result.issue

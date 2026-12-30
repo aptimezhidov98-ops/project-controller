@@ -3,15 +3,23 @@
 import hashlib
 import io
 from collections.abc import Iterator
+from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryFile
+from threading import Event
+from time import monotonic
 from typing import IO
 
 from .dependency_listing import _PYTHON_ROWS, MapListing, observe_listing
 from .dependency_map import _bind, _Binding, _check_deadline, _publish
 from .dependency_metadata import DependencyLimit, Record, canonical, safe_path
-from .git_change_inventory import TreePythonFile, exact_oid
+from .git_change_inventory import (
+    COMPARISON_SECONDS,
+    LocalGit,
+    TreePythonFile,
+    exact_oid,
+)
 from .json_input import decode_local_json
 from .lesson_git_scope import LessonGitScope
 from .lessons import _read_private
@@ -210,6 +218,19 @@ def _confirm_stamps(binding: _Binding, scope: LessonGitScope, stamps: tuple[tupl
     _check_deadline(scope.repository)
 
 
+def _deadline(seconds: float | None) -> float | None:
+    if seconds is None:
+        return None
+    if type(seconds) not in (int, float) or not 1 < seconds <= COMPARISON_SECONDS:
+        raise ValueError("A step must allow the one-second reserve and fit the comparison budget.")
+    return monotonic() + seconds
+
+
+def _advanced(repository: LocalGit, seconds: float | None) -> None:
+    if seconds is not None:
+        repository.deadline = _check_deadline(repository) + seconds
+
+
 @dataclass(frozen=True)
 class OpenInventory:
     pin: InventoryPin
@@ -220,6 +241,16 @@ class OpenInventory:
     _binding: _Binding
     _scope: LessonGitScope
     _stamps: tuple[tuple[str, FileStamp], ...]
+    step_seconds: float | None = None
+
+    def advanced(self) -> None:
+        """Only after a distinct, completed unit. Never renew an expired step."""
+        _advanced(self._scope.repository, self.step_seconds)
+
+    def resume(self) -> None:
+        """Start the next unit after yielding a verified result to the caller."""
+        if self.step_seconds is not None:
+            self._scope.repository.deadline = monotonic() + self.step_seconds
 
     def page(self, index: int) -> list[Record]:
         """Read one verified part. Confirm all stamps again before finalizing derived work."""
@@ -237,9 +268,12 @@ class OpenInventory:
         _confirm_stamps(self._binding, self._scope, self._stamps)
 
 
-def open_inventory(repository_path: str, state_dir: str, pin: InventoryPin) -> OpenInventory:
+def open_inventory(repository_path: str, state_dir: str, pin: InventoryPin, *,
+                   step_seconds: float | None = None, cancel: Event | None = None) -> OpenInventory:
     """Verify all parts once against a trusted expected observation pin, without re-listing Git."""
-    binding, repository, scope = _bind(repository_path, state_dir)
+    if cancel is not None and cancel.is_set():
+        raise CancelledError
+    binding, repository, scope = _bind(repository_path, state_dir, deadline=_deadline(step_seconds))
     if pin.binding != binding.digest or not exact_oid(pin.tree) or repository.tree(pin.commit) != pin.tree:
         raise ValueError("Inventory input binding unconfirmed.")
     observed = _read(binding, _MANIFEST, pin.digest, _MANIFEST_BYTES)
@@ -248,6 +282,8 @@ def open_inventory(repository_path: str, state_dir: str, pin: InventoryPin) -> O
     digest = hashlib.sha256()
     previous = ""
     for part in parts:
+        if cancel is not None and cancel.is_set():
+            raise CancelledError
         _check_deadline(repository)
         observed, rows = _read_part(binding, part)
         for row in rows:
@@ -256,8 +292,10 @@ def open_inventory(repository_path: str, state_dir: str, pin: InventoryPin) -> O
             previous = row["path"]
         digest.update(observed.data)
         stamps.append(_remember(binding, _PART, observed))
+        _advanced(repository, step_seconds)
     if digest.hexdigest() != value["inventory_sha256"]:
         raise ValueError("Inventory digest unconfirmed.")
-    result = OpenInventory(pin, value["total"], value["filtered"], digest.hexdigest(), parts, binding, scope, tuple(stamps))
+    result = OpenInventory(pin, value["total"], value["filtered"], digest.hexdigest(), parts, binding, scope, tuple(stamps), step_seconds)
     result.confirm()
+    result.advanced()
     return result

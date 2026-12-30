@@ -92,7 +92,8 @@ def _within_limits(source: str, max_tokens: int) -> bool:
     return True
 
 
-def parse_python_source(data: bytes, *, max_tokens: int = MAX_TOKENS) -> tuple[ast.Module | None, set[str]]:
+def parse_python_source(data: bytes, *, max_tokens: int = MAX_TOKENS,
+                        propagate_memory: bool = False) -> tuple[ast.Module | None, set[str]]:
     """Parse bounded Python 3.10 syntax without executing source or printing diagnostics."""
     try:
         source = _text(data)
@@ -109,7 +110,11 @@ def parse_python_source(data: bytes, *, max_tokens: int = MAX_TOKENS) -> tuple[a
             tree = ast.parse(source, feature_version=PYTHON_GRAMMAR)
     except (SyntaxError, ValueError, tokenize.TokenError):
         return None, {"unparseable_source"}
-    except (RecursionError, MemoryError):
+    except MemoryError:
+        if propagate_memory:
+            raise
+        return None, {"source_too_complex"}
+    except RecursionError:
         return None, {"source_too_complex"}
 
     return tree, set()
