@@ -1638,6 +1638,39 @@ Existing Git deadlines apply to an iterator session. A complete traversal
 can include filtered, unsupported, unreadable and unparsed files. It does
 not resolve a cross-part graph or authorize a change. The CLI is unchanged.
 
+The internal `dependency_join.build_graph` accepts repository and state paths,
+an inventory pin, a complete trusted checkpoint digest, its profile and a
+positive byte budget covering scratch data and graph documents. Restore
+damaged facts with `analysis_steps` first. The first pass checks every fact
+against the inventory and indexes module locations, including ambiguous
+and unsupported entries. The second pass resolves imports and calls across
+all parts. Test references are lexical edges from test paths. Candidate
+imports remain separate. Each new tree requires its own checkpoint and
+fresh resolution, including unchanged callers. Previous pins describe
+historical trees and are never merged into the current graph.
+
+Keep the returned GraphPin independently. Pass it to
+`dependency_snapshot.open_graph(repository_path, state_dir, pin)` to check
+the complete v2 manifest and page chain before use. Each reference records
+a start row, count, byte size and digest. Each page holds at most 20,000
+records and 16 MiB. Edges precede their source file summary and can cross
+page boundaries. Identical edges count once even across a page break.
+`graph.counts` includes filtered and uncertain files. Iterate
+`graph.pages()` for (rows, cursor) pairs and resume with
+`graph.pages(cursor)` at a verified boundary in the same graph.
+Only an exhausted scan covers all pages. Missing links never establish
+independence. A checked digest establishes integrity relative to a trusted
+build, without redoing lexical analysis or proving runtime behavior.
+
+The module directory and page references grow with the number of files
+and pages. Fact data uses a temporary file with verified records. Limits
+of the input inventory (65,536 Python entries), analysis profile and
+existing session deadline still apply. An Event can cancel work between
+records. Failure can leave immutable unreferenced pages. No latest pointer,
+automatic continuation, user-facing command or v1 format changes are
+included. Run the focused checks from the repository root with
+`python -B -m unittest discover -s tests -p "test_dependency_join.py"`.
+
 The private `visit_change_pages` helper observes the entire raw diff for one
 pinned commit pair, including non-Python paths. It reads at most 192 KiB at a
 time and stages the verified stream in an anonymous temporary file within a

@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from .dependency_graph import _MAX_EDGES, _node
+from .dependency_graph import _MAX_EDGES, _node, _valid_edge
 from .dependency_map import (
     _ERRORS,
     _MAX_BYTES,
@@ -23,7 +23,6 @@ from .dependency_metadata import (
     profile_for_analyzer,
     safe_name,
     safe_path,
-    span,
 )
 from .git_change_inventory import MAX_CHANGES, LocalGit, exact_oid
 from .json_input import decode_local_json
@@ -42,8 +41,6 @@ _REPORT_KEYS = {"schema_version", "kind", "analyzer", "status", "authority", "ev
                 "source_observations", "suggestions", "relevant_paths", "affected_paths", "edges",
                 "candidate_edges", "historical_edges", "functions", "test_references", "review_worklist",
                 "outside_scope_unexamined", "index_sha256", "index_bytes", "output_bytes"}
-_NODE_KEYS = {"id", "path", "blob", "name", "qualified_name", "span"}
-_EDGE_KEYS = {"kind", "source", "target", "span", "evidence"}
 _REGIONS = {"non_python_and_shared_resources_not_analyzed", "unobserved_runtime_and_semantics",
             "outside_selected_scope_not_proven_unrelated", "unexamined_or_redacted_inventory", "focus_not_observed"}
 _WORK_REASONS = _ISSUES | {"potentially_affected", "forward_dependency_context", "candidate_scope_unconfirmed"}
@@ -141,24 +138,10 @@ def _nodes(index: Record, profile: DependencyProfile) -> dict[str, Record]:
     return nodes
 
 
-def _node_shape(row: Record, profile: DependencyProfile) -> bool:
-    return (_row(row, _NODE_KEYS) and _py_path(row["path"]) and exact_oid(row["blob"])
-            and ((row["name"] == "<module>" and row["span"] is None) or (safe_name(row["name"]) and span(row["span"])))
-            and row == _node(row, row["name"], row["span"], profile=profile))
-
-
 def _edge_shape(row: Record, nodes: dict[str, Record] | None, selected: set[str], profile: DependencyProfile, *, candidate: bool) -> bool:
-    if not (_row(row, _EDGE_KEYS) and span(row["span"]) and _node_shape(row["source"], profile) and _node_shape(row["target"], profile)):
-        return False
-    source, target = row["source"], row["target"]
-    if any(node["path"] not in selected or (nodes is not None and nodes.get(node["id"]) != node) for node in (source, target)):
-        return False
-    if candidate:
-        return (row["kind"] == "candidate_import" and row["evidence"] == "unconfirmed_lexical_candidate"
-                and source["name"] == target["name"] == "<module>")
-    return (row["evidence"] == "unique_lexical_not_runtime"
-            and ((row["kind"] == "import" and source["name"] == "<module>")
-                 or (row["kind"] == "call" and target["name"] != "<module>")))
+    return (_valid_edge(row, profile, candidate=candidate)
+            and all(node["path"] in selected and (nodes is None or nodes.get(node["id"]) == node)
+                    for node in (row["source"], row["target"])))
 
 
 def _edges(report: Record, nodes: dict[str, Record], profile: DependencyProfile) -> bool:

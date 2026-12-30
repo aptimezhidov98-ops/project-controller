@@ -1,6 +1,7 @@
 """Resolve metadata against one complete observed module inventory, lexical only."""
 
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .context_imports import _module
@@ -11,12 +12,17 @@ from .dependency_metadata import (
     Record,
     canonical,
     safe_module,
+    safe_name,
+    safe_path,
     sha,
     span,
 )
+from .git_change_inventory import exact_oid
 from .source_paths import is_test_path
 
 _MAX_EDGES = 20000
+_NODE_KEYS = {"id", "path", "blob", "name", "qualified_name", "span"}
+_EDGE_KEYS = {"kind", "source", "target", "span", "evidence"}
 
 
 @dataclass(frozen=True)
@@ -33,6 +39,25 @@ def _node(file: Record, name: str, location: list[int] | None, *, profile: Depen
     qualified = (module if name == "<module>" else f"{module}.{name}") if module and safe_module(module) else None
     return {"id": identity, "path": file["path"], "blob": file["blob"], "name": name, "qualified_name": qualified,
             "span": location}
+
+
+def _node_shape(row: Record, profile: DependencyProfile) -> bool:
+    return (isinstance(row, dict) and set(row) == _NODE_KEYS and safe_path(row["path"])
+            and row["path"].endswith(".py") and exact_oid(row["blob"])
+            and ((row["name"] == "<module>" and row["span"] is None) or (safe_name(row["name"]) and span(row["span"])))
+            and row == _node(row, row["name"], row["span"], profile=profile))
+
+
+def _valid_edge(row: Record, profile: DependencyProfile, *, candidate: bool) -> bool:
+    if not (isinstance(row, dict) and set(row) == _EDGE_KEYS and span(row["span"]) and _node_shape(row["source"], profile) and _node_shape(row["target"], profile)):
+        return False
+    source, target = row["source"], row["target"]
+    if candidate:
+        return (row["kind"] == "candidate_import" and row["evidence"] == "unconfirmed_lexical_candidate"
+                and source["name"] == target["name"] == "<module>")
+    return (row["evidence"] == "unique_lexical_not_runtime"
+            and ((row["kind"] == "import" and source["name"] == "<module>")
+                 or (row["kind"] == "call" and target["name"] != "<module>")))
 
 
 def _edge(kind: str, source: Record, target: Record, location: list[int]) -> Record:
@@ -81,47 +106,67 @@ class _Emissions:
         else:
             self.edges.append(_edge(kind, source, target, location))
 
-    def possible(self, source: Record, options: list[Record], location: list[int]) -> None:
-        for option in options:
-            self.add("candidate_import", source, option, location)
+
+@dataclass(frozen=True)
+class _Targets:
+    module: Callable[[str], Record | None]
+    function: Callable[[tuple[str, str]], Record | None]
+    options: Callable[[str], list[Record]]
+    conflicts: Callable[[str], bool]
 
 
-def _imports(file: Record, source: Record, modules: dict[str, Record], functions: dict[tuple[str, str], Record],
-             possibilities: dict[str, list[Record]], emissions: _Emissions, issues: set[str]) -> None:
+_Add = Callable[[str, Record, Record, list[int]], None]
+
+
+def _imports(file: Record, source: Record, targets: _Targets, add: _Add, issues: set[str]) -> None:
+    def possible(module: str, position: list[int]) -> None:
+        for option in targets.options(module):
+            add("candidate_import", source, option, position)
+
     for module, members, location in file["imports"]:
-        target = modules.get(module)
+        target = targets.module(module)
         if target is None:
             issues.add("module_unavailable")
-            emissions.possible(source, possibilities.get(module, []), location)
+            possible(module, location)
             # A missing or ambiguous package parent does not erase a known
             # child-module possibility (including namespace packages).
             for member in members:
-                emissions.possible(source, possibilities.get(f"{module}.{member}", []), location)
+                possible(f"{module}.{member}", location)
             if members:
                 issues.add("member_unresolved")
             continue
-        emissions.add("import", source, target, location)
+        add("import", source, target, location)
         for member in members:
-            function = functions.get((module, member))
-            submodule = modules.get(f"{module}.{member}")
-            if function is not None and submodule is None:
-                emissions.add("import", source, function, location)
+            function = targets.function((module, member))
+            if function is not None and not targets.conflicts(f"{module}.{member}"):
+                add("import", source, function, location)
             else:
                 # A literal from-import can mean an attribute/re-export or a
                 # child module. Preserve candidates without mechanical claims.
                 issues.add("member_unresolved")
-                emissions.possible(source, possibilities.get(f"{module}.{member}", []), location)
+                possible(f"{module}.{member}", location)
 
 
-def _calls(file: Record, by_file: dict[tuple[str, str], Record], modules: dict[str, Record],
-           functions: dict[tuple[str, str], Record], emissions: _Emissions, issues: set[str]) -> None:
+def _calls(file: Record, by_file: dict[tuple[str, str], Record], targets: _Targets,
+           add: _Add, issues: set[str]) -> None:
     for name, module, member, location in file["calls"]:
         source = by_file.get((file["path"], name))
-        target = functions.get((module, member))
-        if source is None or target is None or f"{module}.{member}" in modules:
+        target = targets.function((module, member))
+        if source is None or target is None or targets.conflicts(f"{module}.{member}"):
             issues.add("call_target_unresolved")
             continue
-        emissions.add("call", source, target, location)
+        add("call", source, target, location)
+
+
+def _resolve_file(file: Record, by_file: dict[tuple[str, str], Record], targets: _Targets, add: _Add) -> set[str]:
+    reasons = set(file["issues"])
+    if not file["unique_module"]:
+        reasons.add("module_ambiguous")
+    source = by_file.get((file["path"], "<module>"))
+    if source is not None:
+        _imports(file, source, targets, add, reasons)
+        _calls(file, by_file, targets, add, reasons)
+    return reasons
 
 
 def resolve(files: list[Record], *, profile: DependencyProfile = COMPACT_PROFILE) -> Graph:
@@ -133,17 +178,11 @@ def resolve(files: list[Record], *, profile: DependencyProfile = COMPACT_PROFILE
         module = _module(path)
         if name == "<module>" and module and safe_module(module):
             possibilities[module].append(node)
+    targets = _Targets(modules.get, functions.get, lambda key: possibilities.get(key, []), modules.__contains__)
     for file in files:
-        label = file["path"]
-        reasons = set(file["issues"])
-        if not file["unique_module"]:
-            reasons.add("module_ambiguous")
-        source = by_file.get((label, "<module>"))
-        if source is not None:
-            _imports(file, source, modules, functions, possibilities, emissions, reasons)
-            _calls(file, by_file, modules, functions, emissions, reasons)
+        reasons = _resolve_file(file, by_file, targets, emissions.add)
         if reasons:
-            issues[label] = reasons
+            issues[file["path"]] = reasons
     def distinct(values: list[Record]) -> list[Record]:
         rows = {canonical(edge): edge for edge in values}
         return [rows[key] for key in sorted(rows)]
