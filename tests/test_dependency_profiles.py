@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -196,12 +197,27 @@ class DependencyProfileTests(unittest.TestCase):
             old["id"] = hashlib.sha256(canonical([compact["analyzer"], old["path"], old["blob"], old["name"], old["span"]])).hexdigest()
             self.assertEqual(self._links(self._repin(wrong_history, index), "pkg/use.py", "wrapper")["status"], "recheck")
 
-    def test_broad_keeps_first_512_sorted_paths_and_no_outside_cap_read(self):
+    def _cap_revision(self):
+        # Keep distinct blobs for the read-order assertions. Import one pack
+        # without staging hundreds of individual files on the Windows runner.
+        stream = bytearray(b"commit refs/heads/cap-fixture\n"
+                           b"committer Fixture <fixture@example.test> 1000000000 +0000\n"
+                           b"data 3\ncap\nfrom " + self.fixture.base.encode() + b"\n")
         for i in range(513):
-            self.repo.put(f"cap/entry_{i:04}.py", f"def value():\n    return {i}\n".encode())
-        revision = self.repo.commit()
+            body = f"def value():\n    return {i}\n".encode()
+            stream.extend(f"M 100644 inline cap/entry_{i:04}.py\ndata {len(body)}\n".encode())
+            stream.extend(body)
+        stream.extend(b"\ndone\n")
+        subprocess.run((git_fixture.GIT, "fast-import", "--quiet", "--done"), cwd=self.repo.root,
+                       input=bytes(stream), timeout=10, check=True)
+        return self.repo.git("rev-parse", "refs/heads/cap-fixture")
+
+    def test_broad_keeps_first_512_sorted_paths_and_no_outside_cap_read(self):
+        revision = self._cap_revision()
         git = LocalGit(str(self.repo.root))
         listing = sorted((entry for entry in git.python_files(git.tree(revision)) if safe_path(entry.path)), key=lambda row: row.path)
+        self.assertEqual([entry.path for entry in listing[:513]], [f"cap/entry_{i:04}.py" for i in range(513)])
+        self.assertEqual(len({entry.blob for entry in listing[:513]}), 513)
         actual = LocalGit.blobs
         calls = []
         def read(repo, oids, limit):
