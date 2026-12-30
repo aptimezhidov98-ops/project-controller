@@ -2,7 +2,7 @@
 
 import os
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass, field, replace
 from itertools import chain, islice
@@ -193,14 +193,17 @@ def _existing(inventory: OpenInventory, part: _Part, stamp: FileStamp | None) ->
     return observed if observed.digest == part.sha256 else None
 
 
-def _restore_part(work: _Analysis, part: _Part, entries: list[Record], cancel: Event | None) -> None:
+def _restore_part(work: _Analysis, part: _Part, entries: list[Record], cancel: Event | None,
+                  *, repair: bool) -> list[Record]:
     observed = _existing(work.inventory, part, _inspect(work.inventory, part))
     if observed is None:
+        if not repair:
+            raise ValueError("Restore damaged facts before resolving a graph.")
         rows = work.analyze(entries, cancel)
         if _cancelled(cancel):
             raise CancelledError
         work.persist(rows, repair=part)
-        return
+        return rows
     rows = decode_local_json(observed.data, max_depth=8)
     if not isinstance(rows, list) or len(rows) != part.count or canonical(rows) != observed.data:
         raise ValueError("Invalid analysis part.")
@@ -209,9 +212,11 @@ def _restore_part(work: _Analysis, part: _Part, entries: list[Record], cancel: E
                 or any(row[key] != value for key, value in entry.items())):
             raise ValueError("Analysis does not match the pinned inventory.")
     work.record(part, observed, rows)
+    return rows
 
 
-def _restore(work: _Analysis, digest: str, entries: Iterator[Record], cancel: Event | None) -> None:
+def _restore(work: _Analysis, digest: str, entries: Iterator[Record], cancel: Event | None,
+             *, collect: Callable[[Record], None] | None = None) -> None:
     inv = work.inventory
     saved = _read(inv._binding, _INDEX, digest, _MAX_BYTES)
     index = decode_local_json(saved.data, max_depth=6)
@@ -232,7 +237,11 @@ def _restore(work: _Analysis, digest: str, entries: Iterator[Record], cancel: Ev
         if _cancelled(cancel):
             raise CancelledError
         _check_deadline(inv._scope.repository)
-        _restore_part(work, part, list(islice(entries, part.count)), cancel)
+        rows = _restore_part(work, part, list(islice(entries, part.count)), cancel, repair=collect is None)
+        if collect is not None:
+            for row in rows:
+                collect(row)
+        del rows
     if work.document(parts) != saved.data:
         raise ValueError("Checkpoint counters or schema unconfirmed.")
 
