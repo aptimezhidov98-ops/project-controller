@@ -1616,6 +1616,28 @@ and counts. Hashes prove integrity relative to that pin, not provenance of
 an arbitrary self-pinned manifest. The ordinary v1 report still limits analysis
 to 512 files; persisted inventory is not yet a resumable map or proof of coverage.
 
+The internal `dependency_checkpoint.analysis_steps` iterator uses that trusted
+inventory to save resumable per-file facts separately from the v1 report.
+Choose a current map profile and a step of 1–512 files. An output part ends
+at a file boundary and fits within 16 MiB. Keep each returned checkpoint
+digest outside the derived files. Pass the last trusted digest as `previous`
+with the same inventory pin and profile to resume. The iterator checks the
+physical binding, commit, tree, inventory hash, analyzer parameters and each
+ordered part against the inventory, including paths, blob IDs and global
+module uniqueness. It recomputes counts, skip reasons and the next file.
+A different input requires a fresh traversal. A digest supplied by the
+artifact itself cannot establish trust.
+
+A cooperative stop between files can yield a shorter part. Abrupt termination
+may repeat work since the last yielded digest. Missing or damaged facts are
+rebuilt only when the replacement matches the trusted size and digest.
+Replacements use a separate name. Invalid checkpoints, unsafe files and
+changed inputs fail closed. As with inventory pages, an interruption can
+leave unreferenced artifacts. No latest pointer is advanced automatically.
+Existing Git deadlines apply to an iterator session. A complete traversal
+can include filtered, unsupported, unreadable and unparsed files. It does
+not resolve a cross-part graph or authorize a change. The CLI is unchanged.
+
 The private `visit_change_pages` helper observes the entire raw diff for one
 pinned commit pair, including non-Python paths. It reads at most 192 KiB at a
 time and stages the verified stream in an anonymous temporary file within a
