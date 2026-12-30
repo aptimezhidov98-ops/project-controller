@@ -1614,6 +1614,17 @@ and counts. Hashes prove integrity relative to that pin, not provenance of
 an arbitrary self-pinned manifest. The ordinary v1 report still limits analysis
 to 512 files; persisted inventory is not yet a resumable map or proof of coverage.
 
+The private `visit_change_pages` helper observes the entire raw diff for one
+pinned commit pair, including non-Python paths. It reads at most 192 KiB at a
+time and stages the verified stream in an anonymous temporary file within a
+caller-supplied byte budget. Pages of up to 256 paths are provisional. Git must
+finish successfully before the first callback. Only a successful return confirms
+the whole observation after replay, byte count, digest, root and tree checks.
+Callers must discard staged work on any failure or cancellation. The existing
+Git deadlines and 512-byte path bound apply. There is no persisted cursor or
+admission decision here. The CLI, map profiles and existing bounded evidence
+checks keep their limits. Never combine separate page approvals.
+
 Default stdout is a short JSON summary with counts, exact local relative
 artifact names, byte sizes and SHA-256 pins. The complete bounded report is
 saved beside its index as `dependency-report-PIN.json`; add `--full` to print

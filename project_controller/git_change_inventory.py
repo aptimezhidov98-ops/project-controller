@@ -301,10 +301,13 @@ class LocalGit:
         return tree
 
     def changes(self, base: str, result: str) -> list[ChangedPath]:
-        output = self._read(("diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-commit-id",
-                             "--no-renames", "--no-ext-diff", "--no-textconv",
-                             "--ignore-submodules=none", base, result, "--"), _OUTPUT_BYTES)
-        return _parse_changes(output)
+        return _parse_changes(self._read(_diff_args(base, result), _OUTPUT_BYTES))
+
+    def read_change_stream(self, base: str, result: str, consume: Callable[[IO[bytes]], _T]) -> _T:
+        """Read one raw stream for two already resolved trees, never a path subset."""
+        if not exact_oid(base) or not exact_oid(result):
+            raise InventoryError("Invalid local comparison trees.")
+        return self._consume(_diff_args(base, result), consume)
 
     def python_module(self, tree: str, module: str) -> tuple[str, str] | None:
         """Find one unambiguous in-tree Python file, never resolving links."""
@@ -369,9 +372,11 @@ class LocalGit:
         """Consume the exact recursive listing; return only after exit and root checks."""
         if not exact_oid(tree):
             raise InventoryError("Invalid local tree identity.")
+        return self._consume(("ls-tree", "-r", "-z", "--full-tree", tree, "--"), consume)
+
+    def _consume(self, args: tuple[str, ...], consume: Callable[[IO[bytes]], _T]) -> _T:
         deadline = self._read_deadline()
-        result = _consume_git(self.executable, self.root, ("ls-tree", "-r", "-z", "--full-tree", tree, "--"),
-                              consume, deadline)
+        result = _consume_git(self.executable, self.root, args, consume, deadline)
         if self._root_check is not None:
             self._root_check()
         if monotonic() >= deadline:
@@ -444,6 +449,11 @@ def _one_python_blob(output: bytes, paths: tuple[str, str]) -> tuple[str, str] |
             or fields[0] not in {"100644", "100755"} or fields[1] != "blob" or not exact_oid(fields[2])):
         raise InventoryError("Ambiguous or unsupported in-tree Python module.")
     return path, fields[2]
+
+
+def _diff_args(base: str, result: str) -> tuple[str, ...]:
+    return ("diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-commit-id",
+            "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", base, result, "--")
 
 
 def _parse_change(metadata: bytes, raw_path: bytes) -> ChangedPath:
