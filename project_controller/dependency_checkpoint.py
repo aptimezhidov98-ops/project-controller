@@ -216,7 +216,7 @@ def _restore_part(work: _Analysis, part: _Part, entries: list[Record], cancel: E
 
 
 def _restore(work: _Analysis, digest: str, entries: Iterator[Record], cancel: Event | None,
-             *, collect: Callable[[Record], None] | None = None) -> None:
+             *, repair: bool, collect: Callable[[Record], None] | None = None) -> None:
     inv = work.inventory
     saved = _read(inv._binding, _INDEX, digest, _MAX_BYTES)
     index = decode_local_json(saved.data, max_depth=6)
@@ -237,13 +237,22 @@ def _restore(work: _Analysis, digest: str, entries: Iterator[Record], cancel: Ev
         if _cancelled(cancel):
             raise CancelledError
         _check_deadline(inv._scope.repository)
-        rows = _restore_part(work, part, list(islice(entries, part.count)), cancel, repair=collect is None)
+        rows = _restore_part(work, part, list(islice(entries, part.count)), cancel, repair=repair)
         if collect is not None:
             for row in rows:
                 collect(row)
         del rows
     if work.document(parts) != saved.data:
         raise ValueError("Checkpoint counters or schema unconfirmed.")
+
+
+def _verify_complete(work: _Analysis, digest: str, cancel: Event | None, *,
+                     collect: Callable[[Record], None] | None = None) -> None:
+    """Read-only verification for graph construction and final publication."""
+    inv = work.inventory
+    _restore(work, digest, _entries(inv), cancel, repair=False, collect=collect)
+    if work.cursor != inv.total - inv.filtered:
+        raise ValueError("Graph requires a complete checkpoint.")
 
 
 def analysis_steps(repository_path: str, state_dir: str, pin: InventoryPin, *, profile: str,
@@ -262,7 +271,7 @@ def analysis_steps(repository_path: str, state_dir: str, pin: InventoryPin, *, p
     work = _Analysis(inventory, PROFILES[profile])
     entries = _entries(inventory)
     if previous is not None:
-        _restore(work, previous, entries, cancel)
+        _restore(work, previous, entries, cancel, repair=True)
     if work.cursor == inventory.total - inventory.filtered:
         yield work.save()
         return

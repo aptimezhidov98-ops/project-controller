@@ -107,7 +107,8 @@ def _write_bytes(fd: int, data: bytes) -> None:
 
 
 @contextmanager
-def _temporary(project: DirectoryRef, parent: int | None, data: bytes) -> Iterator[tuple[str, tuple[int, int]]]:
+def _temporary(project: DirectoryRef, parent: int | None, data: bytes, *,
+               consume: bool = False) -> Iterator[tuple[str, tuple[int, int]]]:
     name = _at(project, f".pc-plan-{uuid4().hex}.tmp", parent)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(name, flags, 0o600, dir_fd=parent)
@@ -130,8 +131,8 @@ def _temporary(project: DirectoryRef, parent: int | None, data: bytes) -> Iterat
                 raise PlanViewError("Временная запись заменена; чужой файл не удалён.")
             os.unlink(name, dir_fd=parent)
         except FileNotFoundError:
-            # A successful Windows no-clobber rename consumed this temporary name.
-            if parent is not None:
+            # A successful rename consumes the temporary name, unlike a POSIX hard link.
+            if parent is not None and not consume:
                 raise
 
 

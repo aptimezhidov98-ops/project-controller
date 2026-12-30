@@ -1666,10 +1666,41 @@ The module directory and page references grow with the number of files
 and pages. Fact data uses a temporary file with verified records. Limits
 of the input inventory (65,536 Python entries), analysis profile and
 existing session deadline still apply. An Event can cancel work between
-records. Failure can leave immutable unreferenced pages. No latest pointer,
-automatic continuation, user-facing command or v1 format changes are
-included. Run the focused checks from the repository root with
-`python -B -m unittest discover -s tests -p "test_dependency_join.py"`.
+records. Failure can leave immutable unreferenced pages. Run the focused
+checks with `python -B -m unittest discover -s tests -p "test_dependency_join.py"`.
+
+#### Selecting a verified graph (internal, opt-in)
+
+Use `dependency_publication.observe_publication(repository_path, state_dir,
+profile=profile)` **before** building. Keep that observation, including
+an absent result. Pass it as `expected` to
+`publish_graph(repository_path, state_dir, pin, expected=observation)`
+with the trusted GraphPin returned by the build. Only a graph for the
+committed HEAD can become current. Each profile has a separate private
+pointer. Publication checks the inventory, checkpoint, file facts, manifest
+and all graph pages again. It checks free space, flushes a staged pointer
+and verifies the exact bytes and file identity. Under a local writer lock,
+it checks the inputs, HEAD and observed selection before the atomic move.
+First publication cannot overwrite a file. Subsequent publication requires
+the previous revision and file identity. A failed comparison requires a
+fresh observation. After `PublicationUnconfirmed`, inspect the pointer again
+before deciding what to do. The move may already have succeeded.
+
+Use `open_current_graph(repository_path, state_dir, trusted=pin)` only with
+an independently retained pin. A pointer and its checksum alone do not
+establish trust. A stale selection or changed HEAD fails the current read.
+A historical graph remains readable by its original pin with `open_graph`.
+To bypass the cache, pass `trusted=None` and skip publication. To regenerate
+graph pages from verified facts without replacing existing objects, pass
+`rebuild=True` to `build_graph` and retain the new pin. Damaged facts need
+checkpoint recovery first. No snapshots, user files, journals or budgets
+are collected or deleted. An interrupted writer can leave temporary files.
+
+These are local filesystem guarantees for cooperating writers. The graph
+does not cover uncommitted changes. Git and the state directory do not
+share an atomic transaction. A later checkout requires a fresh check.
+No power-loss guarantee, automatic scheduling or CLI change is implied.
+Run `python -B -m unittest discover -s tests -p "test_dependency_publication.py"`.
 
 The private `visit_change_pages` helper observes the entire raw diff for one
 pinned commit pair, including non-Python paths. It reads at most 192 KiB at a
