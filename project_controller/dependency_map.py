@@ -9,7 +9,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
 
-from .context_imports import _module
 from .dependency_graph import (
     Graph,
     carry_suggestions,
@@ -19,6 +18,7 @@ from .dependency_graph import (
     resolve,
     semantic_record,
 )
+from .dependency_listing import MapListing, observe_listing
 from .dependency_metadata import (
     COMPACT_PROFILE,
     PROFILES,
@@ -28,7 +28,6 @@ from .dependency_metadata import (
     canonical,
     empty_file,
     parse_file,
-    safe_module,
     safe_path,
     sha,
     span,
@@ -139,19 +138,22 @@ def _snapshot(observed: BoundPlanBytes, binding: _Binding, repository: LocalGit,
     return value, _confirm_prior_suggestions(value, profile)
 
 
+def _map_listing(repository: LocalGit, tree: str) -> MapListing:
+    return repository.read_map_tree(tree, lambda stream: observe_listing(stream, _MAX_FILES))
+
+
 def _confirm_prior_listing(repository: LocalGit, prior: Record) -> None:
     # The cache is advisory, but every stored path/object identity must still
     # match the exact prior tree, not the working directory or a bare label.
-    listing = repository.python_files(prior["tree"])
-    expected = {entry.path: entry.blob for entry in sorted(listing, key=lambda row: row.path) if safe_path(entry.path)}
-    modules = Counter(_module(entry.path) for entry in listing)
+    listing = _map_listing(repository, prior["tree"])
+    files = prior["files"]
     counts = prior["counts"]
-    if (len(listing) != counts["total"] or len(listing) - len(expected) != counts["filtered"]
-            or [row["path"] for row in prior["files"]] != list(expected)[:len(prior["files"])]):
+    if (listing.total != counts["total"] or listing.filtered != counts["filtered"]
+            or len(files) > len(listing.selected)):
         raise ValueError("Prior listing changed.")
-    for row in prior["files"]:
-        module = _module(row["path"])
-        if row["path"] not in expected or expected[row["path"]] != row["blob"] or row["unique_module"] != bool(module and safe_module(module) and modules[module] == 1):
+    for row, expected in zip(files, listing.selected):
+        if (row["path"] != expected.path or row["blob"] != expected.blob
+                or row["unique_module"] != listing.unique(expected.path)):
             raise ValueError("Prior file identity unconfirmed.")
 
 
@@ -203,14 +205,12 @@ def _read_windows(repository: LocalGit, entries: list[TreePythonFile], old: dict
 
 def _scan(repository: LocalGit, tree: str, prior: Record | None, *,
           profile: DependencyProfile = COMPACT_PROFILE) -> tuple[list[Record], Record, Record]:
-    listing = repository.python_files(tree)
-    allowed = sorted((row for row in listing if safe_path(row.path)), key=lambda row: row.path)
-    modules = Counter(_module(row.path) for row in listing)
+    listing = _map_listing(repository, tree)
     old = {row["path"]: row for row in prior["files"]} if prior else {}
     metrics: Record = {"read": 0, "parse_attempts": 0, "parsed": 0, "reused": 0, "reused_paths": []}
     files = []
     metadata_bytes = 0
-    for entry, existing, data in _read_windows(repository, allowed[:_MAX_FILES], old):
+    for entry, existing, data in _read_windows(repository, listing.selected, old):
         _check_deadline(repository, reserve=1)
         if entry.blob is None:
             row = empty_file(entry.path, None, "unsupported", "unsupported_entry")
@@ -223,15 +223,14 @@ def _scan(repository: LocalGit, tree: str, prior: Record | None, *,
             metrics["read"] += 1
             metrics["parsed"] += row["status"] == "parsed"
             metrics["parse_attempts"] += row["status"] in ("parsed", "unparsed")
-        module = _module(entry.path)
-        row["unique_module"] = bool(module and safe_module(module) and modules[module] == 1)
+        row["unique_module"] = listing.unique(entry.path)
         if not valid_file(row, profile=profile):
             raise ValueError("Unsupported derived metadata.")
         metadata_bytes += len(canonical(row))
         if metadata_bytes > _MAX_BYTES:
             break
         files.append(row)
-    counts = {"total": len(listing), "filtered": len(listing) - len(allowed), "omitted": len(allowed) - len(files)}
+    counts = {"total": listing.total, "filtered": listing.filtered, "omitted": listing.total - listing.filtered - len(files)}
     return files, counts, metrics
 
 
