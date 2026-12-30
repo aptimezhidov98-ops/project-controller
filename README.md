@@ -1723,6 +1723,35 @@ and lack of progress require intervention. Recheck the input before reuse.
 `complete_with_skips` reports omitted files. Even `complete` can include
 uncertain symbols and cannot prove that a dependency is absent.
 
+For a new HEAD, retain the previous **complete** checkpoint together with its
+original InventoryPin and pass `reuse=dependency_checkpoint.AnalysisReuse(
+old_inventory_pin, old_checkpoint)` independently of `previous` (which is
+only the current HEAD's resume checkpoint). Reuse does not discover a
+"latest" artifact or trust a digest from an unverified source. It verifies
+the entire prior inventory, checkpoint counters, parts, binding and exact
+analyzer profile, including its interpreter. Only parsed facts for an
+identical path and blob are eligible; unreadable/unparsed, changed, renamed
+and new files are observed anew. No old graph is loaded. A read of one
+verified old facts part at a time and a subset within the existing 16 MiB
+fact-artifact cap feed the new step; a partial batch carries forward.
+The reused object's current Git type, availability and profile size are
+verified by bounded metadata-only batches, not by reading or rehashing
+its content again. Previously established byte identity is advisory
+evidence, not a new verification of its physical source bytes.
+
+An initially invalid, incomplete, mismatched or unavailable prior is not
+used: the current independently verified input continues as a fresh scan,
+with an explicit `reuse_warning` on its updates. A change to a previously
+verified prior used by the running analysis stops reuse without confirming
+that new checkpoint (`reuse_prior_changed`); retain the last externally
+confirmed current checkpoint and resume with valid inputs, or omit reuse.
+The same current checkpoint can be resumed with a separately retained
+valid prior; no prior is automatically selected. All module uniqueness,
+file coordinates and graph connections resolve on the new whole inventory;
+late collisions and deleted targets do not inherit old links. No artifact
+schema, default profile or general resource limit changes. Check
+`python -B -m unittest discover -s tests -p "test_dependency_reuse.py"`.
+
 Pass `step_seconds` explicitly to graph building, opening, observation or
 publication for bounded work between verified progress points. The final
 selection still has to finish its checks within the current deadline.

@@ -82,16 +82,34 @@ def _contents(raw: bytes, sizes: dict[str, int]) -> dict[str, bytes]:
     return contents
 
 
+def _unique_oids(oids: tuple[str, ...]) -> tuple[str, ...]:
+    if len(oids) > _MAX_OBJECTS:
+        raise ValueError("Local Git batch exceeds its input limits.")
+    if not all(exact_oid(oid) for oid in oids):
+        raise ValueError("Local Git batch requires exact object IDs.")
+    return tuple(dict.fromkeys(oids))
+
+
+def confirm_blob_batch(oids: tuple[str, ...], limit: int, read: _BatchRead) -> None:
+    """Check current presence/type/size without rereading already confirmed source bytes."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("Expected the pinned profile's source limit.")
+    unique = _unique_oids(oids)
+    if unique:
+        sizes = _metadata(read(("--batch-check",), len(unique) * _HEADER_BYTES, _queries(unique)),
+                          unique, limit, require_present=True)
+        if sizes.keys() != set(unique):
+            raise ValueError("Cached source exceeds the selected profile limit.")
+
+
 def read_blob_batch(oids: tuple[str, ...], limit: int, read: _BatchRead, *,
                     require_present: bool = False) -> dict[str, bytes | None]:
     """Preflight types and lengths; missing or oversized blobs affect only their slots."""
     if len(oids) > _MAX_OBJECTS or type(limit) is not int or not 1 <= limit <= _MAX_BLOB_BYTES:
         raise ValueError("Local Git batch exceeds its input limits.")
-    if not all(exact_oid(oid) for oid in oids):
-        raise ValueError("Local Git batch requires exact object IDs.")
-    if not oids:
+    unique = _unique_oids(oids)
+    if not unique:
         return {}
-    unique = tuple(dict.fromkeys(oids))
     sizes = _metadata(read(("--batch-check",), len(unique) * _HEADER_BYTES, _queries(unique)), unique, limit,
                       require_present=require_present)
     found = {}
