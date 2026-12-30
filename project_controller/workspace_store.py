@@ -310,10 +310,18 @@ def _publish_no_replace(temp: Path, final: Path, parent: int | None) -> None:
 
 def _check_sidecars(path: Path) -> None:
     for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = path.with_name(path.name + suffix)
         try:
-            _file_identity(path.with_name(path.name + suffix))
+            info = sidecar.lstat()
+            if (suffix == "-journal" and info.st_nlink == 0 and info.st_ino
+                    and stat.S_ISREG(info.st_mode) and not _is_redirected(info)):
+                # A cooperating DELETE-mode transaction can unlink its journal
+                # while metadata is being read. Confirm once, not retry SQL.
+                _private(info)
+                info = sidecar.lstat()
         except FileNotFoundError:
             continue
+        _regular_identity(info)
         if suffix != "-journal":
             raise WorkspaceError("Неожиданный режим локального хранилища.")
 

@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import threading
 import unittest
 from pathlib import Path
 from time import monotonic, perf_counter, sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -683,6 +685,116 @@ print(json.dumps({"device": info.st_dev, "inode": info.st_ino, "links": info.st_
         with self.assertRaises(WorkspaceError):
             self.store.projects()
         self.assertEqual(outside.read_text(), "untouched")
+
+    def _journal_metadata(self, path, **changes):
+        path.write_bytes(b"synthetic rollback journal metadata witness")
+        path.chmod(0o600)
+        info = path.lstat()
+        path.unlink()
+        fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        return SimpleNamespace(**(fields | changes))
+
+    def test_disappearing_private_delete_journal_does_not_refuse_real_draft(self):
+        project = self.store.add_project(str(self.first))
+        journal = self.store.path.with_name(self.store.path.name + "-journal")
+        disappearing = self._journal_metadata(journal, st_nlink=0)
+        original = Path.lstat
+        observations = []
+        def observed(path, *args, **kwargs):
+            if path == journal:
+                observations.append(path)
+                if len(observations) == 1:
+                    return disappearing
+            return original(path, *args, **kwargs)
+        conversation, message_id = uid(), uid()
+        with (patch.object(Path, "lstat", observed),
+              patch.object(workspace_store.sqlite3, "connect", wraps=sqlite3.connect) as connections):
+            saved = self.store.save_draft(project.id, conversation, message_id, "Journal removed safely",
+                                          new_conversation=True)
+            connections.assert_called_once()
+        self.assertEqual(saved.id, message_id)
+        self.assertGreaterEqual(len(observations), 2)
+        reopened = WorkspaceStore(self.data)
+        self.assertEqual([m.body for m in reopened.messages(project.id, conversation).items],
+                         ["Journal removed safely"])
+
+    def test_journal_recheck_never_accepts_unsafe_observations(self):
+        journal = self.store.path.with_name(self.store.path.name + "-journal")
+        base = vars(self._journal_metadata(journal))
+        regular = SimpleNamespace(**(base | {"st_nlink": 1}))
+        zero = SimpleNamespace(**(base | {"st_nlink": 0}))
+        unsafe = [
+            {"st_nlink": 2}, {"st_mode": stat.S_IFDIR | 0o700, "st_nlink": 0},
+            {"st_mode": stat.S_IFLNK | 0o777, "st_nlink": 0}, {"st_ino": 0, "st_nlink": 0},
+            {"st_file_attributes": stat.FILE_ATTRIBUTE_REPARSE_POINT, "st_nlink": 0},
+        ]
+        if os.name != "nt":
+            unsafe.extend(({"st_mode": stat.S_IFREG | 0o644, "st_nlink": 0},
+                           {"st_uid": os.getuid() + 1, "st_nlink": 0}))
+        cases = []
+        for bad in unsafe:
+            invalid = SimpleNamespace(**(base | bad))
+            cases.extend(((journal, [invalid], False, 1),
+                          (journal, [zero, invalid], False, 2)))
+        cases.extend(((journal, [zero, zero], False, 2),
+                      (journal, [zero, regular], True, 2),
+                      (journal, [regular], True, 1),
+                      (journal, [zero, PermissionError("fixture")], False, 2)))
+        for suffix in ("-wal", "-shm"):
+            cases.append((self.store.path.with_name(self.store.path.name + suffix), [zero], False, 1))
+        original = Path.lstat
+        for index, (sidecar, values, permitted, count) in enumerate(cases):
+            seen = []
+            def observed(path, *args, _sidecar=sidecar, _values=values, _seen=seen, **kwargs):
+                if path == _sidecar:
+                    _seen.append(path)
+                    if len(_seen) <= len(_values):
+                        info = _values[len(_seen)-1]
+                        if isinstance(info, Exception):
+                            raise info
+                        return info
+                return original(path, *args, **kwargs)
+            with (self.subTest(case=index), patch.object(Path, "lstat", observed),
+                  patch.object(workspace_store.sqlite3, "connect", wraps=sqlite3.connect) as connections):
+                if permitted:
+                    self.assertEqual(self.store.projects().items, ())
+                    connections.assert_called_once()
+                else:
+                    with self.assertRaises(WorkspaceError):
+                        self.store.projects()
+                    connections.assert_not_called()
+                    self.assertEqual(len(seen), count)
+        self.assertEqual(self.store.projects().items, ())
+
+    def test_first_open_cannot_reclassify_an_orphan_as_transient_journal(self):
+        directory = self.root / "unlinked-orphan"
+        directory.mkdir(mode=0o700)
+        final = directory / "workspace.sqlite3"
+        journal = final.with_name(final.name + "-journal")
+        journal.write_bytes(b"existing orphan recovery bytes")
+        journal.chmod(0o600)
+        info = journal.lstat()
+        fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        zero = SimpleNamespace(**(fields | {"st_nlink": 0}))
+        original_stat, original_lstat = os.stat, Path.lstat
+        seen = []
+        def observed_stat(path, *args, **kwargs):
+            if path == journal.name and kwargs.get("dir_fd") is not None:
+                seen.append(path)
+                return zero
+            return original_stat(path, *args, **kwargs)
+        def observed_lstat(path, *args, **kwargs):
+            if path == journal:
+                seen.append(path)
+                return zero
+            return original_lstat(path, *args, **kwargs)
+        with (patch.object(os, "stat", observed_stat), patch.object(Path, "lstat", observed_lstat),
+              self.assertRaises(WorkspaceError)):
+            WorkspaceStore(directory)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(final.exists())
+        self.assertEqual(journal.read_bytes(), b"existing orphan recovery bytes")
+        self.assertEqual(set(directory.iterdir()), {journal})
 
     def test_path_validation_is_metadata_only(self):
         (self.first / "private.txt").write_text("never read")
