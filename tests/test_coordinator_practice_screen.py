@@ -10,10 +10,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from project_controller.codex_probe_transport import ProbeOutput, bounded_output
+from project_controller.json_input import decode_local_json
+
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 sys.path.insert(0, str(EXAMPLES))
 try:
     from rehearse_coordinator_screen import (
+        Fixture,
         Outcome,
         PracticeSession,
         _show_window,
@@ -183,81 +187,163 @@ class PracticeScreenTests(unittest.TestCase):
         self.assertEqual(commands.call_count, 2)
 
 
-# Run the real fixed fixture operation, then damage only its returned bytes.
-# This works against either subprocess.run or the bounded Popen transport.
-_DAMAGE_RECEIPT = """import json, subprocess, sys
-mode, *argv = sys.argv[1:]
-reply = subprocess.run(argv, capture_output=True, check=False, timeout=25)
-data = reply.stdout
-if reply.returncode == 0:
-    if mode == 'duplicate':
-        data = b'{"status":"unknown",' + data.lstrip()[1:]
-    elif mode == 'oversized':
-        data += b' ' * 100000
-    elif mode == 'nan':
-        data = b'{"untrusted":NaN,' + data.lstrip()[1:]
-    elif mode == 'depth':
-        data = b'{"untrusted":' + b'[' * 32 + b'0' + b']' * 32 + b',' + data.lstrip()[1:]
-    elif mode == 'array':
-        data = b'[' + data.strip() + b']'
-    elif mode == 'wrong_task':
-        report = json.loads(data)
-        report['task'] = 'D'
-        data = json.dumps(report).encode()
-    elif mode == 'wrong_revision':
-        report = json.loads(data)
-        report['revision'] = '0' * 64
-        data = json.dumps(report).encode()
-sys.stdout.buffer.write(data)
-raise SystemExit(4 if mode == "nonzero" else reply.returncode)
+# Capture a successful real local run before testing damaged receipts. A child
+# failure must never count as evidence that a specific malformed reply was rejected.
+_PHASES = ("init", "submit", "complete")
+_REPLAY = """import sys
+payload = bytes.fromhex(sys.argv[1]) + b' ' * int(sys.argv[2])
+sys.stdout.buffer.write(payload)
+raise SystemExit(int(sys.argv[3]))
 """
 
 
+def _damaged(data, mode):
+    if mode == "duplicate":
+        return b'{"status":"unknown",' + data.lstrip()[1:]
+    if mode == "nan":
+        return b'{"untrusted":NaN,' + data.lstrip()[1:]
+    if mode == "depth":
+        return b'{"untrusted":' + b'[' * 32 + b'0' + b']' * 32 + b',' + data.lstrip()[1:]
+    if mode == "array":
+        return b'[' + data.strip() + b']'
+    if mode in ("wrong_task", "wrong_revision"):
+        report = json.loads(data)
+        if mode == "wrong_task":
+            report["task"] = "D"
+        else:
+            report["revision"] = "0" * 64
+        return json.dumps(report).encode()
+    if mode in ("clean", "nonzero", "oversized"):
+        return data
+    raise AssertionError("Unknown receipt test case")
+
+
+def _checked_output(phase, argv, options, *, exit_code=0, oversized=False):
+    """Report only the phase and failure category, never arguments or reply contents."""
+    try:
+        reply = bounded_output(argv, **options)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"{phase}: child timed out") from None
+    except OSError as error:
+        if oversized and str(error) == "Response exceeded the local limit.":
+            raise
+        raise AssertionError(f"{phase}: transport failure, errno={error.errno}, "
+                             f"winerror={getattr(error, 'winerror', None)}") from None
+    except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        raise AssertionError(f"{phase}: transport failure, {type(error).__name__}") from None
+    if oversized:
+        raise AssertionError(f"{phase}: oversized output did not trigger the transport limit")
+    if reply.exit_code != exit_code:
+        raise AssertionError(f"{phase}: expected exit {exit_code}, got {reply.exit_code}")
+    return reply
+
+
 class NestedReceiptTests(unittest.TestCase):
-    def damage(self, phase, mode):
-        original = subprocess.Popen
+    def capture(self):
+        replies = {}
+        expected = dict(zip(_PHASES, ("initialized", "accepted", "result_received")))
+
+        def record(argv, **options):
+            phase = argv[argv.index("--directory") + 2]
+            self.assertNotIn(phase, replies)
+            reply = _checked_output(phase, argv, options)
+            try:
+                payload = decode_local_json(reply.data, max_depth=2)
+            except ValueError:
+                self.fail(f"{phase}: invalid setup JSON")
+            if not isinstance(payload, dict) or payload.get("status") != expected[phase]:
+                self.fail(f"{phase}: unexpected setup report")
+            replies[phase] = reply
+            return reply
+
+        with patch("rehearse_coordinator_screen.bounded_output", side_effect=record):
+            result = run_practice("A")
+        self.assertEqual(tuple(replies), _PHASES)
+        self.assertEqual(result.status, "result_received", "Real practice setup did not complete")
+        return replies, result.sample
+
+    def replay(self, captured, phase, mode, *, headless):
+        replies, sample = captured
         operations = []
         directories = []
+        delivered = False
 
-        def intercept(argv, *args, **kwargs):
+        def intercept(argv, **options):
+            nonlocal delivered
             pos = argv.index("--directory")
             operation = argv[pos + 2]
+            directory = Path(argv[pos + 1])
             operations.append(operation)
-            directories.append(Path(argv[pos + 1]))
-            if operation == phase:
-                argv = [sys.executable, "-E", "-s", "-B", "-c", _DAMAGE_RECEIPT, mode, *argv]
-            return original(argv, *args, **kwargs)
+            directories.append(directory)
+            if operation == "init":
+                # Keep the final file check live so a missing sample cannot mask acceptance.
+                Fixture(directory).candidate("A").write_bytes(sample.encode("utf-8"))
+            if operation != phase:
+                return replies[operation]
+            data = _damaged(replies[operation].data, mode)
+            code = 4 if mode == "nonzero" else 0
+            padding = 100000 if mode == "oversized" else 0
+            command = [sys.executable, "-E", "-s", "-B", "-c", _REPLAY, data.hex(), str(padding), str(code)]
+            try:
+                reply = _checked_output(operation, command, options, exit_code=code, oversized=bool(padding))
+            except OSError:
+                # Only the verified size violation escapes _checked_output.
+                delivered = True
+                raise
+            self.assertTrue(reply.data == data, "Unexpected bytes at the decoder boundary")
+            delivered = True
+            return reply
 
-        return patch("rehearse_coordinator_screen.subprocess.Popen", side_effect=intercept), operations, directories
+        with patch("rehearse_coordinator_screen.bounded_output", side_effect=intercept):
+            if headless:
+                with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    main(["--run", "A"])
+                report = json.loads(stdout.getvalue())
+                status, received = report["status"], report["sample"]
+                if mode != "clean":
+                    self.assertIsNone(report["revision"])
+            else:
+                result = run_practice("A")
+                status, received = result.status, result.sample
+        self.assertTrue(delivered, f"{phase}: intended receipt condition was not exercised")
+        self.assertEqual(tuple(operations), _PHASES[:2] if phase == "submit" else _PHASES)
+        self.assertTrue(all(not directory.parent.exists() for directory in directories))
+        self.assertEqual((status, received), ("result_received", sample) if mode == "clean" else ("unknown", ""))
 
     def test_headless_run_does_not_republish_contradictory_or_unbounded_evidence(self):
+        captured = self.capture()
+        self.replay(captured, "complete", "clean", headless=True)
         for phase, mode in (("submit", "duplicate"), ("complete", "duplicate"),
                             ("complete", "oversized"), ("complete", "nan"),
                             ("complete", "depth"), ("complete", "array"),
                             ("complete", "wrong_task"), ("complete", "wrong_revision"),
                             ("complete", "nonzero")):
             with self.subTest(phase=phase, mode=mode):
-                damaged, operations, directories = self.damage(phase, mode)
-                with damaged, patch("sys.stdout", new_callable=io.StringIO) as stdout:
-                    main(["--run", "A"])
-                report = json.loads(stdout.getvalue())
-                self.assertEqual(report["status"], "unknown")
-                self.assertEqual(report["sample"], "")
-                self.assertIsNone(report["revision"])
-                self.assertEqual(operations, ["init", "submit"] if phase == "submit" else
-                                 ["init", "submit", "complete"])
-                self.assertTrue(all(not directory.parent.exists() for directory in directories))
+                self.replay(captured, phase, mode, headless=True)
 
     def test_standalone_runner_shares_the_strict_nested_boundary(self):
+        captured = self.capture()
+        self.replay(captured, "complete", "clean", headless=False)
         for mode in ("duplicate", "oversized", "nan"):
             with self.subTest(mode=mode):
-                damaged, operations, directories = self.damage("complete", mode)
-                with damaged:
-                    result = run_practice("A")
-                self.assertEqual(result.status, "unknown")
-                self.assertEqual(result.sample, "")
-                self.assertEqual(operations, ["init", "submit", "complete"])
-                self.assertTrue(all(not directory.parent.exists() for directory in directories))
+                self.replay(captured, "complete", mode, headless=False)
+
+    def test_setup_failure_is_attributed_before_any_damage(self):
+        for fault, reason in ((ProbeOutput(b"private", 7), "expected exit 0, got 7"),
+                              (ProbeOutput(b"{}", 0), "unexpected setup report"),
+                              (ProbeOutput(b"private", 0), "invalid setup JSON"),
+                              (subprocess.TimeoutExpired("private", 30), "child timed out"),
+                              (PermissionError(13, "private"), "transport failure")):
+            with self.subTest(reason=reason), patch.object(sys.modules[__name__], "bounded_output",
+                    side_effect=[fault]) as call, self.assertRaisesRegex(AssertionError, "^init: " + reason) as caught:
+                self.capture()
+            call.assert_called_once()
+            self.assertNotIn("private", str(caught.exception))
+
+    def test_failed_damage_process_cannot_pass_as_a_rejected_receipt(self):
+        with (patch.object(sys.modules[__name__], "bounded_output", return_value=ProbeOutput(b"", 7)),
+              self.assertRaisesRegex(AssertionError, "^complete: expected exit 0, got 7")):
+            _checked_output("complete", [], {})
 
     def test_standalone_nested_process_uses_only_offline_environment(self):
         original = subprocess.Popen
