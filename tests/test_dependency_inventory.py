@@ -110,6 +110,51 @@ class InventoryTests(unittest.TestCase):
         self.assertTrue(all(p.size == self.artifact(p).stat().st_size <= 512*1024 and p.count <= 512
                             for p in result.parts))
 
+    def test_page_rejects_non_integer_or_out_of_range_before_read(self):
+        opened = self.opened(self.save(self.commit(self.ordinary(513))))
+        with patch.object(inventory, "_confirm_stamps") as confirm:
+            for index in (False, True, 0.0, 1.0, "0", None, -1, 2):
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    opened.page(index)
+            confirm.assert_not_called()
+        self.assertEqual(opened.page(0)[0]["path"], "f000.py")
+        self.assertEqual(opened.page(1)[0]["path"], "f512.py")
+
+    def test_damaged_spool_never_publishes_corrupted_rows(self):
+        prior = self.save(self.commit(self.ordinary(1)))
+        original = self.contents()
+        commit = self.commit(self.ordinary(513))
+
+        class Damaged(io.BytesIO):
+            def __init__(self, change):
+                super().__init__()
+                self.change = change
+
+            def seek(self, offset, whence=0):
+                data = self.getvalue()
+                super().seek(0)
+                self.truncate(0)
+                self.write(self.change(data))
+                return super().seek(offset, whence)
+
+        # Force multiple input blocks and output pages, including a late substitution.
+        cases = {
+            "first": lambda data: data.replace(b"f000.py", b"evil.py"),
+            "later": lambda data: data.replace(b"f400.py", b"evil.py"),
+            "short": lambda data: data[:-1],
+            "extra": lambda data: data + b" ",
+        }
+        for label, damage in cases.items():
+            with (self.subTest(case=label), patch.object(inventory, "_PAGE_BYTES", 8192),
+                  patch.object(inventory, "TemporaryFile", return_value=Damaged(damage))):
+                with self.assertRaises(ValueError):
+                    self.save(commit)
+                self.assertFalse(any(b"evil.py" in data for data in self.contents().values()))
+                self.assertEqual(list(self.state.glob(f"{inventory._MANIFEST}-*.json")), [self.manifest(prior)])
+                self.assertEqual({name: self.contents()[name] for name in original}, original)
+                self.assertEqual(self.opened(prior).total, 1)
+        self.assertEqual(self.opened(self.save(commit)).total, 513)
+
     def test_bad_eof_and_cancel_or_publish_failure_preserve_previous_manifest(self):
         pin = self.save(self.commit(self.ordinary(1)))
         original = self.contents()
