@@ -41,6 +41,7 @@ from .lessons import _private_access, _read_private
 from .project_plan_save import publish_plan_bytes
 from .project_plan_view import (
     BoundPlanBytes,
+    FileStamp,
     confirm_bound_file,
     require_project_available,
 )
@@ -344,9 +345,9 @@ def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None
 
 
 def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
-             pins: list[tuple[list[str], BoundPlanBytes]]) -> BoundPlanBytes:
+             pins: list[tuple[str, FileStamp]], *, max_bytes: int = _MAX_BYTES) -> BoundPlanBytes:
     _check_deadline(scope.repository)
-    if len(data) > _MAX_BYTES:
+    if len(data) > max_bytes:
         raise DependencyLimit("Artifact exceeds resource limit.")
     pin = sha(data)
     name = f"{prefix}-{pin}.json"
@@ -354,13 +355,13 @@ def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
     def current() -> None:
         _check_deadline(scope.repository)
         scope.confirm()
-        for pair, observed in pins:
-            confirm_bound_file(binding.state, pair[0], observed.stamp)
+        for path, stamp in pins:
+            confirm_bound_file(binding.state, path, stamp)
         binding.confirm()
         _check_deadline(scope.repository)
     def reopen() -> BoundPlanBytes:
         current()
-        result = _read_private(binding.state, name, _MAX_BYTES)
+        result = _read_private(binding.state, name, max_bytes)
         if result.data != data:
             raise ValueError("Existing immutable artifact differs.")
         current()
@@ -369,7 +370,7 @@ def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
     try:
         Path(path).lstat()
     except FileNotFoundError:
-        return publish_plan_bytes(binding.state, path, data, current=current, reopen=reopen, max_bytes=_MAX_BYTES,
+        return publish_plan_bytes(binding.state, path, data, current=current, reopen=reopen, max_bytes=max_bytes,
                                   before_publish=lambda: _check_deadline(scope.repository))
     return reopen()
 
@@ -413,12 +414,12 @@ def _observe(args: argparse.Namespace) -> Record:
     if args.previous:
         selected = args.previous[0]
         observed = _read_pin(binding.state, selected, index=True)
-        pins.append((selected, observed))
+        pins.append((selected[0], observed.stamp))
         prior, previous = _snapshot(observed, binding, repository, profile)
     if args.suggestions:
         selected = args.suggestions[0]
         response = _read_pin(binding.state, selected, index=False)
-        pins.append((selected, response))
+        pins.append((selected[0], response.stamp))
         suggestion = _suggestion_input(response, commit, tree, profile)
     files, counts, metrics = _scan(repository, tree, prior, profile=profile)
     _check_deadline(repository)
@@ -435,7 +436,7 @@ def _observe(args: argparse.Namespace) -> Record:
     _check_deadline(repository)
     index_file = _publish(binding, scope, index, "dependency-map", pins)
     index_path = str(Path(binding.state.path) / f"dependency-map-{index_file.digest}.json")
-    pins.append(([index_path, index_file.digest], index_file))
+    pins.append((index_path, index_file.stamp))
     _check_deadline(repository)
     observed = _publish(binding, scope, data, "dependency-report", pins)
     return report if args.full else _summary(report, observed)

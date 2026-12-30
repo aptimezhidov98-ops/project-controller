@@ -1,7 +1,7 @@
 """One complete Git tree observation for a bounded dependency map (never reads blobs)."""
 
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import IO
 
@@ -56,7 +56,8 @@ class MapListing:
         module = _module(path)
         return bool(module and self.modules[module] == 1)
 
-    def observe(self, path: str, oid: str | None, file_limit: int) -> None:
+    def observe(self, path: str, oid: str | None, file_limit: int,
+                on_entry: Callable[[TreePythonFile], None] | None = None) -> None:
         self.total += 1
         if self.total > _PYTHON_ROWS:
             raise DependencyLimit("Python file count exceeds the dependency snapshot limit.")
@@ -66,15 +67,20 @@ class MapListing:
             self.modules[module] = min(2, self.modules[module] + 1)
         if not safe_path(path):
             self.filtered += 1
-        elif len(self.selected) < file_limit:
-            self.selected.append(TreePythonFile(path, oid))
+        elif on_entry is not None or len(self.selected) < file_limit:
+            entry = TreePythonFile(path, oid)
+            if on_entry is not None:
+                on_entry(entry)
+            if len(self.selected) < file_limit:
+                self.selected.append(entry)
 
 
-def observe_listing(stream: IO[bytes], file_limit: int) -> MapListing:
+def observe_listing(stream: IO[bytes], file_limit: int, *,
+                    on_entry: Callable[[TreePythonFile], None] | None = None) -> MapListing:
     result = MapListing()
     previous = b""
     for record in _records(stream):
         previous, oid = _entry(record, previous)
         if previous.endswith(b".py"):
-            result.observe(previous.decode("utf-8"), oid, file_limit)
+            result.observe(previous.decode("utf-8"), oid, file_limit, on_entry)
     return result

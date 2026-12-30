@@ -1601,6 +1601,19 @@ later Python paths still count towards omissions and module ambiguity. An
 omitted focus is not reported as analyzed. Malformed or unfinished listings
 are not usable. Quick context/manifest modes retain their existing limits.
 
+An internal inventory primitive (not a command or map analysis) can also
+retain the entire permitted Python composition in immutable private pages,
+up to 512 rows and 512 KiB each. It uses the same verified Git stream, a
+bounded temporary spool, and the same global module-collision counts. Filtered
+paths contribute counts, not labels. A manifest records the exact input
+binding, commit, tree and ordered page digests; only that manifest, written
+last, confirms the complete inventory. Interrupted publication can leave
+unreferenced parts; it does not overwrite prior verified artifacts. Reopening
+requires a trusted expected observation pin and checks all page bytes, order
+and counts. Hashes prove integrity relative to that pin, not provenance of
+an arbitrary self-pinned manifest. The ordinary v1 report still limits analysis
+to 512 files; persisted inventory is not yet a resumable map or proof of coverage.
+
 Default stdout is a short JSON summary with counts, exact local relative
 artifact names, byte sizes and SHA-256 pins. The complete bounded report is
 saved beside its index as `dependency-report-PIN.json`; add `--full` to print
