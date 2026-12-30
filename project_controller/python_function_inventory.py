@@ -134,6 +134,54 @@ class _Definitions(ast.NodeVisitor):
         self.visit_FunctionDef(node)
 
 
+
+class _MapDefinitions(_Definitions):
+    """Location-only whole-tree visitor for the already bounded map AST."""
+
+    def __init__(self) -> None:
+        super().__init__(with_body=False, with_locations=True)
+
+    def generic_visit(self, node: ast.AST) -> None:
+        # Only statement-bearing containers can contain definitions in the
+        # bounded Python grammar. A deep value expression must not prevent
+        # observation of later definitions. Preserve inherited conditional
+        # handling; whole-tree binding analysis remains separate.
+        if isinstance(node, (ast.Module, ast.stmt, ast.ExceptHandler, ast.match_case)):
+            super().generic_visit(node)
+
+    def _walk_body(self, scope: tuple[str, ...], body: list[ast.stmt]) -> None:
+        original = self._scope
+        self._scope = scope
+        for statement in body:
+            self.visit(statement)
+        self._scope = original
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        identity = self._register(node.name)
+        if self.issue is None:
+            self.locations[".".join(identity)] = DefinitionLocation(node.lineno, node.end_lineno, node.col_offset,
+                                                                    tuple((item.lineno, item.end_lineno) for item in node.decorator_list),
+                                                                    bool(self._conditional))
+        self._walk_body((*identity, "<locals>"), node.body)
+
+
+MAP_FUNCTION_LIMIT = 128
+
+
+def map_definition_locations(tree: ast.Module) -> tuple[dict[str, DefinitionLocation], str | None]:
+    """Inspect all scoped names before retaining a deterministic safe prefix."""
+    result = _MapDefinitions()
+    try:
+        result.visit(tree)
+    except (RecursionError, MemoryError):
+        return {}, "source_too_complex"
+    if result.issue is not None:
+        return {}, result.issue
+    names = sorted(result.locations)
+    return ({name: result.locations[name] for name in names[:MAP_FUNCTION_LIMIT]},
+            "function_limit" if len(names) > MAP_FUNCTION_LIMIT else None)
+
+
 def _source_definitions(data: bytes, *, max_tokens: int, with_locations: bool) -> tuple[_Definitions, str | None]:
     result = _Definitions(with_body=False, with_locations=with_locations)
     try:

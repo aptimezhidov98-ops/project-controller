@@ -1546,11 +1546,22 @@ selects a prior content-addressed index and its SHA-256. No cache directory scan
 implicit latest selection, replacement, or migration. The same exact path/blob
 and analyzer profile (including the interpreter version) can reuse successful
 parse metadata; unreadable/unparsed slots are observed again. The default
-`--profile compact` retains the existing 4,096 lexical tokens per Python file
-and exact analyzer ID. Explicit `--profile broad` raises **only** that per-file
-budget to 6,144 tokens, retaining the grammar, source-byte, file, fact, definition,
-nesting, f-string, edge, artifact and deadline bounds. It uses a distinct exact
-runtime analyzer ID and distinct node IDs, including those for unchanged files.
+`--profile compact` uses the existing 4,096 lexical tokens per Python file.
+Explicit `--profile broad` raises **only** that per-file budget to 6,144 tokens;
+both use the same definition, grammar, source-byte, file, fact, nesting,
+f-string, edge, artifact and deadline bounds. The lexical-v4 analyzer observes
+scoped definition locations over the whole already bounded AST without
+scoring or hashing function bodies. At most 128 definitions per file are
+retained in qualified-name order; additional definitions make the file
+incomplete (`function_limit`), not a claim that omitted definitions or their
+connections are absent. A repeated function/class identity anywhere in the
+bounded AST remains ambiguous, including after the retained prefix. Existing
+whole-tree lexical binding checks still apply; other source/quality commands
+retain their original 64-definition limit. Both profiles have distinct exact
+runtime analyzer and node IDs, including those for unchanged files. Old
+lexical-v3 artifacts remain readable via pinned `dependency-links` only with
+the exact runtime and matching companion; rebuild under v4 rather than relabel
+or reuse an old index/suggestion.
 Choose a fresh build for another profile or interpreter; a `--previous` index or
 `--suggestions` envelope with a different analyzer is refused before source
 blob reads. There is no implicit downgrade, migration or fallback.

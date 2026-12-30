@@ -362,7 +362,9 @@ def _selection(report: Record, nodes: dict[str, Record], request: DependencyLink
                     result.update(status="observed", reason="pinned_report_observed")
             rows = _edge_rows(report, node) + _suggestion_rows(report, nodes, node)
             return _bounded(result, rows)
-        result["reason"] = "symbol_not_observed"
+        incomplete = {"function_limit", "ambiguous_function_name", "ambiguous_function_binding",
+                      "redacted_or_unsupported_label", "fact_limit", "source_too_complex"}
+        result["reason"] = "definitions_incomplete" if incomplete.intersection(result["scope_reasons"]) else "symbol_not_observed"
     return result if _fits(result) else _base("recheck", "response_limit")
 
 

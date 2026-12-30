@@ -11,7 +11,7 @@ from typing import Any
 from .context_imports import _module
 from .git_change_inventory import exact_oid
 from .python_call_hints import bound_names, unknown_namespace
-from .python_function_inventory import tree_definition_locations
+from .python_function_inventory import MAP_FUNCTION_LIMIT, map_definition_locations
 from .python_imports import CONTEXT_MAX_TOKENS, parse_python_source, resolve_from_import
 from .quality_report import is_module_component
 from .source_paths import permitted_manifest_path
@@ -27,22 +27,26 @@ class DependencyProfile:
     name: str
     max_tokens: int
     analyzer: str
+    function_limit: int
 
 
-def _profile(name: str, max_tokens: int) -> DependencyProfile:
-    return DependencyProfile(name, max_tokens, f"python-3.10-lexical-v3-t{max_tokens}-{sys.implementation.name}-"
-                             f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+def _profile(name: str, max_tokens: int, *, legacy: bool = False) -> DependencyProfile:
+    version, functions = (3, 64) if legacy else (4, MAP_FUNCTION_LIMIT)
+    return DependencyProfile(name, max_tokens, f"python-3.10-lexical-v{version}-t{max_tokens}-{sys.implementation.name}-"
+                             f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", functions)
 
 
 COMPACT_PROFILE = _profile("compact", CONTEXT_MAX_TOKENS)
 BROAD_PROFILE = _profile("broad", 6144)
 PROFILES = {profile.name: profile for profile in (COMPACT_PROFILE, BROAD_PROFILE)}
 ANALYZER = COMPACT_PROFILE.analyzer
+_READ_PROFILES = (COMPACT_PROFILE, BROAD_PROFILE, _profile("compact", CONTEXT_MAX_TOKENS, legacy=True),
+                  _profile("broad", 6144, legacy=True))
 
 
 def profile_for_analyzer(value: object) -> DependencyProfile | None:
-    return next((profile for profile in PROFILES.values() if value == profile.analyzer), None)
-
+    """Recognize only exact-runtime current or read-only legacy analyzers."""
+    return next((profile for profile in _READ_PROFILES if value == profile.analyzer), None)
 
 _MAX_FACTS = 128
 _MAX_LINE = 65537
@@ -223,10 +227,11 @@ def _calls(tree: ast.Module, module: str, aliases: dict[str, tuple[str, str, int
 
 
 def _function_rows(tree: ast.Module, bindings: Counter[str], issues: set[str]) -> list:
-    locations, issue = tree_definition_locations(tree)
+    locations, issue = map_definition_locations(tree)
     if issue is not None:
         issues.add(issue)
-        return []
+        if issue != "function_limit":
+            return []
     functions = []
     for name, row in locations.items():
         if not safe_name(name):
@@ -272,7 +277,7 @@ def _call(value: object) -> bool:
             and safe_module(value[1]) and safe_name(value[2], qualified=False) and span(value[3]))
 
 
-def valid_file(value: object) -> bool:
+def valid_file(value: object, *, profile: DependencyProfile = COMPACT_PROFILE) -> bool:
     if (not isinstance(value, dict) or set(value) != {"path", "blob", "status", "unique_module", "functions", "imports", "calls", "issues"}
             or not safe_path(value["path"]) or not value["path"].endswith(".py") or not isinstance(value["status"], str) or value["status"] not in _STATUS
             or type(value["unique_module"]) is not bool):
@@ -282,8 +287,9 @@ def valid_file(value: object) -> bool:
             return False
     elif not exact_oid(value["blob"]):
         return False
-    if not all(isinstance(value[key], list) and len(value[key]) <= _MAX_FACTS and all(check(item) for item in value[key])
-               for key, check in (("functions", _function), ("imports", _import), ("calls", _call))):
+    if not all(isinstance(value[key], list) and len(value[key]) <= limit and all(check(item) for item in value[key])
+               for key, check, limit in (("functions", _function, profile.function_limit), ("imports", _import, _MAX_FACTS),
+                                         ("calls", _call, _MAX_FACTS))):
         return False
     issues = value["issues"]
     return (isinstance(issues, list) and len(issues) <= len(_ISSUES) and all(isinstance(i, str) and i in _ISSUES for i in issues)

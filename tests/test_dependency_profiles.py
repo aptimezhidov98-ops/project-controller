@@ -3,6 +3,7 @@
 import hashlib
 import json
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import test_dependency_map as maps
@@ -10,8 +11,14 @@ import test_diff_coverage as git_fixture
 from test_plan_local import run_cli
 
 from project_controller import dependency_graph, dependency_map
-from project_controller.dependency_metadata import canonical, safe_path
+from project_controller.dependency_metadata import (
+    COMPACT_PROFILE,
+    canonical,
+    parse_file,
+    safe_path,
+)
 from project_controller.git_change_inventory import InventoryError, LocalGit
+from project_controller.python_function_inventory import definition_locations
 from project_controller.python_imports import _within_limits
 
 
@@ -102,8 +109,8 @@ class DependencyProfileTests(unittest.TestCase):
             self.assertEqual(files["pkg/encoding.py"]["issues"], ["unsupported_source"])
             self.assertEqual(files["pkg/malformed.py"]["issues"], ["unparseable_source"])
             self.assertEqual(files["pkg/oversize.py"]["status"], "unreadable")
-            self.assertIn("function_limit", files["pkg/defs.py"]["issues"])
-            self.assertEqual(files["pkg/defs.py"]["functions"], [])
+            self.assertNotIn("function_limit", files["pkg/defs.py"]["issues"])
+            self.assertEqual(len(files["pkg/defs.py"]["functions"]), 65)
             self.assertIn("fact_limit", files["pkg/facts.py"]["issues"])
             self.assertEqual(len(files["pkg/facts.py"]["imports"]), 128)
             self.assertEqual(report["coverage"]["file_limit"], 512)
@@ -225,3 +232,187 @@ class DependencyProfileTests(unittest.TestCase):
                 result = self.fixture.call(self.fixture.base, "--profile", "broad", code=4)
             self.assertIsNone(result["index_sha256"])
             self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_map_definition_boundaries_and_legacy_locations(self):
+        for count in (63, 64, 65, 128, 129):
+            source = b"".join(f"def f{i:03}():\n    return {i}\n".encode() for i in range(count - 1))
+            source += f"def zcaller():\n    return f{count-2:03}()\n".encode()
+            self.repo.put(f"pkg/functions_{count}.py", source)
+            old, issue = definition_locations(source, max_tokens=4096)
+            self.assertEqual(len(old), min(64, count))
+            self.assertEqual(issue, "function_limit" if count > 64 else None)
+        revision = self.repo.commit()
+        for flags in ([], ["--profile", "broad"]):
+            report = self.fixture.call(revision, *flags, code=4)
+            files = {f["path"]: f for f in self._index(report)["files"]}
+            for count in (63, 64, 65, 128, 129):
+                path = f"pkg/functions_{count}.py"
+                row = files[path]
+                with self.subTest(count=count, flags=flags):
+                    expected = [f"f{i:03}" for i in range(count - 1)]
+                    if count <= 128:
+                        expected.append("zcaller")
+                    self.assertEqual([f[0] for f in row["functions"]], expected)
+                    self.assertEqual("function_limit" in row["issues"], count > 128)
+                    calls = [e for e in report["edges"] if e["source"]["path"] == path and e["kind"] == "call"]
+                    self.assertEqual(len(calls), int(count <= 128))
+                    if calls:
+                        self.assertEqual(calls[0]["source"]["name"], "zcaller")
+                        self.assertEqual(calls[0]["target"]["name"], f"f{count-2:03}")
+            omitted = self._links(report, "pkg/functions_129.py", "zcaller")
+            self.assertIsNone(omitted.get("definition"))
+            self.assertEqual(omitted["reason"], "definitions_incomplete")
+            self.assertIn("function_limit", omitted["scope_reasons"])
+            late = self._links(report, "pkg/functions_128.py", "zcaller")
+            self.assertIsNotNone(late["definition"])
+            self.assertEqual(late["counts"]["lexical"]["total"], 1)
+            self.assertIn("lexical-v4-", report["analyzer"])
+            incremental = self.fixture.call(revision, *flags, "--previous", *self.fixture.index(report), code=4)
+            self.assertEqual(incremental["graph_sha256"], report["graph_sha256"])
+            self.assertEqual(self._index(incremental)["files"], self._index(report)["files"])
+            self.assertGreaterEqual(incremental["metrics"]["reused"], 5)
+
+    def test_late_duplicate_and_rebinding_are_not_hidden_by_definition_boundary(self):
+        fillers = b"".join(f"def f{i:03}():\n    pass\n".encode() for i in range(129))
+        cases = {
+            "duplicate": fillers + b"def f000():\n    pass\n",
+            "classes": b"class C:\n    def method(self):\n        pass\n" + fillers + b"class C:\n    pass\n",
+            "rebound": fillers[:fillers.index(b"def f066")] + b"f064 = f000\ndef wrapper():\n    return f064()\n",
+            "nested": fillers[:fillers.index(b"def f064")] + b"def outer():\n    if True:\n        def inner():\n            pass\n",
+            "omitted_target": fillers[:fillers.index(b"def f127")] + b"def ztarget():\n    pass\ndef acaller():\n    return ztarget()\n",
+        }
+        for name, source in cases.items():
+            self.repo.put(f"pkg/{name}.py", source)
+        report = self.fixture.call(self.repo.commit(), code=4)
+        files = {f["path"]: f for f in self._index(report)["files"]}
+        for name, symbol in (("duplicate", "f000"), ("classes", "C.method")):
+            path = f"pkg/{name}.py"
+            with self.subTest(path=path):
+                self.assertIn("ambiguous_function_name", files[path]["issues"])
+                self.assertEqual(files[path]["functions"], [])
+                self.assertEqual(self._links(report, path, symbol)["reason"], "definitions_incomplete")
+        rebound = files["pkg/rebound.py"]
+        self.assertIn("ambiguous_function_binding", rebound["issues"])
+        self.assertTrue(next(f for f in rebound["functions"] if f[0] == "f064")[3])
+        self.assertIn("lexical_call_unresolved", rebound["issues"])
+        self.assertFalse(any(c[0] == "wrapper" for c in rebound["calls"]))
+        nested = files["pkg/nested.py"]
+        self.assertIn(["outer", 129, 132, False], nested["functions"])
+        self.assertIn(["outer.<locals>.inner", 131, 132, True], nested["functions"])
+        omitted = files["pkg/omitted_target.py"]
+        self.assertIn("function_limit", omitted["issues"])
+        self.assertIn("lexical_call_unresolved", omitted["issues"])
+        self.assertFalse(any(c[0] == "acaller" for c in omitted["calls"]))
+        self.assertEqual(self._links(report, "pkg/omitted_target.py", "ztarget")["reason"], "definitions_incomplete")
+
+    def test_map_location_scan_does_not_inspect_body_scores_or_digests(self):
+        source = b"def sample():\n    return 17\n"
+        with (patch("project_controller.python_function_inventory._score", side_effect=AssertionError("body score")),
+              patch("project_controller.python_function_inventory._syntax_digest", side_effect=AssertionError("body digest"))):
+            row = parse_file("pkg/sample.py", "1" * 40, source)
+        self.assertEqual(row["functions"], [["sample", 1, 2, False]])
+
+    def test_exact_legacy_analyzer_read_only_and_new_cache_invalidation(self):
+        # Construct a v3-format fixture from unchanged small-file metadata and
+        # exact historical node identities, not a relabel of a production file.
+        current = self.fixture.call(self.fixture.base, code=4)
+        self.assertIn("lexical-v4-", current["analyzer"])
+        for flags, tokens in (([], 4096), (["--profile", "broad"], 6144)):
+            with self.subTest(tokens=tokens):
+                current = self.fixture.call(self.fixture.base, *flags, code=4)
+                index = self._index(current)
+                legacy = current["analyzer"].replace("lexical-v4-", "lexical-v3-")
+                old_profile = replace(COMPACT_PROFILE, analyzer=legacy, max_tokens=tokens, function_limit=64)
+                metrics = {**current["metrics"], "reused_paths": []}
+                old, _ = dependency_map._report(current["commit"], current["tree"], None, None,
+                    index["files"], index["counts"], metrics, [], 0, True, None, None, profile=old_profile)
+                index["analyzer"] = legacy
+                self._repin(old, index)
+                response = self._response(old, f"legacy-{tokens}.json")
+                before = {path.name: path.read_bytes() for path in self.state.iterdir()}
+                with (patch.object(LocalGit, "blobs", side_effect=AssertionError("source read")),
+                      patch.object(LocalGit, "blob", side_effect=AssertionError("source read")),
+                      patch.object(dependency_map, "resolve", side_effect=AssertionError("graph rebuild")),
+                      patch.object(dependency_graph, "resolve", side_effect=AssertionError("graph rebuild")),
+                      patch.object(dependency_map, "_publish", side_effect=AssertionError("publication"))):
+                    observed = self._links(old, "pkg/use.py", "wrapper")
+                    self.assertEqual(observed["analyzer"], legacy)
+                    self.assertEqual(observed["counts"], self._links(current, "pkg/use.py", "wrapper")["counts"])
+                    self.assertNotEqual(observed["definition"]["id"], self._links(current, "pkg/use.py", "wrapper")["definition"]["id"])
+                    for option, pair in (("--previous", self.fixture.index(old)), ("--suggestions", response)):
+                        failure = self.fixture.call(self.fixture.base, *flags, option, *pair, code=4)
+                        self.assertIsNone(failure["index_sha256"])
+                self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, before)
+                mismatched = self._repin(json.loads(canonical(old)), self._index(current))
+                self.assertEqual(self._links(mismatched, "pkg/use.py", "wrapper")["status"], "recheck")
+
+    def test_map_whole_location_scan_ignores_deep_unrelated_value_expressions(self):
+        expression = b"value = " + b" + ".join([b"1"] * 400) + b"\n"
+        module = b"".join(f"def f{i:03}():\n    pass\n".encode() for i in range(129))
+        class_body = b"class Catalog:\n" + b"".join(
+            f"    def f{i:03}(self):\n        pass\n".encode() for i in range(129))
+        sources = {
+            "pkg/module_values.py": (module + expression, ""),
+            "pkg/class_values.py": (class_body + b"    " + expression, "Catalog."),
+            "pkg/conditional_values.py": (
+                module + b"if True:\n    " + expression + b"    def f000():\n        pass\n", ""),
+        }
+        for path, (data, _) in sources.items():
+            self.assertTrue(_within_limits(data.decode(), 4096))
+            self.repo.put(path, data)
+        revision = self.repo.commit()
+        for flags in ([], ["--profile", "broad"]):
+            report = self.fixture.call(revision, *flags, code=4)
+            rows = {row["path"]: row for row in self._index(report)["files"]}
+            for path, (_, prefix) in sources.items():
+                with self.subTest(path=path, flags=flags):
+                    row = rows[path]
+                    self.assertEqual(row["status"], "parsed")
+                    self.assertNotIn("source_too_complex", row["issues"])
+                    if path.endswith("conditional_values.py"):
+                        self.assertEqual(row["functions"], [])
+                        self.assertIn("ambiguous_function_name", row["issues"])
+                    else:
+                        self.assertEqual([item[0] for item in row["functions"]],
+                                         [f"{prefix}f{i:03}" for i in range(128)])
+                        self.assertIn("function_limit", row["issues"])
+                        self.assertEqual(self._links(report, path, f"{prefix}f128")["reason"], "definitions_incomplete")
+
+    def test_location_scan_refusal_is_explicit_in_pinned_links(self):
+        # The source parse succeeds. Only the subsequent location scan fails.
+        with patch("project_controller.python_function_inventory._MapDefinitions.visit", side_effect=RecursionError):
+            report = self.fixture.call(self.fixture.base, code=4)
+        row = next(item for item in self._index(report)["files"] if item["path"] == "pkg/use.py")
+        self.assertEqual(row["status"], "parsed")
+        self.assertIn("source_too_complex", row["issues"])
+        self.assertEqual(row["functions"], [])
+        query = self._links(report, "pkg/use.py", "wrapper")
+        self.assertEqual(query["reason"], "definitions_incomplete")
+        self.assertIn("source_too_complex", query["scope_reasons"])
+        self.assertIsNone(query.get("definition"))
+
+    def test_map_statement_containers_preserve_conditional_locations(self):
+        source = b"""try:
+    def from_try():
+        pass
+except Exception:
+    def from_except():
+        pass
+else:
+    def from_else():
+        pass
+finally:
+    def from_finally():
+        pass
+match 1:
+    case 1:
+        def from_case():
+            pass
+"""
+        old, issue = definition_locations(source, max_tokens=4096)
+        self.assertIsNone(issue)
+        row = parse_file("pkg/conditional.py", "1" * 40, source)
+        self.assertEqual(row["issues"], [])
+        self.assertEqual(row["functions"],
+                         [[name, location.def_line, location.end_line, True] for name, location in sorted(old.items())])
+        self.assertEqual(len(row["functions"]), 5)
