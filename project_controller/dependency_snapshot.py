@@ -154,6 +154,7 @@ class _Writer:
         start = self.tail.start + self.tail.count if self.tail else 0
         self.tail = _Page(start, len(self.rows), len(data), result.digest)
         self.rows.clear()
+        self.work.inventory.advanced()
 
     def finish(self) -> GraphPin:
         if self.rows:
@@ -222,6 +223,8 @@ class OpenGraph:
             _check(self._inventory, cancel)
             start = end
             yield data["rows"], GraphCursor(self.pin.digest, end)
+            del data, observed
+            self._inventory.resume()
         _check(self._inventory, cancel)
         if start != end:
             raise ValueError("Graph cursor out of range.")
@@ -277,11 +280,12 @@ class _Verifier:
         self.seen.add(key)
 
 
-def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: Event | None = None) -> OpenGraph:
+def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: Event | None = None,
+               step_seconds: float | None = None) -> OpenGraph:
     """Verify the entire chain before returning any rows. Requires a trusted build pin."""
     if not is_input_revision(pin.checkpoint) or not isinstance(pin.profile, str) or pin.profile not in PROFILES:
         raise ValueError("Invalid graph input.")
-    inv = open_inventory(repository_path, state_dir, pin.inventory)
+    inv = open_inventory(repository_path, state_dir, pin.inventory, step_seconds=step_seconds, cancel=cancel)
     _check(inv, cancel)
     manifest = _prefix(_MANIFEST, pin.copy)
     prefix = _prefix(_PAGE, pin.copy)
@@ -291,7 +295,7 @@ def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: E
         raise ValueError("Invalid graph manifest.")
     tail = _descriptor(index["tail"]) if index["tail"] is not None else None
     current = tail
-    paths = {r["path"]: (r["blob"], r["unique_module"]) for r in _entries(inv)}
+    paths = {r["path"]: (r["blob"], r["unique_module"]) for r in _entries(inv, cancel=cancel, renew=True)}
     verifier = _Verifier(PROFILES[pin.profile], paths)
     pages: list[_Page] = []
     stamps = [_remember(inv._binding, manifest, saved)]
@@ -307,6 +311,8 @@ def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: E
         if current.start != (previous.start + previous.count if previous else 0):
             raise ValueError("Graph page gap or overlap.")
         current = previous
+        del observed, data
+        inv.advanced()
     expected = _manifest(inv, pin.checkpoint, verifier.profile, verifier.counts, tail, len(pages))
     if saved.data != expected or verifier.counts["files"] != inv.total - inv.filtered:
         raise ValueError("Graph coverage or binding unconfirmed.")

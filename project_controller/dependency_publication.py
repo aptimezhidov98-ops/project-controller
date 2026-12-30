@@ -1,6 +1,7 @@
 """Explicit, local selection of a verified graph. No execution or assignment authority."""
 
 import os
+from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from secrets import token_hex
@@ -9,8 +10,8 @@ from threading import Event
 
 from .claim import _check_lock_path
 from .dependency_checkpoint import _Analysis, _verify_complete
-from .dependency_inventory import InventoryPin, _confirm_stamps
-from .dependency_map import _bind, _Binding
+from .dependency_inventory import InventoryPin, _confirm_stamps, _deadline
+from .dependency_map import _bind, _Binding, _check_deadline
 from .dependency_metadata import PROFILES, DependencyLimit, canonical, sha
 from .dependency_snapshot import GraphPin, OpenGraph, _check, _prefix, open_graph
 from .git_change_inventory import exact_oid
@@ -78,12 +79,15 @@ def _observe(binding: _Binding, profile: str) -> Publication | None:
     return Publication(pin, revision, observed.stamp)
 
 
-def observe_publication(repository_path: str, state_dir: str, *, profile: str) -> Publication | None:
+def observe_publication(repository_path: str, state_dir: str, *, profile: str,
+                        step_seconds: float | None = None) -> Publication | None:
     """Capture before building. This observation alone does not authenticate a graph."""
-    binding, _, scope = _bind(repository_path, state_dir)
+    binding, repository, scope = _bind(repository_path, state_dir, deadline=_deadline(step_seconds))
     observed = _observe(binding, profile)
     scope.confirm()
     binding.confirm()
+    if step_seconds is not None:
+        _check_deadline(repository)
     return observed
 
 
@@ -106,14 +110,16 @@ def _confirm_current(graph: OpenGraph, selected: Publication | None, cancel: Eve
 
 
 def open_current_graph(repository_path: str, state_dir: str, *, trusted: GraphPin | None,
-                       cancel: Event | None = None) -> OpenGraph | None:
+                       cancel: Event | None = None, step_seconds: float | None = None) -> OpenGraph | None:
     """None bypasses cache reads. Otherwise require an independently retained build pin."""
     if trusted is None:
         return None
-    observed = observe_publication(repository_path, state_dir, profile=trusted.profile)
+    if cancel is not None and cancel.is_set():
+        raise CancelledError
+    observed = observe_publication(repository_path, state_dir, profile=trusted.profile, step_seconds=step_seconds)
     if observed is None or observed.pin != trusted:
         raise ValueError("No matching graph selection.")
-    graph = open_graph(repository_path, state_dir, trusted, cancel=cancel)
+    graph = open_graph(repository_path, state_dir, trusted, cancel=cancel, step_seconds=step_seconds)
     _confirm_current(graph, observed, cancel)
     return graph
 
@@ -165,9 +171,10 @@ class _Change:
 
 
 def publish_graph(repository_path: str, state_dir: str, pin: GraphPin, *,
-                  expected: Publication | None, cancel: Event | None = None) -> Publication:
+                  expected: Publication | None, cancel: Event | None = None,
+                  step_seconds: float | None = None) -> Publication:
     """Select a trusted candidate only if the observed slot and committed HEAD still match."""
-    graph = open_graph(repository_path, state_dir, pin, cancel=cancel)
+    graph = open_graph(repository_path, state_dir, pin, cancel=cancel, step_seconds=step_seconds)
     inv = graph._inventory
     facts = _Analysis(inv, PROFILES[pin.profile])
     _verify_complete(facts, pin.checkpoint, cancel)

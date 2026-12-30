@@ -1669,6 +1669,37 @@ existing session deadline still apply. An Event can cancel work between
 records. Failure can leave immutable unreferenced pages. Run the focused
 checks with `python -B -m unittest discover -s tests -p "test_dependency_join.py"`.
 
+#### Running bounded steps (internal, opt-in)
+
+Use `dependency_run.managed_analysis(repository_path, state_dir, pin,
+profile=profile, policy=AnalysisPolicy(128, 25, (0.25, 1.0)), cancel=event)`
+for a single worker on the committed HEAD. This example allows 128 files per
+step, 25 seconds per step and two retry delays in seconds. Choose 1–512 files,
+more than one and at most 25 seconds, and zero to three positive delays up
+to 25 seconds each. Git operations retain their eight-second limit and
+48-object maximum. Source reads reserve one second for finishing. A set
+`memory_pressure` Event reduces both widths at the next step. A memory
+failure can retry a smaller portion down to one file. A damaged part still
+requires exact reconstruction with the reduced Git batch width.
+
+Retain each returned update outside the cache, including its reason and
+checkpoint. Stop consuming between steps to pause. Supply the trusted
+checkpoint as `previous` to revalidate and resume. There is no automatic
+selection from disk. Cancellation is cooperative between files, pages and
+retries. An active Git command may finish first. A failed step discards its
+working cursor. Only temporary I/O, timeout or memory failures can schedule
+another attempt. The retry allowance resets on verified progress. Missing
+sources, changed HEAD, insufficient space, invalid data, uncertain writes
+and lack of progress require intervention. Recheck the input before reuse.
+`complete_with_skips` reports omitted files. Even `complete` can include
+uncertain symbols and cannot prove that a dependency is absent.
+
+Pass `step_seconds` explicitly to graph building, opening, observation or
+publication for bounded work between verified progress points. The final
+selection still has to finish its checks within the current deadline.
+Neither mode removes existing inventory, memory or disk constraints.
+Run `python -B -m unittest discover -s tests -p "test_dependency_run.py"`.
+
 #### Selecting a verified graph (internal, opt-in)
 
 Use `dependency_publication.observe_publication(repository_path, state_dir,

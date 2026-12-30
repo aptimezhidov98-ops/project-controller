@@ -1,5 +1,6 @@
 """Private resumable file facts. A finished traversal does not certify a graph."""
 
+import errno
 import os
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -8,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from itertools import chain, islice
 from pathlib import Path
 from secrets import randbits
+from shutil import disk_usage
 from threading import Event
 
 from .dependency_inventory import (
@@ -36,6 +38,7 @@ from .dependency_metadata import (
     sha,
     valid_file,
 )
+from .git_blob_batch import _MAX_OBJECTS
 from .git_change_inventory import TreePythonFile
 from .json_input import decode_local_json
 from .lessons import _owner_mode, _private_access, _read_private
@@ -77,9 +80,13 @@ def _descriptor(raw: Record, start: int, remaining: int) -> _Part:
     return _Part(**raw)
 
 
-def _entries(inventory: OpenInventory) -> Iterator[Record]:
+def _entries(inventory: OpenInventory, *, cancel: Event | None = None, renew: bool = False) -> Iterator[Record]:
     for number in range(len(inventory.parts)):
+        if _cancelled(cancel):
+            raise CancelledError
         yield from inventory.page(number)
+        if renew:
+            inventory.advanced()
 
 
 def _cancelled(cancel: Event | None) -> bool:
@@ -120,19 +127,24 @@ class _Analysis:
             if row["status"] != "parsed":
                 self.reasons[row["issues"][0]] += 1
 
-    def analyze(self, entries: list[Record], cancel: Event | None) -> list[Record]:
+    def _space(self, data: bytes) -> None:
+        if self.inventory.step_seconds is not None and disk_usage(self.inventory._binding.state.path).free < len(data):
+            raise OSError(errno.ENOSPC, "Insufficient space for analysis checkpoint.")
+
+    def analyze(self, entries: list[Record], cancel: Event | None, *, width: int = _MAX_OBJECTS) -> list[Record]:
         repository = self.inventory._scope.repository
         sources = [TreePythonFile(item["path"], item["blob"]) for item in entries]
         rows: list[Record] = []
         size = 3  # JSON brackets and newline
-        for entry, _, data in _read_windows(repository, sources, {}):
+        managed = self.inventory.step_seconds is not None
+        for entry, _, data in _read_windows(repository, sources, {}, width=width, managed=managed):
             if _cancelled(cancel):
                 break
             _check_deadline(repository, reserve=1)
             if entry.blob is None:
                 row = empty_file(entry.path, None, "unsupported", "unsupported_entry")
             else:
-                row = _read_file(entry.path, entry.blob, data, self.profile)
+                row = _read_file(entry.path, entry.blob, data, self.profile, managed=managed)
             row["unique_module"] = entries[len(rows)]["unique_module"]
             if not valid_file(row, profile=self.profile):
                 raise ValueError("Invalid analysis facts.")
@@ -145,7 +157,7 @@ class _Analysis:
         if not rows:
             if _cancelled(cancel):
                 raise CancelledError
-            raise DependencyLimit("Analysis did not advance within the part budget.")
+            raise NoProgress("Analysis did not advance within the part budget.")
         return rows
 
     def persist(self, rows: list[Record], *, repair: _Part | None = None) -> None:
@@ -159,12 +171,15 @@ class _Analysis:
         stamp = _inspect(self.inventory, part)
         if repair is not None or (stamp is not None and _existing(self.inventory, part, stamp) is None):
             part = replace(part, copy=randbits(63))
+        self._space(data)
         observed = _publish(self.inventory._binding, self.inventory._scope, data, part.prefix, [])
         self.record(part, observed, rows)
 
     def save(self) -> AnalysisCheckpoint:
         inv = self.inventory
-        saved = _publish(inv._binding, inv._scope, self.document(self.parts), _INDEX,
+        data = self.document(self.parts)
+        self._space(data)
+        saved = _publish(inv._binding, inv._scope, data, _INDEX,
                          [*inv._stamps, *self.stamps])
         return AnalysisCheckpoint(saved.digest, self.cursor, self.cursor == inv.total - inv.filtered)
 
@@ -194,12 +209,12 @@ def _existing(inventory: OpenInventory, part: _Part, stamp: FileStamp | None) ->
 
 
 def _restore_part(work: _Analysis, part: _Part, entries: list[Record], cancel: Event | None,
-                  *, repair: bool) -> list[Record]:
+                  *, repair: bool, width: int = _MAX_OBJECTS) -> list[Record]:
     observed = _existing(work.inventory, part, _inspect(work.inventory, part))
     if observed is None:
         if not repair:
             raise ValueError("Restore damaged facts before resolving a graph.")
-        rows = work.analyze(entries, cancel)
+        rows = work.analyze(entries, cancel, width=width)
         if _cancelled(cancel):
             raise CancelledError
         work.persist(rows, repair=part)
@@ -216,7 +231,8 @@ def _restore_part(work: _Analysis, part: _Part, entries: list[Record], cancel: E
 
 
 def _restore(work: _Analysis, digest: str, entries: Iterator[Record], cancel: Event | None,
-             *, repair: bool, collect: Callable[[Record], None] | None = None) -> None:
+             *, repair: bool, collect: Callable[[Record], None] | None = None,
+             expected: AnalysisCheckpoint | None = None, width: int = _MAX_OBJECTS) -> None:
     inv = work.inventory
     saved = _read(inv._binding, _INDEX, digest, _MAX_BYTES)
     index = decode_local_json(saved.data, max_depth=6)
@@ -233,15 +249,18 @@ def _restore(work: _Analysis, digest: str, entries: Iterator[Record], cancel: Ev
     if (not _bounded_int(index.get("next_file"), cursor, cursor)
             or len({p.sha256 for p in parts}) != len(parts)):
         raise ValueError("Unconfirmed analysis cursor or repeated part.")
+    if expected is not None and expected != AnalysisCheckpoint(digest, cursor, cursor == inv.total - inv.filtered):
+        raise ValueError("Resume point differs from verified input.")
     for part in parts:
         if _cancelled(cancel):
             raise CancelledError
         _check_deadline(inv._scope.repository)
-        rows = _restore_part(work, part, list(islice(entries, part.count)), cancel, repair=repair)
+        rows = _restore_part(work, part, list(islice(entries, part.count)), cancel, repair=repair, width=width)
         if collect is not None:
             for row in rows:
                 collect(row)
         del rows
+        inv.advanced()
     if work.document(parts) != saved.data:
         raise ValueError("Checkpoint counters or schema unconfirmed.")
 
@@ -253,6 +272,44 @@ def _verify_complete(work: _Analysis, digest: str, cancel: Event | None, *,
     _restore(work, digest, _entries(inv), cancel, repair=False, collect=collect)
     if work.cursor != inv.total - inv.filtered:
         raise ValueError("Graph requires a complete checkpoint.")
+
+
+class NoProgress(DependencyLimit):
+    """No new verified file fits the current step."""
+
+
+@dataclass
+class _Scan:
+    work: _Analysis
+    entries: Iterator[Record]
+
+    @classmethod
+    def start(cls, inventory: OpenInventory, profile: DependencyProfile, previous: str | None,
+              cancel: Event | None, *, expected: AnalysisCheckpoint | None = None, width: int = _MAX_OBJECTS) -> "_Scan":
+        work = _Analysis(inventory, profile)
+        entries = _entries(inventory)
+        if previous is not None:
+            _restore(work, previous, entries, cancel, repair=True, expected=expected, width=width)
+        return cls(work, entries)
+
+    def advance(self, files: int, width: int, cancel: Event | None) -> AnalysisCheckpoint:
+        inv = self.work.inventory
+        before = self.work.cursor
+        if before < inv.total - inv.filtered:
+            batch = list(islice(self.entries, files))
+            if _cancelled(cancel):
+                raise CancelledError
+            rows = self.work.analyze(batch, cancel, width=width)
+            if not rows:
+                raise NoProgress("No analysis rows to commit.")
+            self.work.persist(rows)
+            if len(rows) < len(batch):
+                self.entries = chain(batch[len(rows):], self.entries)
+        result = self.work.save()
+        if (result.next_file != self.work.cursor or result.complete != (self.work.cursor == inv.total - inv.filtered)
+                or (not result.complete and result.next_file <= before)):
+            raise NoProgress("Analysis checkpoint did not advance.")
+        return result
 
 
 def analysis_steps(repository_path: str, state_dir: str, pin: InventoryPin, *, profile: str,
@@ -268,20 +325,9 @@ def analysis_steps(repository_path: str, state_dir: str, pin: InventoryPin, *, p
     if _cancelled(cancel):
         raise CancelledError
     inventory = open_inventory(repository_path, state_dir, pin)
-    work = _Analysis(inventory, PROFILES[profile])
-    entries = _entries(inventory)
-    if previous is not None:
-        _restore(work, previous, entries, cancel, repair=True)
-    if work.cursor == inventory.total - inventory.filtered:
-        yield work.save()
-        return
+    scan = _Scan.start(inventory, PROFILES[profile], previous, cancel)
     while not _cancelled(cancel):
-        batch = list(islice(entries, files_per_step))
-        rows = work.analyze(batch, cancel)
-        work.persist(rows)
-        result = work.save()
+        result = scan.advance(files_per_step, _MAX_OBJECTS, cancel)
         yield result
         if result.complete:
             return
-        if len(rows) < len(batch):
-            entries = chain(batch[len(rows):], entries)

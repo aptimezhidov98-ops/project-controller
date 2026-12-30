@@ -12,7 +12,7 @@ from typing import IO
 from .context_imports import _module
 from .dependency_checkpoint import _Analysis, _verify_complete
 from .dependency_graph import _candidate, _edge, _resolve_file, _symbols, _Targets
-from .dependency_inventory import InventoryPin, open_inventory
+from .dependency_inventory import _PAGE_ROWS, InventoryPin, open_inventory
 from .dependency_metadata import (
     PROFILES,
     Record,
@@ -76,9 +76,11 @@ class _Facts:
                            lambda key: definitions(key[0])[1].get(key),
                            lambda name: definitions(name)[2] if safe_module(name) else [],
                            self.modules.__contains__)
-        for slot in self.slots:
+        for number, slot in enumerate(self.slots, 1):
             self.writer.check()
             _emit_file(self.read(slot), targets, self.writer)
+            if number % _PAGE_ROWS == 0:
+                self.writer.work.inventory.advanced()
 
 
 def _emit_file(row: Record, targets: _Targets, writer: _Writer) -> None:
@@ -102,13 +104,14 @@ def _emit_file(row: Record, targets: _Targets, writer: _Writer) -> None:
 
 
 def build_graph(repository_path: str, state_dir: str, pin: InventoryPin, *, checkpoint: str,
-                profile: str, byte_budget: int, cancel: Event | None = None, rebuild: bool = False) -> GraphPin:
+                profile: str, byte_budget: int, cancel: Event | None = None, rebuild: bool = False,
+                step_seconds: float | None = None) -> GraphPin:
     """Budget includes scratch and graph bytes. Only a returned pin identifies a result."""
     if type(byte_budget) is not int or byte_budget <= 0 or not isinstance(profile, str) or profile not in PROFILES:
         raise ValueError("Invalid graph budget or profile.")
     if type(rebuild) is not bool:
         raise TypeError("Expected a boolean rebuild option.")
-    inv = open_inventory(repository_path, state_dir, pin)
+    inv = open_inventory(repository_path, state_dir, pin, step_seconds=step_seconds, cancel=cancel)
     work = _Analysis(inv, PROFILES[profile])
     # An explicit rebuild never depends on or replaces existing graph objects.
     copy = 1 + randbelow(2**63 - 1) if rebuild else 0

@@ -40,6 +40,10 @@ class InventoryError(ValueError):
     """The local comparison cannot provide a complete, trustworthy inventory."""
 
 
+class GitTimeout(InventoryError):
+    """An individual Git read or comparison ran out of time."""
+
+
 @dataclass(frozen=True)
 class ChangedPath:
     path: str
@@ -121,7 +125,7 @@ def _consume_git(executable: str, root: Path, args: tuple[str, ...], consume: Ca
                 if process.wait(timeout=max(0, deadline - monotonic())) != 0:
                     raise InventoryError("Local Git could not read the pinned objects.")
             except (ReaderTimeout, subprocess.TimeoutExpired) as error:
-                raise InventoryError("Local Git did not finish within the comparison deadline.") from error
+                raise GitTimeout("Local Git did not finish within the comparison deadline.") from error
             finally:
                 # Close a producer that timed out or hit the cap before joining its reader.
                 if process.poll() is None:
@@ -207,7 +211,7 @@ class LocalGit:
     """Only fixed read-only plumbing commands, never repository hooks or filters."""
 
     def __init__(self, path: str, *, identify_root: bool = False,
-                 root_check: Callable[[], None] | None = None) -> None:
+                 root_check: Callable[[], None] | None = None, deadline: float | None = None) -> None:
         self._root_check = root_check
         if root_check is not None:
             root_check()
@@ -219,6 +223,8 @@ class LocalGit:
         except RuntimeError as error:
             raise InventoryError("Cannot resolve the selected local repository.") from error
         self.deadline = monotonic() + COMPARISON_SECONDS
+        if deadline is not None:
+            self.deadline = min(self.deadline, deadline)
         self.metadata_root: Path | None = None
         self._check_root(identify_root=identify_root)
 
@@ -380,7 +386,7 @@ class LocalGit:
         if self._root_check is not None:
             self._root_check()
         if monotonic() >= deadline:
-            raise InventoryError("Local Git comparison deadline exceeded.")
+            raise GitTimeout("Local Git comparison deadline exceeded.")
         return result
 
     def blob(self, oid: str, limit: int) -> bytes:
@@ -388,17 +394,17 @@ class LocalGit:
             raise InventoryError("Expected a complete blob ID.")
         return self._read(("cat-file", "blob", oid), limit)
 
-    def blobs(self, oids: tuple[str, ...], limit: int) -> dict[str, bytes | None]:
+    def blobs(self, oids: tuple[str, ...], limit: int, *, require_present: bool = False) -> dict[str, bytes | None]:
         """Read only identified, size-checked blobs under the existing comparison deadline."""
         def batch_read(args: tuple[str, ...], cap: int, queries: bytes) -> bytes:
             return self._read(("cat-file", *args), cap, input_data=queries)
 
-        return read_blob_batch(oids, limit, batch_read)
+        return read_blob_batch(oids, limit, batch_read, require_present=require_present)
 
     def _read_deadline(self) -> float:
         now = monotonic()
         if now >= self.deadline:
-            raise InventoryError("Local Git comparison deadline exceeded.")
+            raise GitTimeout("Local Git comparison deadline exceeded.")
         if self._root_check is not None:
             self._root_check()
         return min(self.deadline, now + _TIMEOUT_SECONDS)
