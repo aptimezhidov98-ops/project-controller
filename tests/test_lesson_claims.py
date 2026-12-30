@@ -333,6 +333,24 @@ class LessonClaimTests(unittest.TestCase):
         marker.rmdir()
         self.status("owner_recorded_review_claim")
 
+    def test_fixture_failure_diagnostics_preserve_possible_publication_and_errno(self):
+        original = lessons._confirm_header
+        def fail_after_publication(*args):
+            if self.review_file.exists():
+                raise PermissionError(13, "PRIVATE_RECEIPT_DETAIL")
+            return original(*args)
+        with (patch.object(lessons, "_confirm_header", fail_after_publication),
+              self.assertRaises(AssertionError) as failure):
+            self.f.call("review", *self.review_args())
+        message = str(failure.exception)
+        self.assertIn('"status":"publication_unconfirmed"', message)
+        self.assertIn('"phase": "publication_outcome_unconfirmed"', message)
+        self.assertIn('"type": "PermissionError"', message)
+        self.assertIn('"errno": 13', message)
+        self.assertNotIn("PRIVATE_RECEIPT_DETAIL", message)
+        self.assertNotIn(str(self.f.root), message)
+        self.assertTrue(self.review_file.exists())
+
     def test_posix_state_replacement_during_last_absence_cannot_confirm_status_or_publication(self):
         if os.name == "nt":
             return
@@ -347,7 +365,7 @@ class LessonClaimTests(unittest.TestCase):
         try:
             with patch.object(lessons.os, "lstat", side_effect=swapped_after_publish):
                 report = f.call("review", *self.review_args(), code=4)
-            self.assertEqual(report["status"], "publication_unconfirmed")
+            self.assertEqual(report["status"], "publication_unconfirmed", f.last_diagnostics)
             self.assertTrue((parked / self.review_file.name).exists())
             self.assertEqual(list(f.state.iterdir()), [])
             self.status("unconfirmed", code=4)

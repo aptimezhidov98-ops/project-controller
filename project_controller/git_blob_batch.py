@@ -39,6 +39,15 @@ def _header(stream: BytesIO, oid: str) -> tuple[bytes, int] | None:
     return parts[1], int(parts[2])
 
 
+def pinned_blob_size(raw: bytes, oid: str) -> int | None:
+    """Strictly identify one object without reading its contents."""
+    stream = BytesIO(raw)
+    item = _header(stream, oid)
+    if stream.read(1) or (item is not None and item[0] != b"blob"):
+        raise ValueError("Invalid single-blob preflight.")
+    return None if item is None else item[1]
+
+
 def _metadata(raw: bytes, oids: tuple[str, ...], limit: int, *, require_present: bool) -> dict[str, int]:
     stream = BytesIO(raw)
     sizes: dict[str, int] = {}

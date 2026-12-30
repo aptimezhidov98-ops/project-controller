@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from .context_imports import _module
 from .dependency_metadata import (
     COMPACT_PROFILE,
+    LARGE_ISSUES,
     DependencyLimit,
     DependencyProfile,
     Record,
@@ -44,12 +45,12 @@ def _node(file: Record, name: str, location: list[int] | None, *, profile: Depen
 def _node_shape(row: Record, profile: DependencyProfile) -> bool:
     return (isinstance(row, dict) and set(row) == _NODE_KEYS and safe_path(row["path"])
             and row["path"].endswith(".py") and exact_oid(row["blob"])
-            and ((row["name"] == "<module>" and row["span"] is None) or (safe_name(row["name"]) and span(row["span"])))
+            and ((row["name"] == "<module>" and row["span"] is None) or (safe_name(row["name"]) and span(row["span"], profile)))
             and row == _node(row, row["name"], row["span"], profile=profile))
 
 
 def _valid_edge(row: Record, profile: DependencyProfile, *, candidate: bool) -> bool:
-    if not (isinstance(row, dict) and set(row) == _EDGE_KEYS and span(row["span"]) and _node_shape(row["source"], profile) and _node_shape(row["target"], profile)):
+    if not (isinstance(row, dict) and set(row) == _EDGE_KEYS and span(row["span"], profile) and _node_shape(row["source"], profile) and _node_shape(row["target"], profile)):
         return False
     source, target = row["source"], row["target"]
     if candidate:
@@ -227,7 +228,7 @@ def project_view(graph: Graph, previous: Graph | None, selected: set[str], affec
     # no unresolved lexical edges. Unknown regions remain separate candidates.
     broad_unknown = {"unsupported_entry", "read_unavailable_or_size_limit", "unparseable_source", "unsupported_source",
                      "source_too_complex", "dynamic_import_unresolved", "wildcard_import_unresolved", "relative_import_unresolved",
-                     "module_ambiguous", "redacted_or_unsupported_label", "fact_limit", "ambiguous_function_name", "function_limit"}
+                     "module_ambiguous", "redacted_or_unsupported_label", "fact_limit", "ambiguous_function_name", "function_limit"} | LARGE_ISSUES
     candidates_outside = {path for path, reasons in graph.issues.items() if reasons & broad_unknown}
     worklist = {path: set(graph.issues.get(path, set())) for path in selected | candidates_outside}
     outside = [{"path": path, "reasons": sorted(reasons)} for path, reasons in sorted(graph.issues.items()) if path not in worklist]
@@ -240,19 +241,20 @@ def project_view(graph: Graph, previous: Graph | None, selected: set[str], affec
             "outside_scope_unexamined": outside}
 
 
-def _within(value: object, node: Record) -> bool:
+def _within(value: object, node: Record, profile: DependencyProfile) -> bool:
     position = node["span"]
-    return (isinstance(value, list) and span(value) and position is not None
+    return (isinstance(value, list) and span(value, profile) and position is not None
             and position[0] <= value[0] <= value[1] <= position[1])
 
 
-def semantic_record(row: object, graph: Graph, *, response_pin: str, commit: str, tree: str) -> Record:
+def semantic_record(row: object, graph: Graph, *, response_pin: str, commit: str, tree: str,
+                    profile: DependencyProfile = COMPACT_PROFILE) -> Record:
     if not isinstance(row, dict) or set(row) != {"source", "target", "evidence", "source_span", "target_span"}:
         raise ValueError("Invalid semantic evidence shape.")
     if not isinstance(row["source"], str) or not isinstance(row["target"], str) or row["evidence"] not in ("manual_source_review", "mock_semantic_review"):
         raise ValueError("Invalid semantic evidence labels.")
     source, target = graph.nodes.get(row["source"]), graph.nodes.get(row["target"])
-    if source is None or target is None or not _within(row["source_span"], source) or not _within(row["target_span"], target):
+    if source is None or target is None or not _within(row["source_span"], source, profile) or not _within(row["target_span"], target, profile):
         raise ValueError("Semantic endpoints not confirmed.")
     if any("module_ambiguous" in graph.issues.get(node["path"], set()) for node in (source, target)):
         raise ValueError("Semantic endpoints not unique.")

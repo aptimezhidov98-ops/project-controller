@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import test_lesson_claims as claims
 import test_lessons as fixtures
+from lesson_diagnostics_fixture import lesson_cli
 from test_plan_local import run_cli
 
 from project_controller import lesson_selector, lessons
@@ -65,8 +66,8 @@ class LessonSuggestTests(unittest.TestCase):
 
     def report(self, *, code=0, flags=None, **options):
         command = flags if flags is not None else self.flags(**options)
-        rc, out, err = run_cli(*command)
-        self.assertEqual((rc, err), (code, ""), out)
+        rc, out, err, diagnostics = lesson_cli(*command)
+        self.assertEqual((rc, err), (code, ""), out + diagnostics)
         self.assertLessEqual(len(out.replace("\n", "\r\n").encode("utf-8")), 4096)
         data = json.loads(out)
         self.assertEqual((data["kind"], data["operation"], data["evidence"], data["authority"], data["acceptance"],

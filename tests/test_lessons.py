@@ -14,9 +14,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_diff_coverage as inventory
+from lesson_diagnostics_fixture import lesson_cli
 from test_plan_local import run_cli
 
-from project_controller import lesson_git_scope, project_plan_save
+from project_controller import git_change_inventory, lesson_git_scope, project_plan_save
 from project_controller.git_change_inventory import LocalGit
 
 _ISOLATED_SUBPROCESS = """
@@ -93,8 +94,8 @@ class LessonRegistryTests(unittest.TestCase):
         return subprocess.run(command, capture_output=True, timeout=20, check=False)
 
     def call(self, operation, *extra, code=0, **kwargs):
-        rc, out, err = run_cli(*self.flags(operation, *extra, **kwargs))
-        self.assertEqual((rc, err), (code, ""), out)
+        rc, out, err, self.last_diagnostics = lesson_cli(*self.flags(operation, *extra, **kwargs))
+        self.assertEqual((rc, err), (code, ""), out + self.last_diagnostics)
         result = json.loads(out)
         self.assertEqual((result["kind"], result["operation"], result["evidence"], result["authority"]),
                          ("lesson_registry_v1", operation, "unverified", "not_evaluated"))
@@ -110,6 +111,41 @@ class LessonRegistryTests(unittest.TestCase):
         payload = data if data is not None else canonical(self.card if value is None else value)
         path.write_bytes(payload)
         return ("--file", str(path), "--sha256", pin or sha(payload), "--confirm-sanitized")
+
+    def test_fixture_failure_diagnostics_distinguish_identical_public_statuses(self):
+        for error, expected in ((git_change_inventory.GitTimeout("PRIVATE_GIT_DETAIL"), "GitTimeout"),
+                                (PermissionError(13, "PRIVATE_FILESYSTEM_DETAIL"), "PermissionError")):
+            with self.subTest(error=expected):
+                with (patch.object(git_change_inventory, "_run_git", side_effect=error),
+                      self.assertRaises(AssertionError) as failure):
+                    self.call("init")
+                message = str(failure.exception)
+                self.assertIn('"status":"unconfirmed"', message)
+                self.assertIn('"type": "' + expected + '"', message)
+                self.assertIn('"phase": "binding"', message)
+                self.assertNotIn("PRIVATE_", message)
+                self.assertNotIn(str(self.root), message)
+                self.assertFalse(self.header.exists())
+        self.assertEqual(self.call("init")["status"], "initialized")
+
+    def test_fixture_failure_diagnostics_capture_actual_git_nonzero_exit(self):
+        original = git_change_inventory._run_git
+        def unreadable_object(executable, root, args, limit, deadline, **kwargs):
+            return original(executable, root, ("cat-file", "blob", "0"*40), limit, deadline, **kwargs)
+        with (patch.object(git_change_inventory, "_run_git", unreadable_object),
+              self.assertRaises(AssertionError) as failure):
+            self.call("init")
+        message = str(failure.exception)
+        self.assertIn('"status":"unconfirmed"', message)
+        observations = json.loads(self.last_diagnostics)
+        git_errors = [error for item in observations for error in item["exceptions"]
+                      if error.get("process_returncode_after_cleanup") is not None]
+        self.assertTrue(git_errors)
+        self.assertTrue(all(error["process_returncode_after_cleanup"] != 0
+                            and isinstance(error["deadline_remaining_ms_at_catch"], int) for error in git_errors))
+        self.assertNotIn(str(self.repo.root), self.last_diagnostics)
+        self.assertNotIn("cat-file", self.last_diagnostics)
+        self.assertFalse(self.header.exists())
 
     def test_real_command_without_fixture_isolation_refuses_actual_ancestor_marker(self):
         marker = self.root / ".git"
