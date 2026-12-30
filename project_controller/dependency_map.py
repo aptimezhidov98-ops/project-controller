@@ -124,7 +124,7 @@ def _snapshot_metadata(observed: BoundPlanBytes, binding: _Binding, repository: 
             or value["analyzer"] != profile.analyzer or not exact_oid(value["commit"]) or not exact_oid(value["tree"])):
         raise ValueError("Prior snapshot binding or schema unconfirmed.")
     files, suggestions = value["files"], value["suggestions"]
-    if (not isinstance(files, list) or len(files) > 512 or not all(valid_file(file) for file in files)
+    if (not isinstance(files, list) or len(files) > 512 or not all(valid_file(file, profile=profile) for file in files)
             or len({file["path"] for file in files}) != len(files) or not _counts(value["counts"], len(files))
             or not isinstance(suggestions, list) or len(suggestions) > _MAX_SUGGESTIONS or not all(_suggestion_shape(row) for row in suggestions)
             or canonical(value) != observed.data or repository.tree(value["commit"]) != value["tree"]):
@@ -225,7 +225,7 @@ def _scan(repository: LocalGit, tree: str, prior: Record | None, *,
             metrics["parse_attempts"] += row["status"] in ("parsed", "unparsed")
         module = _module(entry.path)
         row["unique_module"] = bool(module and safe_module(module) and modules[module] == 1)
-        if not valid_file(row):
+        if not valid_file(row, profile=profile):
             raise ValueError("Unsupported derived metadata.")
         metadata_bytes += len(canonical(row))
         if metadata_bytes > _MAX_BYTES:
