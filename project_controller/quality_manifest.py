@@ -6,18 +6,14 @@ from typing import TypedDict, TypeGuard
 from .git_change_inventory import exact_oid
 from .json_input import decode_local_json
 from .local_file import EvidenceReader, read_local_bytes
+from .quality_modes import CHANGE_SET_MODE as CHANGE_SET_MODE
+from .quality_modes import COMPILED_CHANGE_SET_MODE as COMPILED_CHANGE_SET_MODE
+from .quality_modes import is_change_set_mode as is_change_set_mode
 from .quality_report import is_source_label
 from .source_paths import permitted_source_path
 from .task_plan import MAX_BYTES, MAX_DEPTH, MAX_TASKS, is_task_id
 
-CHANGE_SET_MODE = "python_regular_change_set_v1"
-COMPILED_CHANGE_SET_MODE = "python_regular_compiled_change_set_v1"
 MAX_SET_FILES = 8
-
-
-def is_change_set_mode(value: object) -> bool:
-    """Recognize task profiles; both use the same regular v2 manifest transport."""
-    return value in (CHANGE_SET_MODE, COMPILED_CHANGE_SET_MODE)
 
 
 class CheckFiles(TypedDict):
