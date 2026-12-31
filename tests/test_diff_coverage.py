@@ -12,6 +12,8 @@ from pathlib import Path
 import test_gate_local as gate_fixture
 from test_quality_python import FILE, TASK, raw, sha
 
+from project_controller.git_change_inventory import ChangedPath
+
 ROOT = Path(__file__).resolve().parents[1]
 GIT = shutil.which("git")
 
@@ -27,6 +29,27 @@ def new_diff_repository(owner):
     owner.addCleanup(repo.doCleanups)
     repo.setUp()
     return repo
+
+
+class ChangedPathTests(unittest.TestCase):
+    def test_regular_modification_is_independent_of_python_review(self):
+        for path, status, old, new, regular, review in (
+            ("x.py", "modified", "100644", "100644", True, True),
+            ("my-app.py", "modified", "100755", "100755", True, True),
+            ("x.ts", "modified", "100644", "100644", True, False),
+            ("x.PY", "modified", "100755", "100755", True, False),
+            ("x.py", "modified", "100644", "100755", False, False),
+            ("x.py", "modified", "120000", "120000", False, False),
+            ("x.py", "modified", "160000", "160000", False, False),
+            ("x.py", "added", "000000", "100644", False, False),
+            ("x.py", "deleted", "100644", "000000", False, False),
+            ("x.py", "type_changed", "100644", "120000", False, False),
+        ):
+            with self.subTest(path=path, status=status, old=old, new=new):
+                result = "a" if (old, new) == ("100644", "100755") else "b"
+                change = ChangedPath(path, status, old, new, "a" * 40, result * 40)
+                self.assertEqual(change.is_regular_modification, regular)
+                self.assertEqual(change.supports_file_review, review)
 
 
 class LazyDiffRepository:
@@ -98,6 +121,20 @@ class DiffCoverageTests(unittest.TestCase):
         ])
         self.assertTrue(all(row["coverage"] == "unverified" for row in report["changes"]))
         self.assertEqual(self.report(base, base)["changes"], [])
+
+    def test_mixed_regular_changes_keep_distinct_evidence_requirements(self):
+        paths = ("app.py", "app.ts", "config.json")
+        for path in paths:
+            self.put(path, b"1")
+        base = self.commit()
+        for path in paths:
+            self.put(path, b"2")
+        rows = self.report(base, self.commit())["changes"]
+        self.assertEqual([(r["path"], r["coverage"], r["reason"]) for r in rows], [
+            ("app.py", "unverified", "missing_file_evidence"),
+            ("app.ts", "unverified", "change_outside_single_file_gate"),
+            ("config.json", "unverified", "change_outside_single_file_gate"),
+        ])
 
     def test_non_commit_or_abbreviated_pins_do_not_produce_an_inventory(self):
         self.put("file.txt", b"example")
