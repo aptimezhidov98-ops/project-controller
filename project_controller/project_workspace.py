@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
 from .dependency_links import OPERATION, DependencyLinksRequest, run_operation
+from .project_map_panel import ProjectMapPanel
 from .project_plan_view import PlanObservation
 from .project_resources import ProjectResourcePanel
 from .project_task_panel import ProjectTaskPanel
@@ -482,6 +483,7 @@ class ProjectWorkspace:
         self.chat_links_label = ttk.Label(self.chat_action_card, textvariable=self.chat_links_status,
                                           style="ProjectCard.TLabel", justify="left", wraplength=420)
         self.chat_links_label.grid(row=4, sticky="ew")
+        self.map_panel = ProjectMapPanel(tk, ttk, self.chat_action_card, self)
 
     def _pick_dependency_links(self, project: Project) -> DependencyLinksRequest | None:
         from tkinter import filedialog, simpledialog
@@ -683,6 +685,7 @@ class ProjectWorkspace:
         title.configure(wraplength=max(1, width))
         self.chat_result_label.configure(wraplength=max(1, width - 32))
         self.chat_links_label.configure(wraplength=max(1, width - 32))
+        self.map_panel.wrap(width)
         self.notice.configure(wraplength=max(1, width))
         if width < self.save_button.winfo_reqwidth() + self.copy_button.winfo_reqwidth() + 16:
             self.copy_button.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
@@ -800,6 +803,9 @@ class ProjectWorkspace:
         _replace(self.composer, "", readonly=False)
 
     def _guard(self, action: Callable[[], None]) -> None:
+        if self.map_panel.active:
+            self.map_panel.defer_stop(partial(self._guard, action))
+            return
         if self._busy or self.tasks.editor is not None:
             return
         if not self._body() and self.pending is None:
@@ -813,6 +819,9 @@ class ProjectWorkspace:
             action()
 
     def request_close(self, close: Callable[[], None]) -> bool:
+        if self.map_panel.active:
+            self.map_panel.defer_stop(partial(self._close_after_map, close), close=True)
+            return False
         if self._busy:
             self.status.set("Дождитесь окончания локальной операции перед закрытием.")
             return False
@@ -823,6 +832,10 @@ class ProjectWorkspace:
             return True
         self._guard(close)
         return False
+
+    def _close_after_map(self, close: Callable[[], None]) -> None:
+        if self.request_close(close):
+            close()
 
     def add_folder(self) -> None:
         if self.store is None or self._busy or self.tasks.editor is not None:
@@ -930,6 +943,9 @@ class ProjectWorkspace:
                 tree.insert(parent, "end", iid=row, text=conversation.title)
 
     def open_index(self) -> None:
+        if self.map_panel.active:
+            self.map_panel.defer_stop(partial(self._guard, self.open_index))
+            return
         self._index = True
         self._render()
 
@@ -1176,4 +1192,5 @@ class ProjectWorkspace:
         self.tasks.refresh(worker_ready and self.available)
         self.resources.refresh(ready and self.available)
         self._refresh_chat_plan()
+        self.map_panel.refresh(ready)
         self._update_dashboard()

@@ -1763,7 +1763,7 @@ is unchanged by this coordinator. Consume the iterator on a worker; on pause
 or cancellation set the Event and consume its terminal update (or close the
 iterator before abandoning it). Inventory now also checks cancellation per
 Git listing record, page and before publication. An already active bounded
-operation may finish. No Tk integration is claimed by this worker API.
+operation may finish. The worker itself has no Tk calls; the chat integration below consumes it.
 
 A small `dependency-session-v1-<profile>.json` receipt, bound to project ID,
 physical directory identities and exact analyzer, retains the independently
@@ -1803,8 +1803,45 @@ parsed files and parsed files with issues, nonparsed statuses, total and skip
 reasons; `parsed` does not mean all links were established. While a new input
 is being listed there is no invented progress percentage or old cursor.
 Test the worker with `python -B -m unittest discover -s tests -p
-"test_dependency_session.py"`. UI controls, bounded Tk progress delivery and
-native Windows manual acceptance remain separate work.
+"test_dependency_session.py"`.
+
+#### Карта в обычном локальном чате
+
+Откройте зарегистрированный Git-проект, раздел «Чат · локальные черновики»,
+карточку «Карта зависимостей Git». Выберите режим compact (обычный), broad
+(расширенный) или large (большие файлы; действуют прежние пределы изоляции).
+Режим и точная версия анализатора показаны до запуска. «Построить карту»
+анализирует только подтверждённый коммит HEAD; несохранённый текст и история
+чата не меняются. «Пауза» и «Отменить» останавливают работу кооперативно,
+не отбрасывая подтверждённую контрольную точку. «Продолжить» использует
+только сохранённую работу для того же HEAD или проверяет возможное
+незавершённое сохранение. «Состояние карты» отдельно перепроверяет
+сохранённую карту и показывает причины неполноты и ограниченный список
+примеров файлов с замечаниями. Одна занятая операция блокирует другие;
+переход и закрытие ждут реального завершения потока. Никаких ответов модели
+или внешних вызовов здесь нет.
+
+Состояние хранится в отдельной приватной подпапке существующего локального
+хранилища: проект, профиль, хеш точной версии анализатора (24 символа),
+подтверждаются физическая привязка и точные данные самого receipt. Новая
+версия не принимает прежний receipt и не удаляет старые артефакты;
+пользователь явно строит свою новую карту. Между профилями и версиями нет
+автоматической миграции. Запуск использует прежний пошаговый режим
+128 файлов/25 секунд и явный лимит записи графа 128 МиБ; при меньшем
+свободном месте действует уже существующая проверка диска. Пределы
+глобальной проверки допуска не изменились.
+
+«Связи из карты…» просит только относительный путь и точное имя функции.
+Автоматически читается проверенная сохранённая карта того же
+проекта/режима/версии. Её актуальность подтверждается по точному указателю
+и HEAD при чтении; прежняя карта явно историческая. Связи и ссылки из
+тестовых файлов имеют наблюдаемые координаты, но не являются результатом
+запуска тестов. Подробности ограничены 24 прямыми связями, 12 ссылками
+из тестов и 8 неподтверждёнными кандидатами; число записей считается по
+всем проверенным страницам. Отсутствие связи в карте не доказывает её
+отсутствие в коде. Старый ручной выбор «Связи функции…» сохранён.
+Проверка: `python -B -m unittest discover -s tests -p "test_workspace_map.py"`.
+Ручная проверка внешнего вида Windows по-прежнему отложена.
 
 Pass `step_seconds` explicitly to graph building, opening, observation or
 publication for bounded work between verified progress points. The final
