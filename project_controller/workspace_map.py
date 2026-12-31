@@ -1,0 +1,299 @@
+"""Bounded local map observations for the ordinary project workspace."""
+
+import os
+from collections import Counter
+from collections.abc import Generator, Iterator
+from concurrent.futures import CancelledError
+from dataclasses import dataclass, replace
+from pathlib import Path
+from threading import Event
+
+from . import dependency_publication as pub
+from .dependency_map import _bind
+from .dependency_metadata import PROFILES, Record, safe_name, safe_path, sha
+from .dependency_receipt import ReceiptStore
+from .dependency_run import AnalysisPolicy
+from .dependency_session import MapUpdate, managed_map, open_saved_graph
+from .dependency_snapshot import GraphPin
+from .git_change_inventory import LocalGit
+from .lessons import _private_access
+from .project_plan_save import _at
+from .project_plan_view import require_project_available
+from .source_paths import is_test_path
+from .workspace_store import Project, bind_local_directory
+
+POLICY = AnalysisPolicy(128, 25, (0.25, 1.0))
+GRAPH_BUDGET = 128 * 1024 * 1024
+_LINK_LIMIT = 24
+_TEST_LIMIT = 12
+_CANDIDATE_LIMIT = 8
+_ISSUE_LIMIT = 12
+
+
+@dataclass(frozen=True)
+class MapScope:
+    project: Project
+    workspace: Path
+    profile: str
+
+
+def state_directory(scope: MapScope, *, create: bool) -> str | None:
+    """Use only the existing private workspace, never the source/worktree."""
+    project = scope.project
+    require_project_available(project)
+    if scope.profile not in PROFILES:
+        raise ValueError("Invalid map profile.")
+    binding, _, git_scope = _bind(project.path, str(scope.workspace))
+    if (binding.repository.path, binding.repository.device, binding.repository.inode) != (
+            project.path, project.device, project.inode):
+        raise ValueError("Map project identity changed.")
+    # A new analyzer must never adopt the former receipt or silently reinterpret
+    # its facts. Each exact mode/version has a separate deterministic location.
+    analyzer = sha(PROFILES[scope.profile].analyzer.encode("utf-8"))[:24]
+    name = f"dependency-map-v2-{project.id}-{scope.profile}-{analyzer}"
+    path = Path(binding.state.path) / name
+    with _private_access(binding.state) as parent:
+        git_scope.confirm()
+        location = _at(binding.state, name, parent)
+        if create:
+            try:
+                os.mkdir(location, mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+        try:
+            info = os.lstat(location, dir_fd=parent)
+        except FileNotFoundError:
+            binding.confirm()
+            git_scope.confirm()
+            return None
+        child = bind_local_directory(str(path))
+        if (child.device, child.inode) != (str(info.st_dev), str(info.st_ino)) or child.device != binding.state.device:
+            raise ValueError("Map folder identity changed.")
+        with _private_access(child):
+            binding.confirm()
+            git_scope.confirm()
+    return child.path
+
+
+def run_map(scope: MapScope, *, policy: AnalysisPolicy, byte_budget: int, cancel: Event,
+            resume: bool) -> Generator[MapUpdate, None, None]:
+    if cancel.is_set():
+        raise CancelledError
+    state = state_directory(scope, create=not resume)
+    if state is None:
+        yield MapUpdate("stopped", scope.profile, PROFILES[scope.profile].analyzer, "no_resume")
+        return
+    yield from managed_map(scope.project, state, profile=scope.profile, policy=policy, byte_budget=byte_budget,
+                           cancel=cancel, resume=resume)
+
+
+@dataclass(frozen=True)
+class GraphSummary:
+    pin: GraphPin
+    current: bool
+    freshness_reason: str
+    counts: tuple[tuple[str, int], ...]
+    file_statuses: tuple[tuple[str, int], ...]
+    reasons: tuple[tuple[str, int], ...]
+    parsed_with_issues: int
+    issue_examples: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+@dataclass(frozen=True)
+class MapInspection:
+    checkpoint: int | None = None
+    checkpoint_complete: bool = False
+    work_commit: str | None = None
+    current_head: str | None = None
+    pending: bool = False
+    graph: GraphSummary | None = None
+
+
+@dataclass(frozen=True)
+class LinkRow:
+    kind: str
+    source_path: str
+    source_name: str
+    source_span: tuple[int, int]
+    target_path: str
+    target_name: str
+    target_span: tuple[int, int] | None
+    test: bool
+
+    @classmethod
+    def from_edge(cls, row: Record) -> "LinkRow":
+        source, target = row["source"], row["target"]
+        location = target["span"]
+        return cls(row["kind"], source["path"], source["name"], (row["span"][0], row["span"][1]),
+                   target["path"], target["name"], (location[0], location[1]) if location else None,
+                   row["kind"] != "candidate_import" and is_test_path(source["path"]))
+
+
+@dataclass(frozen=True)
+class LinkResult:
+    graph: GraphSummary | None
+    path: str
+    symbol: str
+    selection: str
+    definition: tuple[int, int] | None = None
+    file_issues: tuple[str, ...] = ()
+    direct: tuple[LinkRow, ...] = ()
+    tests: tuple[LinkRow, ...] = ()
+    candidates: tuple[LinkRow, ...] = ()
+    direct_total: int = 0
+    test_total: int = 0
+    candidate_total: int = 0
+
+
+class _Read:
+    """Stream one verified page at a time; keep only an explicitly bounded sample."""
+
+    def __init__(self, scope: MapScope, state: str, cancel: Event) -> None:
+        self.scope, self.cancel = scope, cancel
+        self.paths = scope.project.path, state
+        self.store = ReceiptStore(scope.project, state, scope.profile)
+        self.receipt = self.store.load()
+        proofs: list[pub.SelectionProof] = []
+        self.graph = open_saved_graph(scope.project, state, profile=scope.profile, cancel=cancel, retain_proof=proofs.append)
+        self.proof = proofs[0] if proofs else None
+        self.statuses: Counter[str] = Counter()
+        self.reasons: Counter[str] = Counter()
+        self.parsed_with_issues = 0
+        self.issue_examples: list[tuple[str, tuple[str, ...]]] = []
+
+    def file(self, row: Record) -> None:
+        self.statuses[row["status"]] += 1
+        self.reasons.update(row["issues"])
+        if row["issues"] and len(self.issue_examples) < _ISSUE_LIMIT:
+            self.issue_examples.append((row["path"], tuple(row["issues"])))
+        if row["status"] == "parsed" and row["issues"]:
+            self.parsed_with_issues += 1
+
+    def rows(self) -> Iterator[Record]:
+        if self.graph is not None:
+            self.graph._inventory.resume()
+            for page, _ in self.graph.pages(cancel=self.cancel):
+                for row in page:
+                    if self.cancel.is_set():
+                        raise CancelledError
+                    if "file" in row:
+                        self.file(row["file"])
+                    yield row
+
+    def head(self) -> str | None:
+        try:
+            return LocalGit(self.paths[0], root_check=self.store.binding.confirm).head_commit()
+        except (ValueError, OSError):
+            return None
+
+    def summary(self) -> GraphSummary | None:
+        graph = self.graph
+        if graph is None:
+            self.store.confirm()
+            return None
+        # A graph chosen from the retained receipt is not automatically current.
+        expected = self.receipt.last_good.publication if self.receipt.last_good and not self.receipt.accepting else None
+        current, reason = False, "retained_predecessor"
+        if expected is not None and self.proof is not None and self.proof.publication == expected:
+            try:
+                self.proof.confirm(require_current=True, cancel=self.cancel)
+            except (ValueError, OSError) as error:
+                # A stale pointer/HEAD may still leave a verified historical
+                # graph. Changed graph or facts must not be shown as verified.
+                self.proof.confirm_retained(cancel=self.cancel)
+                reason = "head_changed" if isinstance(error, pub.GraphHeadChanged) else "selection_unconfirmed"
+            else:
+                current, reason = True, "current"
+        else:
+            graph._inventory.resume()
+            graph.confirm()
+        self.store.confirm()
+        if graph._inventory.filtered:
+            self.reasons["filtered_path"] = graph._inventory.filtered
+        return GraphSummary(graph.pin, current, reason, tuple(sorted(graph.counts.items())),
+                            tuple(sorted(self.statuses.items())), tuple(sorted(self.reasons.items())),
+                            self.parsed_with_issues, tuple(self.issue_examples))
+
+
+def inspect_map(scope: MapScope, cancel: Event) -> MapInspection:
+    state = state_directory(scope, create=False)
+    if state is None:
+        return MapInspection()
+    reader = _Read(scope, state, cancel)
+    for _ in reader.rows():
+        pass
+    graph = reader.summary()
+    receipt = reader.receipt
+    work = receipt.work
+    checkpoint = work.checkpoint if work else None
+    head = reader.head()
+    reader.store.confirm()
+    if graph is not None and graph.current and head != graph.pin.inventory.commit:
+        # The newer observation must not contradict the just-verified graph.
+        # Never upgrade historical evidence on the basis of HEAD alone.
+        graph = replace(graph, current=False, freshness_reason="head_changed" if head else "selection_unconfirmed")
+    return MapInspection(checkpoint.next_file if checkpoint else None, checkpoint.complete if checkpoint else False,
+                         work.inventory.commit if work else None, head, bool(receipt.pending or receipt.accepting), graph)
+
+
+class _Links:
+    def __init__(self, path: str, symbol: str) -> None:
+        self.path, self.symbol = path, symbol
+        self.selection = "file_not_recorded"
+        self.definition: tuple[int, int] | None = None
+        self.issues: tuple[str, ...] = ()
+        self.direct: list[LinkRow] = []
+        self.tests: list[LinkRow] = []
+        self.candidates: list[LinkRow] = []
+        self.direct_total = self.test_total = self.candidate_total = 0
+
+    def file(self, file: Record) -> None:
+        if file["path"] != self.path:
+            return
+        self.issues = tuple(file["issues"])
+        self.selection = "symbol_not_recorded" if file["status"] == "parsed" else "file_unparsed"
+        if self.symbol == "<module>" and file["status"] == "parsed":
+            self.selection = "recorded"
+        for name, first, last, _ in file["functions"]:
+            if name == self.symbol:
+                self.selection, self.definition = "recorded", (first, last)
+
+    def edge(self, row: Record) -> None:
+        endpoints = row["source"], row["target"]
+        if row["kind"] == "candidate_import":
+            if any(endpoint["path"] == self.path for endpoint in endpoints):
+                self.candidate_total += 1
+                if len(self.candidates) < _CANDIDATE_LIMIT:
+                    self.candidates.append(LinkRow.from_edge(row))
+            return
+        if not any((endpoint["path"], endpoint["name"]) == (self.path, self.symbol) for endpoint in endpoints):
+            return
+        self.direct_total += 1
+        test = is_test_path(row["source"]["path"])
+        if len(self.direct) < _LINK_LIMIT:
+            self.direct.append(LinkRow.from_edge(row))
+        if test:
+            self.test_total += 1
+            if len(self.tests) < _TEST_LIMIT:
+                self.tests.append(LinkRow.from_edge(row))
+
+    def result(self, summary: GraphSummary | None) -> LinkResult:
+        return LinkResult(summary, self.path, self.symbol, self.selection, self.definition, self.issues,
+                          tuple(self.direct), tuple(self.tests), tuple(self.candidates), self.direct_total,
+                          self.test_total, self.candidate_total)
+
+
+def observe_links(scope: MapScope, path: str, symbol: str, cancel: Event) -> LinkResult:
+    if not safe_path(path) or not path.endswith(".py") or not (symbol == "<module>" or safe_name(symbol)):
+        raise ValueError("Choose a relative Python file and exact function name.")
+    state = state_directory(scope, create=False)
+    links = _Links(path, symbol)
+    if state is None:
+        return links.result(None)
+    reader = _Read(scope, state, cancel)
+    for row in reader.rows():
+        if "file" in row:
+            links.file(row["file"])
+        else:
+            links.edge(row)
+    return links.result(reader.summary())

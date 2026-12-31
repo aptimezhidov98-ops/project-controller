@@ -51,7 +51,8 @@ def _cancel(event: Event) -> None:
 
 
 def open_saved_graph(project: Project, state_dir: str, *, profile: str,
-                     cancel: Event | None = None, step_seconds: float = 25) -> OpenGraph | None:
+                     cancel: Event | None = None, step_seconds: float = 25,
+                     retain_proof: Callable[[pub.SelectionProof], None] | None = None) -> OpenGraph | None:
     """Open the independently retained last verified graph, possibly historical.
 
     Never infer freshness or a resume point from a pointer or discovered files.
@@ -66,17 +67,25 @@ def open_saved_graph(project: Project, state_dir: str, *, profile: str,
         receipt.last_good.publication.pin if receipt.last_good else None)
     if trusted is None:
         return None
+    proof = None
     try:
         # A final receipt move and a failed post-move proof are not
         # distinguishable from a successful marker using its bytes alone.
         # Reconfirm complete facts for the candidate, not just its graph.
-        reader = open_graph if receipt.accepting else pub.verify_retained_graph
-        graph = reader(project.path, state_dir, trusted, cancel=cancel, step_seconds=step_seconds)
+        if receipt.accepting:
+            graph = open_graph(project.path, state_dir, trusted, cancel=cancel, step_seconds=step_seconds)
+        else:
+            assert receipt.last_good is not None
+            proof = pub.verify_retained_selection(project.path, state_dir, receipt.last_good.publication,
+                                                  cancel=cancel, step_seconds=step_seconds)
+            graph = proof.graph
     except (ValueError, OSError, MemoryError):
         if receipt.accepting or receipt.previous_verified is None:
             raise
         graph = open_graph(project.path, state_dir, receipt.previous_verified, cancel=cancel, step_seconds=step_seconds)
     store.confirm()
+    if retain_proof is not None and proof is not None:
+        retain_proof(proof)
     return graph
 
 
