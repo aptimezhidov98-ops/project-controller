@@ -5,8 +5,11 @@ import sys
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 from .dependency_graph import _MAX_EDGES, _node, _valid_edge
+from .dependency_link_page import bounded_links, valid_continuation
+from .dependency_link_page import fits as _fits
 from .dependency_map import (
     _ERRORS,
     _MAX_BYTES,
@@ -23,6 +26,7 @@ from .dependency_metadata import (
     profile_for_analyzer,
     safe_name,
     safe_path,
+    sha,
 )
 from .git_change_inventory import MAX_CHANGES, LocalGit, exact_oid
 from .json_input import decode_local_json
@@ -32,9 +36,6 @@ from .task_plan import is_input_revision
 from .workspace_store import DirectoryBinding, Project
 
 OPERATION = "dependency-links-v1"
-_MAX_REPLY = 4096
-_MAX_ROWS = 12
-_CATEGORIES = ("lexical", "candidate_context", "suggested", "stale_context", "historical")
 _REPORT_KEYS = {"schema_version", "kind", "analyzer", "status", "authority", "evidence", "commit", "tree",
                 "base_commit", "graph_sha256", "metrics", "coverage", "changes", "unexamined_regions",
                 "source_observations", "suggestions", "relevant_paths", "affected_paths", "edges",
@@ -55,6 +56,7 @@ class DependencyLinksRequest:
     path: str
     symbol: str
     project: Project | None = None
+    continuation: str | None = None
 
 
 def _base(status: str, reason: str) -> Record:
@@ -69,7 +71,7 @@ def _py_path(value: object) -> bool:
 
 def _valid_request(value: object) -> bool:
     return (isinstance(value, DependencyLinksRequest) and exact_oid(value.tree) and is_input_revision(value.report_sha256)
-            and _py_path(value.path) and safe_name(value.symbol)
+            and _py_path(value.path) and safe_name(value.symbol) and valid_continuation(value.continuation)
             and all(isinstance(item, str) and item.isprintable() and len(item) <= 4096 and Path(item).is_absolute()
                     for item in (value.repository, value.state_dir, value.report_file))
             and (value.project is None or isinstance(value.project, Project) and value.project.path == value.repository))
@@ -290,28 +292,6 @@ def _suggestion_rows(report: Record, nodes: dict[str, Record], node: Record) -> 
     return result
 
 
-def _fits(value: Record) -> bool:
-    return len(canonical(value)) + 1 <= _MAX_REPLY  # reserve CRLF translation of the single newline
-
-
-def _bounded(result: Record, rows: list[Record]) -> Record:
-    totals = Counter(row["category"] for row in rows)
-    counts = {key: {"total": totals[key], "shown": 0} for key in _CATEGORIES}
-    result.update(counts=counts, links=[], omitted_rows=len(rows), connection_status="recorded_in_scope" if rows else "no_recorded_connections_in_scope")
-    for row in rows[:_MAX_ROWS]:
-        result["links"].append(row)
-        counts[row["category"]]["shown"] += 1
-        result["omitted_rows"] -= 1
-        if not _fits(result):
-            result["links"].pop()
-            counts[row["category"]]["shown"] -= 1
-            result["omitted_rows"] += 1
-            break
-    if result["omitted_rows"] and result["status"] == "observed":
-        result.update(status="incomplete", reason="bounded_output")
-    return result if _fits(result) else _base("recheck", "response_limit")
-
-
 def _freshness(repository: LocalGit, commit: str) -> str:
     try:
         return "head_commit_matches_worktree_not_checked" if repository.head_commit() == commit else "historical_commit"
@@ -319,7 +299,17 @@ def _freshness(repository: LocalGit, commit: str) -> str:
         return "head_unconfirmed"
 
 
-def _selection(report: Record, nodes: dict[str, Record], request: DependencyLinksRequest, freshness: str) -> Record:
+def _selected_page(result: Record, report: Record, rows: list[Record], request: DependencyLinksRequest,
+                   binding_digest: str) -> Record:
+    scope = sha(canonical([OPERATION, binding_digest, request.report_sha256, report["index_sha256"],
+                           report["graph_sha256"], report["tree"], report["commit"], report["analyzer"],
+                           request.path, request.symbol]))
+    page = bounded_links(result, rows, scope, request.continuation)
+    return page if page is not None else _base("recheck", "response_limit")
+
+
+def _selection(report: Record, nodes: dict[str, Record], request: DependencyLinksRequest, freshness: str,
+               binding_digest: str) -> Record:
     source = next((row for row in report["source_observations"] if row["path"] == request.path), None)
     result = {**_base("incomplete", "report_incomplete"), "analyzer": report["analyzer"], "commit": report["commit"], "tree": report["tree"],
               "report_sha256": request.report_sha256, "index_sha256": report["index_sha256"], "freshness": freshness,
@@ -343,14 +333,18 @@ def _selection(report: Record, nodes: dict[str, Record], request: DependencyLink
                 else:
                     result.update(status="observed", reason="pinned_report_observed")
             rows = _edge_rows(report, node) + _suggestion_rows(report, nodes, node)
-            return _bounded(result, rows)
+            return _selected_page(result, report, rows, request, binding_digest)
         incomplete = {"function_limit", "ambiguous_function_name", "ambiguous_function_binding",
                       "redacted_or_unsupported_label", "fact_limit", "source_too_complex"}
         result["reason"] = "definitions_incomplete" if incomplete.intersection(result["scope_reasons"]) else "symbol_not_observed"
+    if request.continuation is not None:
+        return _base("recheck", "continuation_unconfirmed")
     return result if _fits(result) else _base("recheck", "response_limit")
 
 
-def _observe(request: DependencyLinksRequest) -> Record:
+def _observe(request: DependencyLinksRequest, cancel: Event | None = None) -> Record:
+    if cancel is not None and cancel.is_set():
+        return _base("recheck", "cancelled")
     binding, git, scope = _bind(request.repository, request.state_dir)
     if request.project is not None and binding.repository != DirectoryBinding(request.project.path, request.project.device, request.project.inode):
         raise ValueError("Registered project identity changed.")
@@ -369,22 +363,24 @@ def _observe(request: DependencyLinksRequest) -> Record:
     index = _snapshot_metadata(companion, binding, git, profile=profile)
     nodes = _nodes(index, profile)
     _check_report(report, index, nodes, profile)
-    result = _selection(report, nodes, request, _freshness(git, report["commit"]))
+    result = _selection(report, nodes, request, _freshness(git, report["commit"]), binding.digest)
     scope.confirm()
     confirm_bound_file(binding.state, request.report_file, observed.stamp)
     confirm_bound_file(binding.state, index_path, companion.stamp)
     binding.confirm()
+    if cancel is not None and cancel.is_set():
+        return _base("recheck", "cancelled")
     return result
 
 
-def run_operation(operation: str, request: DependencyLinksRequest) -> Record:
+def run_operation(operation: str, request: DependencyLinksRequest, *, cancel: Event | None = None) -> Record:
     """Fixed typed entry point also used by a local manual caller or a test mock."""
     if operation != OPERATION:
         return _base("recheck", "unsupported_operation")
     if not _valid_request(request):
         return _base("recheck", "invalid_request")
     try:
-        return _observe(request)
+        return _observe(request, cancel)
     except (*_ERRORS, TypeError, KeyError, IndexError):
         return _base("recheck", "report_or_binding_unconfirmed")
 
@@ -394,11 +390,13 @@ def dependency_links_command(argv: list[str]) -> int:
     for flag in ("repository", "state-dir", "tree", "path", "symbol"):
         parser.add_argument("--" + flag, action="append", required=True)
     parser.add_argument("--report", action="append", nargs=2, required=True, metavar=("FILE", "SHA256"))
+    parser.add_argument("--continuation", action="append", default=[])
     args = parser.parse_args(argv)
-    if any(len(value) != 1 for value in vars(args).values()):
+    if any(len(value) != 1 for value in (args.repository, args.state_dir, args.tree, args.path, args.symbol, args.report)) or len(args.continuation) > 1:
         parser.error("Options must occur once.")
     file, pin = args.report[0]
-    request = DependencyLinksRequest(args.repository[0], args.state_dir[0], args.tree[0], file, pin, args.path[0], args.symbol[0])
+    request = DependencyLinksRequest(args.repository[0], args.state_dir[0], args.tree[0], file, pin, args.path[0], args.symbol[0],
+                                     continuation=args.continuation[0] if args.continuation else None)
     if not _valid_request(request):
         parser.error("Expected absolute local paths, exact pins, permitted Python path and exact qualified local symbol.")
     try:

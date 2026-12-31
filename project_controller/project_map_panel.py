@@ -154,9 +154,12 @@ def _format_row(row: maps.LinkRow) -> str:
     return f"{source} → {target} {row.target_name} ({row.kind})"
 
 
-def _sample(title: str, rows: tuple[maps.LinkRow, ...], total: int, limit: int) -> list[str]:
+def _sample(title: str, rows: tuple[maps.LinkRow, ...], total: int, limit: int, offset: int) -> list[str]:
     shown = rows[:limit]
-    return [f"{title}: {total}; показано {len(shown)}.", *(_format_row(row) for row in shown)]
+    text = f"{title}: {total}; показано {len(shown)}."
+    if offset or len(shown) < total:
+        text += f" Смещение {offset}; на странице {len(rows)}; после неё {total-offset-len(rows)}."
+    return [text, *(_format_row(row) for row in shown)]
 
 
 def _link_text(result: maps.LinkResult, *, detail: bool = False) -> str:
@@ -169,9 +172,9 @@ def _link_text(result: maps.LinkResult, *, detail: bool = False) -> str:
         lines.append(f"Строки определения: {result.definition[0]}–{result.definition[1]}.")
     if result.file_issues:
         lines.append("Причины неопределённости: " + ", ".join(map(_reason_text, result.file_issues)))
-    lines += _sample("Прямые статические связи", result.direct, result.direct_total, 24 if detail else 4)
-    lines += _sample("Ссылки из тестов (не результаты тестирования)", result.tests, result.test_total, 12 if detail else 3)
-    lines += _sample("Неподтверждённый контекст модуля", result.candidates, result.candidate_total, 8 if detail else 0)
+    lines += _sample("Прямые статические связи", result.direct, result.direct_total, 24 if detail else 4, result.offsets[0])
+    lines += _sample("Ссылки из тестов (не результаты тестирования)", result.tests, result.test_total, 12 if detail else 3, result.offsets[1])
+    lines += _sample("Неподтверждённый контекст модуля", result.candidates, result.candidate_total, 8 if detail else 0, result.offsets[2])
     lines.append(_NOTE)
     return "\n".join(lines)
 
@@ -278,7 +281,9 @@ class ProjectMapPanel:
         self._label(ttk, frame, self.link_status, 7)
         self.detail_button = ttk.Button(frame, text="Подробнее о связях", command=self.detail)
         self.detail_button.grid(row=8, sticky="w")
-        self._label(ttk, frame, self.detail_status, 9)
+        self.next_button = ttk.Button(frame, text="Следующие связи карты", command=self.next_links)
+        self.next_button.grid(row=9, sticky="w", pady=2)
+        self._label(ttk, frame, self.detail_status, 10)
         self.profile.trace_add("write", self._profile_changed)
 
     def _label(self, ttk, frame, variable, row: int) -> None:
@@ -328,6 +333,11 @@ class ProjectMapPanel:
         self.pause_button.configure(state="normal" if stopping else "disabled")
         self.cancel_button.configure(state="normal" if stopping else "disabled")
         self.detail_button.configure(state="normal" if ready and self.last_result is not None else "disabled")
+        if self.last_result is not None and self.last_result.continuation is not None and self.detail_status.get():
+            self.next_button.grid()
+            self.next_button.configure(state="normal" if ready else "disabled")
+        else:
+            self.next_button.grid_remove()
 
     def _profile_changed(self, *_args) -> None:
         self.refresh(not self.host._busy and self.host.tasks.editor is None)
@@ -399,6 +409,15 @@ class ProjectMapPanel:
     def detail(self) -> None:
         if self._ready() and self.last_result is not None:
             self.detail_status.set("" if self.detail_status.get() else _link_text(self.last_result, detail=True))
+            self.host._refresh()
+
+    def next_links(self) -> None:
+        if not self._ready() or self.scope is None or self.last_result is None or not self.detail_status.get():
+            return
+        cursor = self.last_result.continuation
+        if cursor is not None:
+            work = partial(maps.observe_links, self.scope, cursor.path, cursor.symbol, continuation=cursor)
+            self._launch(partial(_read, work), "Читаю следующую часть той же карты…")
 
     def _stop(self, intent: str) -> None:
         if self.job is not None and not self.job.cancel.is_set():
@@ -431,9 +450,14 @@ class ProjectMapPanel:
         elif isinstance(result, maps.MapInspection):
             self.status.set(_inspection_text(result))
         elif isinstance(result, maps.LinkResult):
+            if job.cancel.is_set():
+                self.status.set("Чтение отменено. Предыдущие сведения сохранены.")
+                return
             self.status.set(_graph_summary(result.graph) if result.graph else "Нет подтверждённой сохранённой карты.")
             self.last_result = result
             self.link_status.set(_link_text(result))
+            if self.detail_status.get():
+                self.detail_status.set(_link_text(result, detail=True))
         else:
             self.status.set("Операция не подтверждена. " + _reason_text(result.reason))
 
