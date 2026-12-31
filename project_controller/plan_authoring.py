@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from .ci_admission import ci_policy_digest
 from .github import GitHubError, is_literal_branch_ref, validate_repository
 from .project_plan_view import PlanObservation, PlanViewError, read_observed_plan
+from .quality_modes import is_change_set_mode as is_change_set_mode
 from .quality_modes import supports_criteria_review
 from .task_plan import (
     MANUAL_CRITERIA_REVIEW,

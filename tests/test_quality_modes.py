@@ -17,6 +17,11 @@ COMPILED = "python_regular_compiled_change_set_v1"
 
 
 class QualityModeTests(unittest.TestCase):
+    def test_plan_authoring_preserves_the_original_mode_predicate(self):
+        from project_controller.plan_authoring import is_change_set_mode
+
+        self.assertIs(is_change_set_mode, quality_manifest.is_change_set_mode)
+
     def test_criteria_plan_in_clean_process_without_manifest(self):
         items = [task("A"), task("B")]
         for item, mode in zip(items, (REGULAR, COMPILED)):
