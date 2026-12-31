@@ -140,6 +140,138 @@ class DependencyLinksTests(unittest.TestCase):
         self.assertEqual(value["counts"]["suggested"]["total"], 0)
         self.assertFalse(any(row["category"] == "lexical" and row["kind"] == "call" and row["direction"] == "outgoing" for row in value["links"]))
 
+    def _semantic_batch(self, report, name, rows):
+        response = {"schema_version": 1, "kind": "dependency_suggestions_v1", "analyzer": report["analyzer"],
+                    "commit": report["commit"], "tree": report["tree"], "suggestions": rows}
+        path = self.state / (name + ".json")
+        path.write_bytes(maps.canonical(response))
+        path.chmod(0o600)
+        return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_overlapping_semantic_batches_count_each_identical_claim_once_preserve_distinct_evidence(self):
+        from project_controller.dependency_links import run_operation
+
+        initial = self.report()
+        base = json.loads(initial[0].read_bytes())
+        functions = {row["name"]: row for row in base["functions"]}
+        first = {"source": functions["wrapper"]["id"], "target": functions["calculate"]["id"],
+                 "evidence": "manual_source_review", "source_span": [2, 3], "target_span": [1, 2]}
+        second = {"source": functions["other"]["id"], "target": functions["test_wrapper"]["id"],
+                  "evidence": "manual_source_review", "source_span": [1, 2], "target_span": [2, 3]}
+        a = self._semantic_batch(base, "batch-a", [first])
+        accepted = self.report(None, "--previous", *self.fixture.index(base), "--suggestions", *a)
+        accepted_value = json.loads(accepted[0].read_bytes())
+        representative = accepted_value["suggestions"][0]
+        self.assertEqual(representative["response_sha256"], a[1])
+        repeated = self.report(None, "--previous", *self.fixture.index(accepted_value), "--suggestions", *a)
+        repeated_value = json.loads(repeated[0].read_bytes())
+        self.assertEqual(repeated_value["suggestions"], [representative])
+        self.assertEqual(repeated_value["index_sha256"], accepted_value["index_sha256"])
+        b = self._semantic_batch(base, "batch-b", [first, second])
+        self.assertNotEqual(a[1], b[1])
+        overlap = self.report(None, "--previous", *self.fixture.index(repeated_value), "--suggestions", *b)
+        overlap_value = json.loads(overlap[0].read_bytes())
+        public = run_operation("dependency-links-v1", self.request(overlap))
+        other = run_operation("dependency-links-v1", self.request(overlap, path="pkg/unrelated.py", symbol="other"))
+        # Old implementation publishes both copies of first with separate whole-batch hashes.
+        self.assertEqual((len(overlap_value["suggestions"]), public["counts"]["suggested"]["total"],
+                          other["counts"]["suggested"]["total"]), (2, 1, 1))
+        self.assertIn(representative, overlap_value["suggestions"])
+        self.assertEqual([row["response_sha256"] for row in overlap_value["suggestions"] if row["source"] == second["source"]], [b[1]])
+        self.assertEqual(overlap_value["graph_sha256"], base["graph_sha256"])
+        self.assertEqual(overlap_value["edges"], base["edges"])
+
+        c = self._semantic_batch(base, "batch-c", [{**first, "evidence": "mock_semantic_review"}, {**first, "source_span": [3, 3]}])
+        distinct = self.report(None, "--previous", *self.fixture.index(overlap_value), "--suggestions", *c)
+        distinct_value = json.loads(distinct[0].read_bytes())
+        self.assertEqual(len(distinct_value["suggestions"]), 4)
+        self.assertEqual(run_operation("dependency-links-v1", self.request(distinct))["counts"]["suggested"]["total"], 3)
+        self.assertEqual(distinct_value["graph_sha256"], base["graph_sha256"])
+
+        self.repo.put("pkg/extra.py", b"def extra():\n    return 17\n")
+        revision = self.repo.commit()
+        current = self.report(revision, "--previous", *self.fixture.index(distinct_value), "--focus", "pkg/use.py")
+        current_value = json.loads(current[0].read_bytes())
+        fresh = self._semantic_batch(current_value, "batch-new-version", [first])
+        advanced = self.report(revision, "--previous", *self.fixture.index(current_value), "--suggestions", *fresh, "--focus", "pkg/use.py")
+        advanced_value = json.loads(advanced[0].read_bytes())
+        self.assertEqual(len(advanced_value["suggestions"]), 5)
+        self.assertEqual({row["commit"] for row in advanced_value["suggestions"]}, {base["commit"], revision})
+        self.assertEqual(run_operation("dependency-links-v1", self.request(advanced))["counts"]["suggested"]["total"], 4)
+        self.repo.put("pkg/core.py", b"def calculate():\n    return 8\n")
+        edited = self.report(self.repo.commit(), "--previous", *self.fixture.index(advanced_value), "--focus", "pkg/use.py")
+        stale = run_operation("dependency-links-v1", self.request(edited))
+        self.assertEqual(stale["counts"]["stale_context"]["total"], 4)
+        self.assertEqual(stale["counts"]["suggested"]["total"], 0)
+
+    def test_legacy_duplicate_suggestion_report_keeps_pins_and_counts_new_snapshot_normalizes(self):
+        from project_controller.dependency_links import run_operation
+
+        initial = self.report()
+        base = json.loads(initial[0].read_bytes())
+        functions = {row["name"]: row for row in base["functions"]}
+        first = {"source": functions["wrapper"]["id"], "target": functions["calculate"]["id"],
+                 "evidence": "manual_source_review", "source_span": [2, 3], "target_span": [1, 2]}
+        second = {"source": functions["other"]["id"], "target": functions["test_wrapper"]["id"],
+                  "evidence": "manual_source_review", "source_span": [1, 2], "target_span": [2, 3]}
+        a = self._semantic_batch(base, "legacy-a", [first])
+        b = self._semantic_batch(base, "legacy-b", [first, second])
+        accepted = self.report(None, "--previous", *self.fixture.index(base), "--suggestions", *a)
+        value = json.loads(accepted[0].read_bytes())
+        index_path, _ = self.fixture.index(value)
+        index = json.loads(index_path.read_bytes())
+        # Reproduce the old writer's exact canonical ordering and two real batch pins.
+        old = value["suggestions"][0]
+        equivalent = {**old, "response_sha256": b[1]}
+        stale = {**old, "status": "stale"}
+        old_rows = sorted([old, equivalent, stale], key=maps.canonical)
+        value["suggestions"] = index["suggestions"] = old_rows
+        legacy = self._repin(value, index=index)
+        old_index = self.fixture.index(value)
+        legacy_bytes = legacy[0].read_bytes(), old_index[0].read_bytes()
+        self.assertEqual(run_operation("dependency-links-v1", self.request(legacy))["counts"]["suggested"]["total"], 2)
+        normalized = self.report(None, "--previous", *old_index)
+        normalized_value = json.loads(normalized[0].read_bytes())
+        original_representative = next(row for row in old_rows if row["status"] == "suggested")
+        self.assertEqual(normalized_value["suggestions"], sorted([original_representative, stale], key=maps.canonical))
+        normalized_counts = run_operation("dependency-links-v1", self.request(normalized))["counts"]
+        self.assertEqual((normalized_counts["suggested"]["total"], normalized_counts["stale_context"]["total"]), (1, 1))
+        self.assertEqual((legacy[0].read_bytes(), old_index[0].read_bytes()), legacy_bytes)
+        self.assertEqual(run_operation("dependency-links-v1", self.request(legacy))["counts"]["suggested"]["total"], 2)
+        self.assertEqual(normalized_value["graph_sha256"], base["graph_sha256"])
+
+    def test_semantic_union_limit_counts_distinct_claims_and_never_partially_publishes(self):
+        from project_controller.dependency_links import run_operation
+
+        self.repo.put("pkg/wide.py", b"def wide():\n" + b"    pass\n" * 20)
+        revision = self.repo.commit()
+        first = self.report(revision)
+        base = json.loads(first[0].read_bytes())
+        functions = {row["name"]: row for row in base["functions"]}
+        rows = [{"source": functions["wide"]["id"], "target": functions["calculate"]["id"],
+                 "evidence": "manual_source_review", "source_span": [start, end], "target_span": [1, 2]}
+                for start in range(1, 21) for end in range(start, 21)]
+        a = self._semantic_batch(base, "limit-a", rows[:128])
+        pinned = self.report(revision, "--previous", *self.fixture.index(base), "--suggestions", *a)
+        pinned_value = json.loads(pinned[0].read_bytes())
+        self.assertEqual(len(pinned_value["suggestions"]), 128)
+        duplicate = self._semantic_batch(base, "limit-duplicate", rows[:1])
+        self.assertNotEqual(a[1], duplicate[1])
+        deduped = self.report(revision, "--previous", *self.fixture.index(pinned_value), "--suggestions", *duplicate)
+        deduped_value = json.loads(deduped[0].read_bytes())
+        self.assertEqual(deduped_value["index_sha256"], pinned_value["index_sha256"])
+        public = run_operation("dependency-links-v1", self.request(deduped, path="pkg/wide.py", symbol="wide"))
+        self.assertEqual(public["counts"]["suggested"]["total"], 128)
+        self.assertGreater(public["omitted_rows"], 0)
+
+        for batch, reason in ((rows[128:129], "resource_limit"), ([rows[0], rows[0]], "index_or_observation_unconfirmed")):
+            extra = self._semantic_batch(base, "limit-extra", batch)
+            before = {path.name: path.read_bytes() for path in self.state.iterdir()}
+            failed = self.fixture.call(revision, "--previous", *self.fixture.index(deduped_value), "--suggestions", *extra, code=4)
+            self.assertEqual(failed["reason"], reason)
+            self.assertIsNone(failed["index_sha256"])
+            self.assertEqual(before, {path.name: path.read_bytes() for path in self.state.iterdir()})
+
     def test_bounded_rows_exact_totals_and_true_zero_only_in_observed_scope(self):
         for index in range(24):
             self.repo.put(f"pkg/caller_{index:02}.py", b"from pkg.core import calculate\ndef work():\n    return calculate()\n")

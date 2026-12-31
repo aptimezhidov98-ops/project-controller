@@ -295,6 +295,17 @@ def _new_suggestions(value: _SuggestionInput | None, commit: str, tree: str, gra
     return result
 
 
+def _unique_suggestions(rows: list[Record]) -> list[Record]:
+    # The response digest identifies an entire batch, not a distinct claim.
+    # Prefer the first validated row in input order (carried rows precede new
+    # ones). Earlier immutable snapshots retain their original provenance.
+    claims: dict[bytes, Record] = {}
+    for row in rows:
+        identity = canonical({key: value for key, value in row.items() if key != "response_sha256"})
+        claims.setdefault(identity, row)
+    return sorted(claims.values(), key=canonical)
+
+
 def _coverage(files: list[Record], counts: Record, changes: list[Record], filtered_changes: int, diff_known: bool,
               graph: Graph, profile: DependencyProfile) -> Record:
     stats = Counter(file["status"] for file in files)
@@ -323,7 +334,7 @@ def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None
         changed_affected.update(row["path"] for row in files + prior["files"])
     suggestions = carry_suggestions(prior["suggestions"], graph, changed_affected) if prior else []
     suggestions += _new_suggestions(suggestion_input, commit, tree, graph, profile)
-    suggestions = [row for _, row in sorted({canonical(row): row for row in suggestions}.items())]
+    suggestions = _unique_suggestions(suggestions)
     if len(suggestions) > _MAX_SUGGESTIONS:
         raise DependencyLimit("Semantic record limit exceeded.")
     coverage = _coverage(files, counts, changes, filtered_changes, diff_known, graph, profile)
