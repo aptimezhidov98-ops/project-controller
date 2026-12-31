@@ -1,6 +1,7 @@
 """Best-effort screening for relative repository path labels used in local source reports."""
 
 from .handoff import looks_sensitive
+from .python_paths import is_test_path as is_test_path
 
 _SENSITIVE_PARTS = {".git", ".ssh", ".aws", ".codex", ".env", ".config", "secret", "secrets", "credential",
                     "credentials", "password", "passwords", "token", "tokens", "private_key", "private_keys",
@@ -22,11 +23,6 @@ def permitted_source_path(path: str) -> bool:
     parts = path.split("/")
     return all(part not in {"", ".", ".."} and part.casefold().removesuffix(".py") not in _SENSITIVE_PARTS
                for part in parts)
-
-
-def is_test_path(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1]
-    return path.startswith("tests/") and name.startswith("test_") and name.endswith(".py")
 
 
 def permitted_manifest_path(path: str) -> bool:

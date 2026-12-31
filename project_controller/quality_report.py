@@ -1,30 +1,19 @@
 """Typed local quality observation and its optional lossless JSON presentation."""
 
 import json
-import keyword
-import re
 from itertools import groupby
 from typing import Literal, TypedDict
 
+from .python_paths import MAX_LABEL_CHARS as MAX_LABEL_CHARS
+from .python_paths import is_module_component as is_module_component
+from .python_paths import is_source_label as is_source_label
 from .task_plan import is_input_revision, is_task_id
 
-MAX_LABEL_CHARS = 160
 MAX_SOURCE_BYTES = 64 * 1024
-_COMPONENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ISSUE_CODES = frozenset({
     "unsupported_source", "unparseable_source", "source_too_complex", "relative_import_unresolved",
     "dynamic_import_unresolved", "wildcard_import_unresolved",
 })
-
-
-def is_module_component(value: str) -> bool:
-    return _COMPONENT.fullmatch(value) is not None and not keyword.iskeyword(value)
-
-
-def is_source_label(value: object) -> bool:
-    """A concrete supported Python file label; not permission to open a path."""
-    return (isinstance(value, str) and len(value) <= MAX_LABEL_CHARS and value.endswith(".py")
-            and all(is_module_component(part) for part in value[:-3].split("/")))
 
 
 class QualityFinding(TypedDict):
