@@ -1,6 +1,7 @@
 """Cross-HEAD managed scans reuse only independently retained exact file facts."""
 
 import errno
+import stat
 import unittest
 from dataclasses import replace
 from threading import Event
@@ -160,7 +161,10 @@ class ReuseTests(unittest.TestCase):
         prior = list(self.scan(old))[-1].checkpoint
         new = self.commit([self.entry("u.py", oid)], parent=old)
         text = oid.decode()
-        (self.repo.root / ".git" / "objects" / text[:2] / text[2:]).unlink()
+        loose_blob = self.repo.root / ".git" / "objects" / text[:2] / text[2:]
+        # Git for Windows can mark loose objects read-only, which prevents unlink.
+        loose_blob.chmod(loose_blob.stat().st_mode | stat.S_IWRITE)
+        loose_blob.unlink()
         with patch.object(dependency_map, "parse_file", side_effect=AssertionError("unexpected parse")):
             stopped, = self.scan(new, reuse=AnalysisReuse(old, prior))
         self.assertEqual((stopped.status, stopped.reason, stopped.checkpoint), ("stopped", "source_unavailable", None))
