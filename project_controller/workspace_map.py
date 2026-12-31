@@ -130,6 +130,15 @@ class LinkRow:
 
 
 @dataclass(frozen=True)
+class LinkCursor:
+    scope: MapScope
+    pin: GraphPin
+    path: str
+    symbol: str
+    offsets: tuple[int, int, int]
+
+
+@dataclass(frozen=True)
 class LinkResult:
     graph: GraphSummary | None
     path: str
@@ -143,6 +152,8 @@ class LinkResult:
     direct_total: int = 0
     test_total: int = 0
     candidate_total: int = 0
+    offsets: tuple[int, int, int] = (0, 0, 0)
+    continuation: LinkCursor | None = None
 
 
 class _Read:
@@ -237,8 +248,8 @@ def inspect_map(scope: MapScope, cancel: Event) -> MapInspection:
 
 
 class _Links:
-    def __init__(self, path: str, symbol: str) -> None:
-        self.path, self.symbol = path, symbol
+    def __init__(self, path: str, symbol: str, offsets: tuple[int, int, int]) -> None:
+        self.path, self.symbol, self.offsets = path, symbol, offsets
         self.selection = "file_not_recorded"
         self.definition: tuple[int, int] | None = None
         self.issues: tuple[str, ...] = ()
@@ -263,37 +274,63 @@ class _Links:
         if row["kind"] == "candidate_import":
             if any(endpoint["path"] == self.path for endpoint in endpoints):
                 self.candidate_total += 1
-                if len(self.candidates) < _CANDIDATE_LIMIT:
+                if self.offsets[2] < self.candidate_total and len(self.candidates) < _CANDIDATE_LIMIT:
                     self.candidates.append(LinkRow.from_edge(row))
             return
         if not any((endpoint["path"], endpoint["name"]) == (self.path, self.symbol) for endpoint in endpoints):
             return
         self.direct_total += 1
         test = is_test_path(row["source"]["path"])
-        if len(self.direct) < _LINK_LIMIT:
+        if self.offsets[0] < self.direct_total and len(self.direct) < _LINK_LIMIT:
             self.direct.append(LinkRow.from_edge(row))
         if test:
             self.test_total += 1
-            if len(self.tests) < _TEST_LIMIT:
+            if self.offsets[1] < self.test_total and len(self.tests) < _TEST_LIMIT:
                 self.tests.append(LinkRow.from_edge(row))
 
-    def result(self, summary: GraphSummary | None) -> LinkResult:
+    def result(self, summary: GraphSummary | None, scope: MapScope) -> LinkResult:
+        totals = self.direct_total, self.test_total, self.candidate_total
+        offsets = self.offsets
+        if any(start > total for start, total in zip(offsets, totals)) or (any(offsets) and offsets == totals):
+            raise ValueError("Link continuation position unconfirmed.")
+        following = (offsets[0]+len(self.direct), offsets[1]+len(self.tests), offsets[2]+len(self.candidates))
+        cursor = LinkCursor(scope, summary.pin, self.path, self.symbol, following) if summary and following != totals else None
         return LinkResult(summary, self.path, self.symbol, self.selection, self.definition, self.issues,
-                          tuple(self.direct), tuple(self.tests), tuple(self.candidates), self.direct_total,
-                          self.test_total, self.candidate_total)
+                          tuple(self.direct), tuple(self.tests), tuple(self.candidates), *totals, offsets, cursor)
 
 
-def observe_links(scope: MapScope, path: str, symbol: str, cancel: Event) -> LinkResult:
+def _link_offsets(scope: MapScope, path: str, symbol: str, cursor: LinkCursor | None) -> tuple[int, int, int]:
+    if cursor is None:
+        return (0, 0, 0)
+    if (not isinstance(cursor, LinkCursor) or (cursor.scope, cursor.path, cursor.symbol) != (scope, path, symbol)
+            or not isinstance(cursor.offsets, tuple) or len(cursor.offsets) != 3
+            or not all(type(offset) is int and offset >= 0 for offset in cursor.offsets) or not any(cursor.offsets)):
+        raise ValueError("Map link continuation scope unconfirmed.")
+    return cursor.offsets
+
+
+def observe_links(scope: MapScope, path: str, symbol: str, cancel: Event, *,
+                  continuation: LinkCursor | None = None) -> LinkResult:
+    if cancel.is_set():
+        raise CancelledError
     if not safe_path(path) or not path.endswith(".py") or not (symbol == "<module>" or safe_name(symbol)):
         raise ValueError("Choose a relative Python file and exact function name.")
+    offsets = _link_offsets(scope, path, symbol, continuation)
     state = state_directory(scope, create=False)
-    links = _Links(path, symbol)
+    links = _Links(path, symbol, offsets)
     if state is None:
-        return links.result(None)
+        if continuation is not None:
+            raise ValueError("Map link continuation unavailable.")
+        return links.result(None, scope)
     reader = _Read(scope, state, cancel)
+    if continuation is not None and (reader.graph is None or reader.graph.pin != continuation.pin):
+        raise ValueError("Map link continuation selection changed.")
     for row in reader.rows():
         if "file" in row:
             links.file(row["file"])
         else:
             links.edge(row)
-    return links.result(reader.summary())
+    summary = reader.summary()
+    if cancel.is_set():
+        raise CancelledError
+    return links.result(summary, scope)

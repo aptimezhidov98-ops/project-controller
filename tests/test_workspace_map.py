@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import time
 import unittest
+from concurrent.futures import CancelledError
 from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock, patch
@@ -266,6 +267,109 @@ class WorkspaceMapTests(unittest.TestCase):
             self.button("Подробнее о связях")()
             self.assertIn("Прямые статические связи: 34; показано 24", panel.detail_status.get())
             self.assertIn("Ссылки из тестов (не результаты тестирования): 33; показано 12", panel.detail_status.get())
+
+    def test_symbol_continuation_reads_same_verified_graph_without_duplicate_rows(self):
+        self.put(self.root,"tests/test_use.py","from pkg.use import wrapper\n" +
+                 "".join(f"def test_wrapper_{i}():\n    assert wrapper() == 1\n" for i in range(32)))
+        self.put(self.root,"pkg/use.py","from pkg.core import calculate\ndef wrapper():\n    return calculate()\n" +
+                 "from pkg import core\n"*9)
+        self.commit(self.root)
+        panel = self.view.map_panel
+        with patch.object(dependency_snapshot,"_MAX_EDGES",8):
+            self.button("Построить карту")()
+            self.drain_worker()
+            panel.choose_links = Mock(return_value=("pkg/use.py","wrapper"))
+            self.button("Связи из карты…")()
+            self.drain_worker()
+            first = panel.last_result
+            self.assertEqual((first.direct_total,first.test_total,first.candidate_total),(34,33,9))
+            self.assertEqual((len(first.direct),len(first.tests),len(first.candidates)),(24,12,8))
+            next_button = self.button("Следующие связи карты")
+            self.button("Подробнее о связях")()
+            rows = [list(first.direct),list(first.tests),list(first.candidates)]
+            pin = first.graph.pin
+            while panel.last_result.continuation is not None:
+                next_button()
+                self.drain_worker()
+                result = panel.last_result
+                self.assertEqual(result.graph.pin,pin)
+                self.assertEqual((result.direct_total,result.test_total,result.candidate_total),(34,33,9))
+                self.assertEqual(result.offsets,tuple(map(len,rows)))
+                for accumulated,page in zip(rows,(result.direct,result.tests,result.candidates)):
+                    accumulated.extend(page)
+                self.assertLessEqual(len(rows[0]),34)
+            self.assertEqual(tuple(map(len,rows)),(34,33,9))
+            self.assertEqual(tuple(len(set(category)) for category in rows),(34,33,9))
+            next_button()
+            self.assertFalse(panel.active)
+
+    def test_continuation_rejects_other_selection_and_retains_prior_on_cancel(self):
+        self.put(self.root,"tests/test_use.py","from pkg.use import wrapper\n" +
+                 "".join(f"def test_wrapper_{i}():\n    assert wrapper() == 1\n" for i in range(16)))
+        self.commit(self.root)
+        panel = self.view.map_panel
+        self.button("Построить карту")()
+        self.drain_worker()
+        panel.choose_links = Mock(return_value=("pkg/use.py","wrapper"))
+        self.button("Связи из карты…")()
+        self.drain_worker()
+        self.button("Подробнее о связях")()
+        first = panel.last_result
+        cursor = first.continuation
+        scope = panel.scope
+        self.assertIsNotNone(cursor)
+        for wrong_scope, path, symbol, wrong_cursor in (
+            (replace(scope,profile="broad"),cursor.path,cursor.symbol,cursor),
+            (replace(scope,project=replace(scope.project,id="11111111-1111-4111-8111-111111111111")),cursor.path,cursor.symbol,cursor),
+            (scope,cursor.path,"other",cursor),
+            (scope,"pkg/core.py",cursor.symbol,cursor),
+            (scope,cursor.path,cursor.symbol,replace(cursor,offsets=(True,1,0))),
+            (scope,cursor.path,cursor.symbol,replace(cursor,offsets=(999999,1,0))),
+        ):
+            with self.subTest(path=path,symbol=symbol,cursor=wrong_cursor), self.assertRaises(ValueError):
+                workspace_map.observe_links(wrong_scope,path,symbol,Event(),continuation=wrong_cursor)
+        stopped = Event()
+        stopped.set()
+        with self.assertRaises(CancelledError):
+            workspace_map.observe_links(scope,cursor.path,cursor.symbol,stopped,continuation=cursor)
+        original = workspace_map.observe_links
+        entered = Event()
+
+        def wait_before_read(*args, **kwargs):
+            cancel = args[3]
+            entered.set()
+            if not cancel.wait(10):
+                raise AssertionError("UI never cancelled page")
+            return original(*args, **kwargs)
+
+        prior_text = panel.detail_status.get()
+        with patch.object(workspace_map,"observe_links",wait_before_read):
+            self.button("Следующие связи карты")()
+            self.assertTrue(entered.wait(10))
+            self.button("Отменить")()
+            self.drain_worker()
+        self.assertIs(panel.last_result,first)
+        self.assertEqual(panel.detail_status.get(),prior_text)
+        # A completed worker can still be cancelled before the Tk poll has
+        # accepted its next page. Keep the prior page in this race as well.
+        self.button("Следующие связи карты")()
+        panel.job.thread.join(timeout=20)
+        self.assertFalse(panel.job.thread.is_alive())
+        self.button("Отменить")()
+        self.drain_worker()
+        self.assertIs(panel.last_result,first)
+        self.assertEqual(panel.detail_status.get(),prior_text)
+        self.put(self.root,"pkg/core.py","def calculate():\n    return 17\n")
+        self.commit(self.root)
+        with patch.object(workspace_map.LocalGit,"blob",side_effect=AssertionError("source read")):
+            history = workspace_map.observe_links(scope,cursor.path,cursor.symbol,Event(),continuation=cursor)
+        self.assertEqual(history.graph.pin,first.graph.pin)
+        self.assertFalse(history.graph.current)
+        self.assertEqual(history.offsets,cursor.offsets)
+        self.button("Построить карту")()
+        self.drain_worker()
+        with self.assertRaises(ValueError):
+            workspace_map.observe_links(scope,cursor.path,cursor.symbol,Event(),continuation=cursor)
 
     def test_query_picker_scope_change_cannot_launch_stale_selection(self):
         panel = self.view.map_panel

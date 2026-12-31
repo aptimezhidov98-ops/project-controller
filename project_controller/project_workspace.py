@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Thread
+from threading import Event, Thread
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
@@ -213,6 +213,10 @@ class ProjectWorkspace:
         self._chat_sequence = 0
         self._links_scope: tuple[Project, str] | None = None
         self._links_sequence = 0
+        self._links_request: DependencyLinksRequest | None = None
+        self._links_next: str | None = None
+        self._links_text = ""
+        self._links_cancel: Event | None = None
         self._busy = False
         self._results: SimpleQueue[Callable[[], None]] = SimpleQueue()
         self.status = tk.StringVar(value="Открываю локальное хранилище…")
@@ -477,8 +481,12 @@ class ProjectWorkspace:
         self.chat_result_label = ttk.Label(self.chat_action_card, textvariable=self.chat_plan_status,
                                            style="ProjectCard.TLabel", justify="left", wraplength=420)
         self.chat_result_label.grid(row=2, sticky="ew")
-        self.chat_links_button = ttk.Button(self.chat_action_card, text="Связи функции…", command=self.observe_chat_links)
-        self.chat_links_button.grid(row=3, sticky="w", pady=(10, 4))
+        links_actions = ttk.Frame(self.chat_action_card, style="ProjectCard.TFrame")
+        links_actions.grid(row=3, sticky="w", pady=(10, 4))
+        self.chat_links_button = ttk.Button(links_actions, text="Связи функции…", command=self.observe_chat_links)
+        self.chat_links_button.grid(row=0, column=0, sticky="w")
+        self.chat_links_next = ttk.Button(links_actions, text="Следующие связи отчёта", command=self.continue_chat_links)
+        self.chat_links_next.grid(row=1, column=0, sticky="w", pady=2)
         self.chat_links_status = tk.StringVar(value=_LINKS_EMPTY)
         self.chat_links_label = ttk.Label(self.chat_action_card, textvariable=self.chat_links_status,
                                           style="ProjectCard.TLabel", justify="left", wraplength=420)
@@ -516,6 +524,8 @@ class ProjectWorkspace:
         self._links_sequence += 1
         token = self._links_sequence
         self._links_scope = scope
+        self._links_request, self._links_next, self._links_text = None, None, ""
+        self.chat_links_next.grid_remove()
         self.chat_links_status.set("Выберите точный локальный отчёт и закреплённые входы…")
         try:
             request = self.choose_dependency_links(scope[0])
@@ -532,22 +542,48 @@ class ProjectWorkspace:
             self.chat_links_status.set("RECHECK: выбран другой проект.")
             return
         self.chat_links_status.set("Читаю закреплённый отчёт…")
-        self._start(partial(run_operation, OPERATION, request), partial(self._chat_links_observed, token, scope),
+        self._read_chat_links(request, token, scope)
+
+    def _read_chat_links(self, request: DependencyLinksRequest, token: int, scope: tuple[Project, str]) -> None:
+        cancel = Event()
+        self._links_cancel = cancel
+        self._start(partial(run_operation, OPERATION, request, cancel=cancel), partial(self._chat_links_observed, token, scope, request),
                     failure=partial(self._chat_links_failed, token, scope))
 
-    def _chat_links_observed(self, token: int, scope: tuple[Project, str], result: dict[str, object]) -> None:
+    def continue_chat_links(self) -> None:
+        scope = self._links_scope
+        if (scope is None or not self._links_current(self._links_sequence, scope) or self._busy
+                or self.tasks.editor is not None or self._links_request is None or self._links_next is None):
+            return
+        self._links_sequence += 1
+        request = replace(self._links_request, continuation=self._links_next)
+        self._read_chat_links(request, self._links_sequence, scope)
+
+    def _chat_links_observed(self, token: int, scope: tuple[Project, str], request: DependencyLinksRequest,
+                             result: dict[str, object]) -> None:
         if self._links_current(token, scope):
+            self._links_cancel = None
+            if request.continuation is not None and result.get("status") == "recheck":
+                self._chat_links_failed(token, scope, "")
+                return
+            page = result.get("page")
+            following = page.get("next") if isinstance(page, dict) else None
+            self._links_request = request if result.get("status") in ("observed", "incomplete") else None
+            self._links_next = following if self._links_request is not None and isinstance(following, str) else None
             status = {"observed": "Закреплённое наблюдение", "incomplete": "Неполное наблюдение", "recheck": "RECHECK: не подтверждено"}
             text = status.get(str(result.get("status")), "RECHECK: не подтверждено")
             if result.get("connection_status") == "no_recorded_connections_in_scope":
                 text += " · В данной выборке связи не записаны; это не доказывает их отсутствие."
-            self.chat_links_status.set(text + "\nНе ответ ИИ, не разрешение запуска.\n"
-                                       + json.dumps(result, ensure_ascii=False, indent=1))
+            self._links_text = (text + "\nНе ответ ИИ, не разрешение запуска.\n"
+                                + json.dumps(result, ensure_ascii=False, indent=1))
+            self.chat_links_status.set(self._links_text)
         self._refresh()
 
     def _chat_links_failed(self, token: int, scope: tuple[Project, str], _message: str) -> None:
         if self._links_current(token, scope):
-            self.chat_links_status.set("RECHECK: чтение отчёта не подтверждено.")
+            self._links_cancel = None
+            prefix = self._links_text + "\n" if self._links_text else ""
+            self.chat_links_status.set(prefix + "RECHECK: чтение отчёта не подтверждено.")
         self._refresh()
 
     def _chat_context(self) -> tuple[Project, str] | None:
@@ -602,6 +638,10 @@ class ProjectWorkspace:
         if self._links_scope is not None and (self._links_scope != self._chat_context() or not self.available):
             self._links_scope = None
             self._links_sequence += 1
+            if self._links_cancel is not None:
+                self._links_cancel.set()
+                self._links_cancel = None
+            self._links_request, self._links_next, self._links_text = None, None, ""
             self.chat_links_status.set(_LINKS_EMPTY)
 
     def _update_dashboard(self) -> None:
@@ -1192,5 +1232,10 @@ class ProjectWorkspace:
         self.tasks.refresh(worker_ready and self.available)
         self.resources.refresh(ready and self.available)
         self._refresh_chat_plan()
+        if self._links_next is not None and self._links_scope == self._chat_context():
+            self.chat_links_next.grid()
+            self.chat_links_next.configure(state="normal" if editing and self.section == "chat" and not self._index else "disabled")
+        else:
+            self.chat_links_next.grid_remove()
         self.map_panel.refresh(ready)
         self._update_dashboard()
