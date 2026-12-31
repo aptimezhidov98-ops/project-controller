@@ -50,7 +50,12 @@ def expected_skips(*, windows: bool, properties: bool) -> dict[str, str]:
     return allowed
 
 
-def complete(passed: set[str], skipped: dict[str, str], *, properties: bool, windows: bool) -> bool:
+def complete(passed: set[str], skipped: dict[str, str], *, properties: bool, windows: bool,
+             strict_local: bool = False) -> bool:
+    if strict_local:
+        # The local developer gate requires Hypothesis and a complete,
+        # skip-free run even on a platform where CI allows named skips.
+        return bool(passed) and properties and not skipped and REQUIRED_PROPERTIES <= passed
     return (bool(passed) and skipped == expected_skips(windows=windows, properties=properties)
             and (not properties or REQUIRED_PROPERTIES <= passed))
 
@@ -133,7 +138,10 @@ def execute(index: int, expected: tuple[str, ...]) -> BatchResult:
     return run_group(group)
 
 
-def run(workers: int) -> bool:
+def run(workers: int, *, strict_local: bool = False) -> bool:
+    if strict_local and importlib.util.find_spec("hypothesis") is None:
+        print("INCOMPLETE: Hypothesis is required in strict local mode.", file=sys.stderr)
+        return False
     started = time.perf_counter()
     batches = plan(discover())
     order = sorted(range(len(batches)), key=lambda index: -len(batches[index]))
@@ -163,7 +171,7 @@ def run(workers: int) -> bool:
     observed = len(passed) + len(skipped)
     planned = sum(map(len, batches))
     ok = (valid and observed == planned and
-          complete(passed, skipped, properties=properties, windows=os.name == "nt"))
+          complete(passed, skipped, properties=properties, windows=os.name == "nt", strict_local=strict_local))
     print(f"workers={workers} planned={planned} passed={len(passed)} skipped={len(skipped)} "
           f"seconds={time.perf_counter() - started:.3f} result={'OK' if ok else 'FAILED'}")
     if not ok:
@@ -174,7 +182,10 @@ def run(workers: int) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, required=True, choices=(1, 2, 3))
-    return int(not run(parser.parse_args().workers))
+    parser.add_argument("--strict-local", action="store_true",
+                        help="require Hypothesis and a skip-free full local suite")
+    args = parser.parse_args()
+    return int(not run(args.workers, strict_local=args.strict_local))
 
 
 if __name__ == "__main__":

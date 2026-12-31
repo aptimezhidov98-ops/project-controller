@@ -71,9 +71,19 @@ def _with_coverage(paths: list[str]) -> bool:
     return ok
 
 
-def _run_suites(patterns: list[str], paths: list[str] | None = None) -> bool:
+def _strict_full(workers: int) -> bool:
+    # Preserve the existing runner's complete test-ID accounting, but do
+    # not inherit CI-specific skips in the local quality gate.
+    print("Coverage explicitly disabled; coverage was not measured.", flush=True)
+    command = [sys.executable, "-B", "-m", "scripts.parallel_tests", "--workers", str(workers), "--strict-local"]
+    return subprocess.run(command, cwd=_ROOT, check=False).returncode == 0
+
+
+def _run_suites(patterns: list[str], paths: list[str] | None = None, *,
+                workers: int = 1, no_coverage: bool = False) -> bool:
     focused_ok = _focused(patterns)
-    return _with_coverage(paths or []) and focused_ok
+    tested = _strict_full(workers) if no_coverage else _with_coverage(paths or [])
+    return tested and focused_ok
 
 
 def main() -> int:
@@ -82,7 +92,15 @@ def main() -> int:
                         help="also run a focused unittest filename pattern")
     parser.add_argument("--coverage-file", action="append", default=[], metavar="PATH",
                         help="show coverage for a changed project_controller module (repeatable)")
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=1,
+                        help="full-suite workers in the explicit no-coverage mode")
+    parser.add_argument("--no-coverage", action="store_true",
+                        help="run the full strict local suite without measuring coverage")
     args = parser.parse_args()
+    if args.no_coverage and args.coverage_file:
+        parser.error("--coverage-file cannot be used with --no-coverage")
+    if args.workers == 2 and not args.no_coverage:
+        parser.error("--workers 2 requires --no-coverage; the default coverage mode remains serial")
     for path in args.coverage_file:
         candidate = (_ROOT / path).resolve()
         if (not candidate.is_relative_to(_ROOT / "project_controller") or not candidate.is_file()
@@ -96,7 +114,7 @@ def main() -> int:
     sys.path.insert(0, str(_ROOT))
     static_ok = _statics()
     paths = [str((_ROOT / path).resolve()) for path in args.coverage_file]
-    tested = _run_suites(args.test, paths)
+    tested = _run_suites(args.test, paths, workers=args.workers, no_coverage=args.no_coverage)
     return 0 if static_ok and tested else 1
 
 
