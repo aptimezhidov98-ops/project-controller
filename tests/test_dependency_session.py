@@ -4,6 +4,7 @@ import errno
 import json
 import subprocess
 import sys
+import time
 import unittest
 from concurrent.futures import CancelledError
 from dataclasses import asdict, replace
@@ -17,6 +18,7 @@ from uuid import uuid4
 import test_dependency_reuse as fixture
 
 from project_controller import (
+    dependency_checkpoint,
     dependency_inventory,
     dependency_listing,
     dependency_map,
@@ -53,6 +55,54 @@ if phase == 'receipt':
 else:
     pub._move = crash
 list(managed_map(project, state, profile='compact', policy=AnalysisPolicy(1, 25, ()), byte_budget=1<<22))
+"""
+
+
+
+_ARTIFACT_CRASH = """
+import json, os, sys
+from pathlib import Path
+from project_controller import project_plan_save as ps
+from project_controller.dependency_run import AnalysisPolicy
+from project_controller.dependency_session import managed_map
+from project_controller.workspace_store import Project
+project = Project(**json.loads(sys.stdin.buffer.read()))
+state, prefix = sys.argv[1:]
+original = ps._publish
+def crash(temp, target, parent, **options):
+    original(temp, target, parent, **options)
+    if Path(target).name.startswith(prefix):
+        info = os.lstat(target, dir_fd=parent)
+        print(json.dumps({"target":Path(target).name, "staged":Path(temp).name,
+                          "inode":info.st_ino, "nlink":info.st_nlink}), flush=True)
+        os._exit(75)
+ps._publish = crash
+list(managed_map(project, state, profile="compact", policy=AnalysisPolicy(1,25,()), byte_budget=1<<22))
+"""
+
+
+_HOLD_ARTIFACT_SESSION = """
+import json, sys, time
+from pathlib import Path
+from threading import Event
+from project_controller.dependency_session import managed_map
+from project_controller.dependency_run import AnalysisPolicy
+from project_controller.workspace_store import Project
+project = Project(**json.loads(sys.stdin.buffer.read()))
+state, ready, release = sys.argv[1:]
+cancel = Event()
+for update in managed_map(project, state, profile="compact", policy=AnalysisPolicy(1,25,()),
+                          byte_budget=1<<22, cancel=cancel):
+    if update.stage == "analysis" and update.checkpoint and not update.checkpoint.complete:
+        Path(ready).write_text(str(update.checkpoint.next_file))
+        deadline = time.monotonic() + 30
+        while not Path(release).exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("fixture did not release held session")
+            time.sleep(.01)
+        cancel.set()
+    if update.stage in ("cancelled","stopped","complete"):
+        print(json.dumps({"stage":update.stage,"reason":update.reason}), flush=True)
 """
 
 
@@ -183,6 +233,166 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(recovered.stage, "recovered")
         self.assertEqual(self.observed(), candidate)
         self.assertEqual(self.saved().pin, candidate.pin)
+
+    def test_hard_exit_after_each_immutable_artifact_move_can_resume(self):
+        from project_controller.dependency_session import managed_map, open_saved_graph
+        old = self.t.commit(self.t.t.ordinary(1))
+        tree = self.t.t.tree(self.t.t.ordinary(3))
+        current = self.t.repo.git("commit-tree", tree, "-p", old.commit, "-m", "artifact boundary")
+        for number, prefix in enumerate(("dependency-inventory-part-", "dependency-inventory-manifest-",
+                                         "dependency-facts-", "dependency-checkpoint-",
+                                         "dependency-graph-page-v2-", "dependency-graph-v2-")):
+            with self.subTest(prefix=prefix):
+                state = self.state.parent / f"artifact-crash-{number}"
+                state.mkdir(mode=0o700)
+                def run(resume=False, state=state):
+                    return list(managed_map(self.project, str(state), profile="compact", policy=self.policy,
+                                            byte_budget=1<<22, resume=resume))[-1]
+                self.t.repo.git("update-ref", "HEAD", old.commit)
+                self.assertEqual(run().stage, "complete")
+                old_graph = open_saved_graph(self.project, str(state), profile="compact").pin
+                self.t.repo.git("update-ref", "HEAD", current)
+                result = subprocess.run([sys.executable, "-B", "-c", _ARTIFACT_CRASH, str(state), prefix],
+                                        input=json.dumps(asdict(self.project)).encode(), capture_output=True,
+                                        check=False, timeout=60)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                observed = json.loads(result.stdout)
+                self.assertEqual(open_saved_graph(self.project, str(state), profile="compact").pin, old_graph)
+                # Inventory crashes precede its durable receipt; fact/checkpoint/
+                # graph crashes retain the new inventory and resume its work.
+                resumed = run(resume=not prefix.startswith("dependency-inventory"))
+                self.assertEqual(resumed.stage, "complete", (prefix, observed, resumed.reason))
+                self.assertEqual(resumed.last_good.inventory.commit, current)
+                final = (state / observed["target"]).stat()
+                self.assertEqual((final.st_ino, final.st_nlink), (observed["inode"], 1))
+                self.assertEqual(observed["nlink"], 1)
+                self.assertFalse((state / observed["staged"]).exists())
+
+    def test_legacy_unreferenced_fact_hardlink_recomputed_without_read_or_removal(self):
+        old = self.t.commit(self.t.t.ordinary(1))
+        self.assertEqual(list(self.run_map())[-1].stage, "complete")
+        old_graph = self.saved().pin
+        tree = self.t.t.tree(self.t.t.ordinary(3))
+        current = self.t.repo.git("commit-tree", tree, "-p", old.commit, "-m", "legacy orphan")
+        self.t.repo.git("update-ref", "HEAD", current)
+        legacy = _ARTIFACT_CRASH.replace(
+            "original(temp, target, parent, **options)",
+            "if Path(target).name.startswith(prefix):\n"
+            "        if parent is None:\n"
+            "            os.link(temp, target)\n"
+            "        else:\n"
+            "            os.link(temp, target, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)\n"
+            "    else:\n"
+            "        original(temp, target, parent, **options)")
+        result = subprocess.run([sys.executable, "-B", "-c", legacy, str(self.state), "dependency-facts-"],
+                                input=json.dumps(asdict(self.project)).encode(), capture_output=True,
+                                check=False, timeout=60)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        observed = json.loads(result.stdout)
+        orphan = self.state / observed["target"]
+        staged = self.state / observed["staged"]
+        self.assertEqual(observed["nlink"], 2)
+        self.assertEqual(self.saved().pin, old_graph)
+        origin = dependency_checkpoint._read_private
+
+        def no_orphan_read(binding, name, maximum):
+            self.assertNotEqual(name, orphan.name, "unsafe orphan was read")
+            return origin(binding, name, maximum)
+
+        with (patch.object(dependency_checkpoint, "_read_private", side_effect=no_orphan_read),
+              patch.object(dependency_map, "_read_private", side_effect=no_orphan_read)):
+            done = list(self.run_map(resume=True))[-1]
+        self.assertEqual(done.stage, "complete", done.reason)
+        self.assertEqual(done.last_good.inventory.commit, current)
+        self.assertEqual((orphan.stat().st_ino, orphan.stat().st_nlink), (observed["inode"], 2))
+        self.assertEqual(staged.stat().st_ino, observed["inode"])
+        doc = json.loads((self.state / f"dependency-checkpoint-{done.checkpoint.digest}.json").read_bytes())
+        part = next(p for p in doc["parts"] if p["sha256"] in observed["target"])
+        self.assertNotEqual(part["copy"], 0)
+
+    def test_v2_consuming_move_unavailable_does_not_fall_back_or_displace_prior(self):
+        from project_controller import project_plan_save
+        from project_controller.workspace_store import WorkspaceError
+        old = self.t.commit(self.t.t.ordinary(1))
+        self.assertEqual(list(self.run_map())[-1].stage, "complete")
+        selected = self.observed()
+        tree = self.t.t.tree(self.t.t.ordinary(3))
+        current = self.t.repo.git("commit-tree", tree, "-p", old.commit, "-m", "unavailable move")
+        self.t.repo.git("update-ref", "HEAD", current)
+        before = set(self.state.iterdir())
+        with (patch.object(project_plan_save, "_publish_no_replace", side_effect=WorkspaceError("unavailable")) as moved,
+              patch.object(project_plan_save.os, "link", side_effect=AssertionError("hardlink fallback"))):
+            failed = list(self.run_map())[-1]
+        self.assertEqual((failed.stage, failed.reason), ("stopped", "atomic_publication_unavailable"))
+        moved.assert_called_once()
+        self.assertEqual(set(self.state.iterdir()), before)
+        self.assertEqual(self.observed(), selected)
+        self.assertEqual(self.saved().pin, selected.pin)
+
+    def test_v2_consumer_does_not_replace_competing_artifact(self):
+        from project_controller import project_plan_save
+        old = self.t.commit(self.t.t.ordinary(1))
+        self.assertEqual(list(self.run_map())[-1].stage, "complete")
+        selected = self.observed()
+        tree = self.t.t.tree(self.t.t.ordinary(3))
+        current = self.t.repo.git("commit-tree", tree, "-p", old.commit, "-m", "competing artifact")
+        self.t.repo.git("update-ref", "HEAD", current)
+        original = project_plan_save._publish_no_replace
+        competing = []
+
+        def collide(temp, target, parent):
+            dest = self.state / target.name
+            dest.touch(mode=0o600)
+            dest.write_bytes(b"synthetic competing bytes")
+            competing.append(dest)
+            return original(temp, target, parent)
+
+        with patch.object(project_plan_save, "_publish_no_replace", side_effect=collide):
+            failed = list(self.run_map())[-1]
+        self.assertEqual(failed.stage, "stopped")
+        self.assertEqual(len(competing), 1)
+        self.assertEqual(competing[0].read_bytes(), b"synthetic competing bytes")
+        self.assertEqual(self.observed(), selected)
+        self.assertEqual(self.saved().pin, selected.pin)
+
+    def test_separate_process_competitor_cannot_replace_retained_checkpoint_or_old_map(self):
+        old = self.t.commit(self.t.t.ordinary(1))
+        self.assertEqual(list(self.run_map())[-1].stage, "complete")
+        selected = self.observed()
+        self.t.commit(self.t.t.ordinary(3), parent=old)
+        ready, release = self.state.parent / "writer-ready", self.state.parent / "writer-release"
+        child = subprocess.Popen([sys.executable, "-B", "-c", _HOLD_ARTIFACT_SESSION, str(self.state),
+                                  str(ready), str(release)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        try:
+            child.stdin.write(json.dumps(asdict(self.project)).encode())
+            child.stdin.close()
+            child.stdin = None
+            deadline = time.monotonic() + 30
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(ready.exists(), "worker did not retain a checkpoint")
+            self.assertEqual(ready.read_text(), "1")
+            before = self.receipt.read_bytes()
+            files = set(self.state.iterdir())
+            result = list(self.run_map(resume=True))[-1]
+            self.assertEqual((result.stage, result.reason), ("stopped", "session_busy"))
+            self.assertIsNone(child.poll())
+            self.assertEqual(self.receipt.read_bytes(), before)
+            self.assertEqual(set(self.state.iterdir()), files)
+            self.assertEqual(self.observed(), selected)
+            self.assertEqual(self.saved().pin, selected.pin)
+            release.touch()
+            stdout, stderr = child.communicate(timeout=30)
+            self.assertEqual(child.returncode, 0, stderr)
+            self.assertEqual(json.loads(stdout), {"stage":"cancelled", "reason":"cancelled"})
+        finally:
+            release.touch()
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=30)
+        self.assertEqual(self.receipt.read_bytes(), before)
+        self.assertEqual(self.observed(), selected)
 
     def test_competing_session_stale_head_and_wrong_project_preserve_verified_map(self):
         first = self.t.commit(self.t.t.ordinary(2))
