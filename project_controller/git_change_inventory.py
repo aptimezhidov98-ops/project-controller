@@ -231,9 +231,9 @@ class LocalGit:
         if deadline is not None:
             self.deadline = min(self.deadline, deadline)
         self.metadata_root: Path | None = None
-        self._check_root(identify_root=identify_root)
+        self._bare = self._check_root(identify_root=identify_root)
 
-    def _check_root(self, *, identify_root: bool) -> None:
+    def _check_root(self, *, identify_root: bool) -> bool:
         if not self.root.is_dir():
             raise InventoryError("Select the root of an existing local Git repository.")
         if identify_root:
@@ -252,26 +252,24 @@ class LocalGit:
             raise InventoryError("Cannot resolve the selected local repository.") from error
         if expected_root != self.root:
             raise InventoryError("Select the root of an existing local Git repository.")
+        return bare == b"true"
 
     def repository_locations(self) -> tuple[Path, Path, tuple[Path, ...]]:
         """Current Git admin, common admin and known worktree roots; no config or source reads."""
-        output = self._read(("rev-parse", "--path-format=absolute", "--is-bare-repository",
-                             "--absolute-git-dir", "--git-common-dir"), 16384)
-        rows = output.split(b"\n")
-        if len(rows) != 4 or rows[3]:
+        # The initially observed type only chooses a valid command shape (--show-toplevel
+        # fails on bare repositories). Re-observe the type and every path on every call.
+        options = ("--path-format=absolute", "--is-bare-repository", "--absolute-git-dir", "--git-common-dir")
+        query = options if self._bare else (*options, "--show-toplevel")
+        rows = self._read(("rev-parse", *query), 16384).split(b"\n")
+        if len(rows) != (4 if self._bare else 5) or rows[-1]:
             raise InventoryError("Unconfirmed local Git locations.")
-        bare, actual_raw, common_raw = rows[:3]
-        if all(row.endswith(b"\r") for row in rows[:3]):
-            bare, actual_raw, common_raw = bare[:-1], actual_raw[:-1], common_raw[:-1]
-        if bare not in (b"true", b"false"):
+        records = rows[:-1]
+        if all(row.endswith(b"\r") for row in records):
+            records = [row[:-1] for row in records]
+        if records[0] != (b"true" if self._bare else b"false"):
             raise InventoryError("Unconfirmed local repository type.")
-        actual, common = _absolute_git_location(actual_raw), _absolute_git_location(common_raw)
-        selected = actual
-        if bare == b"false":
-            top = self._read(("rev-parse", "--show-toplevel"), 4098).split(b"\n")
-            if len(top) != 2 or top[1]:
-                raise InventoryError("Unconfirmed local worktree root.")
-            selected = _absolute_git_location(top[0].removesuffix(b"\r"))
+        actual, common = _absolute_git_location(records[1]), _absolute_git_location(records[2])
+        selected = actual if self._bare else _absolute_git_location(records[3])
         if selected != self.root:
             raise InventoryError("Selected local repository root changed.")
         listed = _worktree_locations(self._read(("worktree", "list", "--porcelain", "-z"), _OUTPUT_BYTES))

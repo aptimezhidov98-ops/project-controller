@@ -357,6 +357,58 @@ class LessonRegistryTests(unittest.TestCase):
     def git_at(self, path, *args):
         return subprocess.check_output((inventory.GIT, "-C", str(path), *args), timeout=15).decode().strip()
 
+    def test_each_scope_observation_batches_paths_but_reads_live_worktrees(self):
+        repo = LocalGit(str(self.repo.root))
+        with patch.object(repo, "_read", wraps=repo._read) as live:
+            before = repo.repository_locations()
+            linked = self.root / "added-after-binding"
+            self.repo.git("worktree", "add", "--detach", str(linked))
+            after = repo.repository_locations()
+        self.assertEqual(before[:2], after[:2])
+        self.assertNotIn(linked, before[2])
+        self.assertIn(linked, after[2])
+        self.assertEqual([call.args[0][0] for call in live.call_args_list],
+                         ["rev-parse", "worktree", "rev-parse", "worktree"])
+
+    def test_bound_repository_checks_real_selected_root_after_core_worktree_changes(self):
+        repo = LocalGit(str(self.repo.root))
+        repo.repository_locations()
+        other = self.root / "other-root"
+        other.mkdir()
+        self.repo.git("config", "core.worktree", str(other))
+        with self.assertRaises(git_change_inventory.InventoryError):
+            repo.repository_locations()
+
+    def test_location_records_allow_crlf_but_reject_wrong_shape_type_or_path(self):
+        repo = LocalGit(str(self.repo.root))
+        expected = repo.repository_locations()
+        admin, common, _ = expected
+        rows = [b"false", str(admin).encode(), str(common).encode(), str(repo.root).encode()]
+
+        def observe(records, ending=b"\n"):
+            live_read = repo._read
+            def return_paths(args, limit, **kwargs):
+                if "--git-common-dir" in args:
+                    return ending.join([*records, b""])
+                return live_read(args, limit, **kwargs)
+            with patch.object(repo, "_read", side_effect=return_paths):
+                return repo.repository_locations()
+
+        self.assertEqual(observe(rows, b"\r\n"), expected)
+        for malformed in (rows[:-1], [*rows, b"extra"], [b"true", *rows[1:]], [*rows[:-1], b"relative"],
+                          [*rows[:-1], b"/" + b"x"*4096], [*rows[:-1], b""]):
+            with self.subTest(path_bytes=len(malformed[-1])), self.assertRaises(git_change_inventory.InventoryError):
+                observe(malformed)
+
+    def test_bare_repository_observation_does_not_require_a_working_root(self):
+        bare = self.root / "bare-fixture"
+        self.repo.git("clone", "--bare", str(self.repo.root), str(bare))
+        repo = LocalGit(str(bare))
+        with patch.object(repo, "_read", wraps=repo._read) as live:
+            self.assertEqual(repo.repository_locations(), (bare, bare, (bare,)))
+        self.assertEqual([call.args[0][0] for call in live.call_args_list], ["rev-parse", "worktree"])
+        self.assertNotIn("--show-toplevel", live.call_args_list[0].args[0])
+
     def test_state_cannot_enter_any_git_worktree_or_admin_boundary(self):
         linked, alternate = self.root / "linked", self.root / "alternate"
         self.repo.git("worktree", "add", "--detach", str(linked))
