@@ -2,7 +2,9 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
+from threading import Event
 from typing import IO
 
 from .context_imports import _module
@@ -76,11 +78,16 @@ class MapListing:
 
 
 def observe_listing(stream: IO[bytes], file_limit: int, *,
-                    on_entry: Callable[[TreePythonFile], None] | None = None) -> MapListing:
+                    on_entry: Callable[[TreePythonFile], None] | None = None,
+                    cancel: Event | None = None) -> MapListing:
     result = MapListing()
     previous = b""
     for record in _records(stream):
+        if cancel is not None and cancel.is_set():
+            raise CancelledError
         previous, oid = _entry(record, previous)
         if previous.endswith(b".py"):
             result.observe(previous.decode("utf-8"), oid, file_limit, on_entry)
+    if cancel is not None and cancel.is_set():
+        raise CancelledError
     return result

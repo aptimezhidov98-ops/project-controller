@@ -59,6 +59,9 @@ class AnalysisUpdate:
     retry_after: float | None = None
     skipped: tuple[tuple[str, int], ...] = ()
     reuse_warning: str | None = None
+    counts: tuple[tuple[str, int], ...] = ()
+    parsed_with_issues: int | None = None
+    total: int | None = None
 
 
 class _Changed(ValueError):
@@ -120,10 +123,13 @@ class _Run:
     scan: _Scan | None = None
     retries: int = 0
     skipped: tuple[tuple[str, int], ...] = ()
+    counts: tuple[tuple[str, int], ...] = ()
+    parsed_with_issues: int | None = None
+    total: int | None = None
 
     def update(self, status: _Status, reason: str | None = None, delay: float | None = None) -> AnalysisUpdate:
         return AnalysisUpdate(status, reason, self.checkpoint, self.files, self.width, delay, self.skipped,
-                              self.reuse_warning)
+                              self.reuse_warning, self.counts, self.parsed_with_issues, self.total)
 
     def reduce(self) -> None:
         self.files = max(1, self.files // 2)
@@ -170,6 +176,9 @@ class _Run:
         if work.inventory.filtered:
             reasons["filtered_path"] = work.inventory.filtered
         self.skipped = tuple(sorted(reasons.items()))
+        self.counts = tuple(sorted(work.counts.items()))
+        self.parsed_with_issues = work.parsed_with_issues
+        self.total = work.inventory.total
         self.retries = 0
         if self.cancel.is_set():
             return self.update("cancelled", "cancelled")

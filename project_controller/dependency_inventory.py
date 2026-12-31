@@ -137,8 +137,11 @@ def _remember(binding: _Binding, prefix: str, observed: BoundPlanBytes) -> tuple
     return _path(binding, prefix, observed.digest), observed.stamp
 
 
-def save_inventory(repository_path: str, state_dir: str, commit: str) -> InventoryPin:
+def save_inventory(repository_path: str, state_dir: str, commit: str, *,
+                   cancel: Event | None = None) -> InventoryPin:
     """Publish a complete manifest last; an interrupted run may leave orphan parts."""
+    if cancel is not None and cancel.is_set():
+        raise CancelledError
     binding, repository, scope = _bind(repository_path, state_dir)
     tree = repository.tree(commit)
     parts: list[Part] = []
@@ -146,13 +149,16 @@ def save_inventory(repository_path: str, state_dir: str, commit: str) -> Invento
     digest = hashlib.sha256()
     with TemporaryFile() as stream:
         spool = _Spool(stream)
-        listing = repository.read_map_tree(tree, lambda data: observe_listing(data, 0, on_entry=spool.append))
+        listing = repository.read_map_tree(
+            tree, lambda data: observe_listing(data, 0, on_entry=spool.append, cancel=cancel))
         # No private artifact is published on a prefix, malformed EOF or failed Git.
         for data, count in spool.pages(listing):
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
             _check_deadline(repository)
             if len(parts) >= _MAX_PARTS or len(data) > _PAGE_BYTES:
                 raise DependencyLimit("Inventory page bound exceeded.")
-            observed = _publish(binding, scope, data, _PART, [], max_bytes=_PAGE_BYTES)
+            observed = _publish(binding, scope, data, _PART, [], max_bytes=_PAGE_BYTES, cancel=cancel)
             parts.append(Part(observed.digest, count, len(data)))
             stamps.append(_remember(binding, _PART, observed))
             digest.update(data)
@@ -161,7 +167,9 @@ def save_inventory(repository_path: str, state_dir: str, commit: str) -> Invento
                           "parts": [asdict(part) for part in parts], "inventory_sha256": digest.hexdigest()})
     if len(manifest) > _MANIFEST_BYTES:
         raise DependencyLimit("Inventory manifest bound exceeded.")
-    saved = _publish(binding, scope, manifest, _MANIFEST, stamps, max_bytes=_MANIFEST_BYTES)
+    if cancel is not None and cancel.is_set():
+        raise CancelledError
+    saved = _publish(binding, scope, manifest, _MANIFEST, stamps, max_bytes=_MANIFEST_BYTES, cancel=cancel)
     return InventoryPin(commit, tree, binding.digest, saved.digest)
 
 

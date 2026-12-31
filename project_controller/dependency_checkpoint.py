@@ -122,6 +122,7 @@ class _Analysis:
     parts: list[_Part] = field(default_factory=list)
     counts: Counter[str] = field(default_factory=lambda: Counter(parsed=0, unparsed=0, unreadable=0, unsupported=0))
     reasons: Counter[str] = field(default_factory=Counter)
+    parsed_with_issues: int = 0
     stamps: list[tuple[str, FileStamp]] = field(default_factory=list)
     bounds: list[tuple[str, str]] | None = None
 
@@ -151,6 +152,8 @@ class _Analysis:
             self.counts[row["status"]] += 1
             if row["status"] != "parsed":
                 self.reasons[row["issues"][0]] += 1
+            elif row["issues"]:
+                self.parsed_with_issues += 1
 
     def _space(self, data: bytes) -> None:
         if self.inventory.step_seconds is not None and disk_usage(self.inventory._binding.state.path).free < len(data):

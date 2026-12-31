@@ -1,7 +1,9 @@
 """Explicit, local selection of a verified graph. No execution or assignment authority."""
 
 import os
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from secrets import token_hex
@@ -91,8 +93,12 @@ def observe_publication(repository_path: str, state_dir: str, *, profile: str,
     return observed
 
 
+class GraphHeadChanged(ValueError):
+    """The selected committed input is no longer current."""
+
+
 def _confirm_current(graph: OpenGraph, selected: Publication | None, cancel: Event | None,
-                     *, facts: _Analysis | None = None) -> None:
+                     *, facts: _Analysis | None = None, require_current: bool = True) -> None:
     # Observe the pointer first. A checkout during that read must invalidate the
     # selection even if the old and new commits have the same tree.
     inv = graph._inventory
@@ -101,12 +107,83 @@ def _confirm_current(graph: OpenGraph, selected: Publication | None, cancel: Eve
     if facts is not None:
         stamps += tuple(facts.stamps)
     _confirm_stamps(inv._binding, inv._scope, stamps)
-    if inv._scope.repository.head_commit() != inv.pin.commit:
-        raise ValueError("Graph commit is no longer HEAD.")
+    if require_current and inv._scope.repository.head_commit() != inv.pin.commit:
+        raise GraphHeadChanged("Graph commit is no longer HEAD.")
     if selected is not None:
         target = _path(inv._binding, graph.pin.profile)
         confirm_bound_file(inv._binding.state, str(target), selected.stamp)
     _check(inv, cancel)
+
+
+@dataclass(frozen=True)
+class SelectionProof:
+    """The exact verified graph and fact stamps, not a second resident graph."""
+
+    publication: Publication
+    graph: OpenGraph
+    facts: _Analysis
+
+    def confirm(self, *, require_current: bool, cancel: Event | None) -> None:
+        self.graph._inventory.resume()
+        _confirm_current(self.graph, self.publication, cancel, facts=self.facts, require_current=require_current)
+
+    def confirm_retained(self, *, cancel: Event | None) -> None:
+        """Verify historical graph/facts stamps without requiring its old pointer."""
+        self.graph._inventory.resume()
+        _confirm_current(self.graph, None, cancel, facts=self.facts, require_current=False)
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        inv = self.graph._inventory
+        inv.resume()
+        _confirm_stamps(inv._binding, inv._scope, ())
+        path = _path(inv._binding, self.graph.pin.profile)
+        _check_lock_path(path)
+        with history_lock(path, create_parents=False):
+            yield
+
+
+def _read_graph_and_facts(repository_path: str, state_dir: str, trusted: GraphPin, *,
+                          cancel: Event | None, step_seconds: float | None) -> tuple[OpenGraph, _Analysis]:
+    graph = open_graph(repository_path, state_dir, trusted, cancel=cancel, step_seconds=step_seconds)
+    facts = _Analysis(graph._inventory, PROFILES[trusted.profile])
+    _verify_complete(facts, trusted.checkpoint, cancel)
+    return graph, facts
+
+
+def verify_retained_selection(repository_path: str, state_dir: str, trusted: Publication, *,
+                              cancel: Event | None = None, step_seconds: float | None = None) -> SelectionProof:
+    """Retain verified historical graph/fact evidence from an independent prior selection."""
+    graph, facts = _read_graph_and_facts(repository_path, state_dir, trusted.pin,
+                                         cancel=cancel, step_seconds=step_seconds)
+    proof = SelectionProof(trusted, graph, facts)
+    proof.confirm_retained(cancel=cancel)
+    return proof
+
+
+def verify_retained_graph(repository_path: str, state_dir: str, trusted: GraphPin, *,
+                          cancel: Event | None = None, step_seconds: float | None = None) -> OpenGraph:
+    """Verify a retained candidate's graph AND facts without claiming current selection."""
+    graph, facts = _read_graph_and_facts(repository_path, state_dir, trusted, cancel=cancel, step_seconds=step_seconds)
+    graph._inventory.resume()
+    _confirm_current(graph, None, cancel, facts=facts, require_current=False)
+    return graph
+
+
+def verify_selected_graph(repository_path: str, state_dir: str, *, trusted: GraphPin, selected: Publication,
+                          require_current: bool, cancel: Event | None = None,
+                          step_seconds: float | None = None) -> SelectionProof:
+    """Reconfirm the entire independently retained selection after interruption.
+
+    For historical reconciliation only, allow a committed pin other than HEAD.
+    No selection is written, and its facts must still be complete and verified.
+    """
+    if selected.pin != trusted or type(require_current) is not bool:
+        raise ValueError("No matching independently retained graph selection.")
+    graph, facts = _read_graph_and_facts(repository_path, state_dir, trusted, cancel=cancel, step_seconds=step_seconds)
+    proof = SelectionProof(selected, graph, facts)
+    proof.confirm(require_current=require_current, cancel=cancel)
+    return proof
 
 
 def open_current_graph(repository_path: str, state_dir: str, *, trusted: GraphPin | None,
@@ -172,12 +249,13 @@ class _Change:
 
 def publish_graph(repository_path: str, state_dir: str, pin: GraphPin, *,
                   expected: Publication | None, cancel: Event | None = None,
-                  step_seconds: float | None = None) -> Publication:
-    """Select a trusted candidate only if the observed slot and committed HEAD still match."""
-    graph = open_graph(repository_path, state_dir, pin, cancel=cancel, step_seconds=step_seconds)
+                  step_seconds: float | None = None,
+                  retain_proof: Callable[[SelectionProof], None] | None = None) -> Publication:
+    """Select a trusted candidate; optionally retain its already verified proof."""
+    if retain_proof is not None and not callable(retain_proof):
+        raise TypeError("Expected a publication proof receiver.")
+    graph, facts = _read_graph_and_facts(repository_path, state_dir, pin, cancel=cancel, step_seconds=step_seconds)
     inv = graph._inventory
-    facts = _Analysis(inv, PROFILES[pin.profile])
-    _verify_complete(facts, pin.checkpoint, cancel)
     change = _Change(graph, facts, expected, cancel)
     target = _path(inv._binding, pin.profile)
     data = _document(pin, token_hex(32))
@@ -185,7 +263,10 @@ def publish_graph(repository_path: str, state_dir: str, pin: GraphPin, *,
         raise DependencyLimit("Insufficient space for graph selection.")
     try:
         with _private_access(inv._binding.state) as parent:
-            return change.commit(target, data, parent)
+            selected = change.commit(target, data, parent)
+        if retain_proof is not None:
+            retain_proof(SelectionProof(selected, graph, facts))
+        return selected
     except (Exception, KeyboardInterrupt) as error:
         if change.attempted:
             raise PublicationUnconfirmed("Graph selection may have changed. Reopen before retrying.") from error
