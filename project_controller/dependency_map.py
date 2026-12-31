@@ -370,7 +370,7 @@ def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None
 
 def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
              pins: list[tuple[str, FileStamp]], *, max_bytes: int = _MAX_BYTES,
-             cancel: Event | None = None) -> BoundPlanBytes:
+             cancel: Event | None = None, consume: bool = False) -> BoundPlanBytes:
     _check_deadline(scope.repository)
     if len(data) > max_bytes:
         raise DependencyLimit("Artifact exceeds resource limit.")
@@ -400,7 +400,7 @@ def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
         Path(path).lstat()
     except FileNotFoundError:
         return publish_plan_bytes(binding.state, path, data, current=current, reopen=reopen, max_bytes=max_bytes,
-                                  before_publish=before_publish)
+                                  before_publish=before_publish, consume=consume)
     return reopen()
 
 

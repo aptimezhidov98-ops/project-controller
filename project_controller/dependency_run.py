@@ -27,7 +27,7 @@ from .dependency_map import StepExpired, _check_deadline
 from .dependency_metadata import PROFILES, DependencyLimit
 from .git_blob_batch import _MAX_OBJECTS, SourceUnavailable
 from .git_change_inventory import COMPARISON_SECONDS, GitTimeout, InventoryError
-from .project_plan_save import PublicationUnconfirmed
+from .project_plan_save import AtomicPublicationUnavailable, PublicationUnconfirmed
 from .task_plan import is_input_revision
 
 _Status = Literal["advanced", "complete", "complete_with_skips", "cancelled", "stopped", "retrying"]
@@ -97,6 +97,7 @@ def _reason(error: BaseException) -> str:
             break
         error = error.__cause__
     for kind, reason in ((PublicationUnconfirmed, "publication_unconfirmed"), (_Changed, "head_changed"),
+                         (AtomicPublicationUnavailable, "atomic_publication_unavailable"),
                          (ReuseChanged, "reuse_prior_changed"), (NoProgress, "no_progress"), (MemoryError, "memory_pressure"),
                          (StepExpired, "step_timeout"), (GitTimeout, "git_timeout"),
                          (SourceUnavailable, "source_unavailable"), (DependencyLimit, "resource_limit"),

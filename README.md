@@ -1793,6 +1793,21 @@ When selecting a new predecessor, verify the most recent candidate and, if
 it is damaged, retain the independently verified older graph instead; the
 chosen predecessor's verified stamps also remain guarded through staging.
 No list of older graphs is searched or retained in the receipt.
+V2 inventory parts and manifests, fact parts and checkpoints, graph pages and
+manifests use the existing consuming atomic no-replace move on Linux/Windows.
+A hard exit immediately after the move leaves one private immutable name,
+not a temporary hardlink that prevents a later verified read. Existing exact
+single-link content is reused only after the usual verification. If the
+atomic operation is unavailable the run stops with
+`atomic_publication_unavailable`; there is no hardlink fallback or overwrite.
+Legacy v1 maps and manual/lesson file publication remain unchanged.
+An old unreferenced private fact output with an unsafe hardlink is not read,
+adopted or removed; the newly derived facts may use an existing independent
+copy prefix instead. A hardlinked referenced input remains rejected. An
+older unsafe deterministic inventory/checkpoint/graph artifact that cannot
+be rebuilt in the same state is not silently repaired or deleted. Keep the
+verified prior and perform an explicit rebuild in a separate private state
+directory (or the existing explicit graph-copy rebuild when appropriate).
 If the old pointer is unchanged, it reports `publication_not_selected` and
 clears only that pending intent; a later explicit Continue can use the
 complete checkpoint. A conflicting/unconfirmed selection is not replayed.

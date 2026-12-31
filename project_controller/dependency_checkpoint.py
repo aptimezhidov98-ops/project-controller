@@ -2,6 +2,7 @@
 
 import errno
 import os
+import stat
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -9,7 +10,7 @@ from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass, field, replace
 from itertools import chain, islice
 from pathlib import Path
-from secrets import randbits
+from secrets import randbelow
 from shutil import disk_usage
 from threading import Event
 
@@ -199,11 +200,10 @@ class _Analysis:
                 raise ValueError("Rebuilt analysis differs from the trusted checkpoint.")
         # A damaged object can also be encountered on a fresh traversal.
         # Leave it untouched and use a separate immutable copy.
-        stamp = _inspect(self.inventory, part)
-        if repair is not None or (stamp is not None and _existing(self.inventory, part, stamp) is None):
-            part = replace(part, copy=randbits(63))
+        if repair is not None or _fresh_copy(self.inventory, part):
+            part = replace(part, copy=1 + randbelow(2**63 - 1))
         self._space(data)
-        observed = _publish(self.inventory._binding, self.inventory._scope, data, part.prefix, [])
+        observed = _publish(self.inventory._binding, self.inventory._scope, data, part.prefix, [], consume=True)
         self.record(part, observed, rows)
 
     def save(self, *, reuse_stamps: tuple[tuple[str, FileStamp], ...] = ()) -> AnalysisCheckpoint:
@@ -211,8 +211,23 @@ class _Analysis:
         data = self.document(self.parts)
         self._space(data)
         saved = _publish(inv._binding, inv._scope, data, _INDEX,
-                         [*inv._stamps, *self.stamps, *reuse_stamps])
+                         [*inv._stamps, *self.stamps, *reuse_stamps], consume=True)
         return AnalysisCheckpoint(saved.digest, self.cursor, self.cursor == inv.total - inv.filtered)
+
+
+class _HardlinkedPart(ValueError):
+    """Existing private regular artifact with multiple names; never read it."""
+
+
+def _fresh_copy(inventory: OpenInventory, part: _Part) -> bool:
+    try:
+        stamp = _inspect(inventory, part)
+    except _HardlinkedPart:
+        # Only for a newly re-derived output, not a referenced fact part.
+        # An older interrupted publisher may have left two names. Preserve
+        # both; do not read, adopt or delete it. Use a new immutable copy.
+        return True
+    return stamp is not None and _existing(inventory, part, stamp) is None
 
 
 def _inspect(inventory: OpenInventory, part: _Part) -> FileStamp | None:
@@ -227,6 +242,10 @@ def _inspect(inventory: OpenInventory, part: _Part) -> FileStamp | None:
             return None
         if parent is not None and not _owner_mode(info, 0o600):
             raise ValueError("Private analysis part unconfirmed.")
+        if (stat.S_ISREG(info.st_mode) and info.st_nlink > 1 and info.st_ino
+                and str(info.st_dev) == state.device
+                and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise _HardlinkedPart("Unconfirmed hardlinked analysis part.")
         return _stamp(info, state)
 
 

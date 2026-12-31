@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat
@@ -32,6 +33,8 @@ from .workspace_store import (
     DirectoryBinding,
     DirectoryRef,
     Project,
+    WorkspaceError,
+    _publish_no_replace,
     bind_local_directory,
 )
 
@@ -136,9 +139,22 @@ def _temporary(project: DirectoryRef, parent: int | None, data: bytes, *,
                 raise
 
 
-def _publish(temp: str, target: str, parent: int | None) -> None:
+class AtomicPublicationUnavailable(PlanViewError):
+    """The consuming no-replace operation is unavailable; never fall back to links."""
+
+
+def _publish(temp: str, target: str, parent: int | None, *, consume: bool = False) -> None:
     try:
-        if parent is None:
+        if consume:
+            try:
+                _publish_no_replace(Path(temp), Path(target), parent)
+            except WorkspaceError as error:
+                raise AtomicPublicationUnavailable("Безопасная атомарная публикация недоступна.") from error
+            except OSError as error:
+                if error.errno in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise AtomicPublicationUnavailable("Безопасная атомарная публикация недоступна.") from error
+                raise
+        elif parent is None:
             # On Windows rename to an existing destination fails; never use replace.
             os.rename(temp, target)
         else:
@@ -174,8 +190,8 @@ def _before_publish(check: Callable[[], None] | None) -> None:
 
 def publish_plan_bytes(project: DirectoryRef, path: str, data: bytes, *,
                        current: Callable[[], None], reopen: Callable[[], _T], max_bytes: int = MAX_BYTES,
-                       before_publish: Callable[[], None] | None = None) -> _T:
-    """Publish exactly one new plan; optional final check follows staged byte verification."""
+                       before_publish: Callable[[], None] | None = None, consume: bool = False) -> _T:
+    """Publish one new file; opt-in consuming move avoids a crash-stranded hardlink."""
     name = _name(project, path)
     digest = hashlib.sha256(data).hexdigest()
     publication_possible = False
@@ -184,7 +200,7 @@ def publish_plan_bytes(project: DirectoryRef, path: str, data: bytes, *,
             target = _at(project, name, parent)
             current()
             _ensure_absent(target, parent)
-            with _temporary(project, parent, data) as (temp, identity):
+            with _temporary(project, parent, data, consume=consume) as (temp, identity):
                 current()
                 staged_path = str(Path(project.path) / Path(temp).name)
                 staged = (read_bound_plan(project, staged_path) if max_bytes == MAX_BYTES
@@ -194,7 +210,7 @@ def publish_plan_bytes(project: DirectoryRef, path: str, data: bytes, *,
                 _before_publish(before_publish)
                 publication_possible = True
                 try:
-                    _publish(temp, target, parent)
+                    _publish(temp, target, parent, **({"consume": True} if consume else {}))
                 except PlanViewError:
                     publication_possible = False
                     raise

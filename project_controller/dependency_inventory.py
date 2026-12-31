@@ -158,7 +158,7 @@ def save_inventory(repository_path: str, state_dir: str, commit: str, *,
             _check_deadline(repository)
             if len(parts) >= _MAX_PARTS or len(data) > _PAGE_BYTES:
                 raise DependencyLimit("Inventory page bound exceeded.")
-            observed = _publish(binding, scope, data, _PART, [], max_bytes=_PAGE_BYTES, cancel=cancel)
+            observed = _publish(binding, scope, data, _PART, [], max_bytes=_PAGE_BYTES, cancel=cancel, consume=True)
             parts.append(Part(observed.digest, count, len(data)))
             stamps.append(_remember(binding, _PART, observed))
             digest.update(data)
@@ -169,7 +169,7 @@ def save_inventory(repository_path: str, state_dir: str, commit: str, *,
         raise DependencyLimit("Inventory manifest bound exceeded.")
     if cancel is not None and cancel.is_set():
         raise CancelledError
-    saved = _publish(binding, scope, manifest, _MANIFEST, stamps, max_bytes=_MANIFEST_BYTES, cancel=cancel)
+    saved = _publish(binding, scope, manifest, _MANIFEST, stamps, max_bytes=_MANIFEST_BYTES, cancel=cancel, consume=True)
     return InventoryPin(commit, tree, binding.digest, saved.digest)
 
 

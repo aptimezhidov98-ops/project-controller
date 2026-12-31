@@ -124,7 +124,7 @@ class _Writer:
         self.reserve(len(data))
         if disk_usage(inv._binding.state.path).free < len(data):
             raise DependencyLimit("Insufficient space for graph artifact.")
-        result = _publish(inv._binding, inv._scope, data, prefix, pins)
+        result = _publish(inv._binding, inv._scope, data, prefix, pins, consume=True)
         self.check()
         return result
 
