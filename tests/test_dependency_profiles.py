@@ -283,7 +283,7 @@ class DependencyProfileTests(unittest.TestCase):
             late = self._links(report, "pkg/functions_128.py", "zcaller")
             self.assertIsNotNone(late["definition"])
             self.assertEqual(late["counts"]["lexical"]["total"], 1)
-            self.assertIn("lexical-v5-", report["analyzer"])
+            self.assertIn("lexical-v7-", report["analyzer"])
             incremental = self.fixture.call(revision, *flags, "--previous", *self.fixture.index(report), code=4)
             self.assertEqual(incremental["graph_sha256"], report["graph_sha256"])
             self.assertEqual(self._index(incremental)["files"], self._index(report)["files"])
@@ -333,13 +333,13 @@ class DependencyProfileTests(unittest.TestCase):
         # Construct v3/v4-format fixtures from unchanged small-file metadata and
         # exact historical node identities, not a relabel of a production file.
         current = self.fixture.call(self.fixture.base, code=4)
-        self.assertIn("lexical-v5-", current["analyzer"])
-        for version in (3, 4):
+        self.assertIn("lexical-v7-", current["analyzer"])
+        for version in (3, 4, 5):
             for flags, tokens in (([], 4096), (["--profile", "broad"], 6144)):
                 with self.subTest(tokens=tokens, version=version):
                     current = self.fixture.call(self.fixture.base, *flags, code=4)
                     index = self._index(current)
-                    legacy = current["analyzer"].replace("lexical-v5-", f"lexical-v{version}-")
+                    legacy = current["analyzer"].replace("lexical-v7-", f"lexical-v{version}-")
                     old_profile = profile_for_analyzer(legacy)
                     self.assertIsNotNone(old_profile)
                     metrics = {**current["metrics"], "reused_paths": []}
@@ -484,7 +484,7 @@ match 1:
         self.assertNotIn("fact_limit", row["issues"])
         self.assertTrue(valid_file(row))
         for version in (3, 4):
-            old = profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("lexical-v5-", f"lexical-v{version}-"))
+            old = profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("lexical-v7-", f"lexical-v{version}-"))
             self.assertIsNotNone(old)
             self.assertFalse(valid_file(row, profile=old))
 
@@ -542,7 +542,7 @@ match 1:
             omitted, bounded, _ = dependency_map._scan(repository, tree, None)
         self.assertEqual(omitted, [])
         self.assertEqual(bounded["omitted"], counts["total"] - counts["filtered"])
-        old = profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("lexical-v5-", "lexical-v4-"))
+        old = profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("lexical-v7-", "lexical-v4-"))
         self.assertIsNotNone(old)
         self.assertFalse(valid_file(first, profile=old))
         for profile in (COMPACT_PROFILE, profile_for_analyzer(COMPACT_PROFILE.analyzer.replace("-t4096-", "-t6144-"))):

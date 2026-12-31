@@ -25,6 +25,7 @@ from .dependency_metadata import (
     DependencyProfile,
     Record,
     canonical,
+    profile_for_analyzer,
     valid_file,
 )
 from .json_input import decode_local_json
@@ -193,6 +194,7 @@ class OpenGraph:
     _inventory: OpenInventory
     _pages: tuple[_Page, ...]
     _stamps: tuple[tuple[str, FileStamp], ...]
+    analyzer: str
 
     def confirm(self) -> None:
         inv = self._inventory
@@ -281,9 +283,10 @@ class _Verifier:
 
 
 def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: Event | None = None,
-               step_seconds: float | None = None) -> OpenGraph:
-    """Verify the entire chain before returning any rows. Requires a trusted build pin."""
-    if not is_input_revision(pin.checkpoint) or not isinstance(pin.profile, str) or pin.profile not in PROFILES:
+               step_seconds: float | None = None, historical: bool = False) -> OpenGraph:
+    """Verify an exact trusted pin; old analyzers require explicit read-only historical mode."""
+    if (type(historical) is not bool or not is_input_revision(pin.checkpoint)
+            or not isinstance(pin.profile, str) or pin.profile not in PROFILES):
         raise ValueError("Invalid graph input.")
     inv = open_inventory(repository_path, state_dir, pin.inventory, step_seconds=step_seconds, cancel=cancel)
     _check(inv, cancel)
@@ -294,9 +297,14 @@ def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: E
     if not isinstance(index, dict) or "tail" not in index:
         raise ValueError("Invalid graph manifest.")
     tail = _descriptor(index["tail"]) if index["tail"] is not None else None
+    supplied = index.get("profile")
+    recorded = profile_for_analyzer(supplied.get("analyzer")) if isinstance(supplied, dict) else None
+    if (recorded is None or recorded.name != pin.profile or supplied != asdict(recorded)
+            or (not historical and recorded != PROFILES[pin.profile])):
+        raise ValueError("Graph analyzer unconfirmed or historical.")
     current = tail
     paths = {r["path"]: (r["blob"], r["unique_module"]) for r in _entries(inv, cancel=cancel, renew=True)}
-    verifier = _Verifier(PROFILES[pin.profile], paths)
+    verifier = _Verifier(recorded, paths)
     pages: list[_Page] = []
     stamps = [_remember(inv._binding, manifest, saved)]
     while current is not None:
@@ -317,7 +325,7 @@ def open_graph(repository_path: str, state_dir: str, pin: GraphPin, *, cancel: E
     if saved.data != expected or verifier.counts["files"] != inv.total - inv.filtered:
         raise ValueError("Graph coverage or binding unconfirmed.")
     counts = dict(index["counts"], filtered=inv.filtered, total=inv.total)
-    graph = OpenGraph(pin, counts, inv, tuple(reversed(pages)), tuple(reversed(stamps)))
+    graph = OpenGraph(pin, counts, inv, tuple(reversed(pages)), tuple(reversed(stamps)), recorded.analyzer)
     graph.confirm()
     _check(inv, cancel)
     return graph
