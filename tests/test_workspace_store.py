@@ -184,28 +184,82 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.store.save_draft(project.id, cid, mid, "still here", new_conversation=True)
         self.assertEqual(len(self.store.messages(project.id, cid).items), 1)
 
-    def test_concurrent_distinct_messages_are_saved_once(self):
+    def _distinct_messages_race(self):
         project = self.store.add_project(str(self.first))
         cid = uid()
         self.store.save_draft(project.id, cid, uid(), "first", new_conversation=True)
         barrier = threading.Barrier(2)
         errors = []
+        observations = [{"worker": index, "outcome": "pending"} for index in range(2)]
 
-        def write(body):
+        def write(index, body):
+            started = perf_counter()
+            observed = {"worker": index, "phase": "barrier", "outcome": "unfinished"}
             try:
                 barrier.wait(timeout=5)
+                observed["phase"] = "save_draft"
                 self.store.save_draft(project.id, cid, uid(), body, new_conversation=False)
+                observed["outcome"] = "saved"
             except Exception as error:
-                errors.append(error)
+                # The generic outer WorkspaceError alone cannot distinguish
+                # contention, filesystem errors and failed commit confirmation.
+                detail = _worker_error(error)
+                errors.append(detail)
+                observed.update(outcome="failed", **detail)
+            finally:
+                observed["elapsed_ms"] = round((perf_counter() - started) * 1000, 3)
+                observations[index] = observed
 
-        threads = [threading.Thread(target=write, args=(str(i),)) for i in range(2)]
+        threads = [threading.Thread(target=write, args=(i, str(i))) for i in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(5)
-            self.assertFalse(thread.is_alive())
-        self.assertEqual(errors, [])
-        self.assertEqual({m.body for m in self.store.messages(project.id, cid).items}, {"first", "0", "1"})
+            self.assertFalse(thread.is_alive(), json.dumps(observations))
+        diagnostic = json.dumps(observations)
+        self.assertEqual(errors, [], diagnostic)
+        self.assertEqual({m.body for m in self.store.messages(project.id, cid).items}, {"first", "0", "1"},
+                         diagnostic)
+
+    def test_concurrent_distinct_messages_are_saved_once(self):
+        self._distinct_messages_race()
+
+    def test_distinct_messages_race_diagnostic_does_not_hide_unexpected_refusals(self):
+        original = WorkspaceStore.save_draft
+        for cause_type in ("sqlite", "filesystem"):
+            with self.subTest(cause_type=cause_type):
+                def injected(store, project_id, conversation_id, message_id, body, *, new_conversation,
+                             cause_type=cause_type):
+                    if new_conversation or body != "0":
+                        return original(store, project_id, conversation_id, message_id, body,
+                                        new_conversation=new_conversation)
+                    if cause_type == "sqlite":
+                        cause = sqlite3.OperationalError("PRIVATE synthetic cause")
+                        cause.sqlite_errorcode = 5
+                        cause.sqlite_errorname = "SQLITE_BUSY"
+                    else:
+                        cause = PermissionError(13, "PRIVATE synthetic path")
+                        cause.winerror = 5
+                    try:
+                        raise cause
+                    except (OSError, sqlite3.Error) as error:
+                        raise WorkspaceError("PRIVATE synthetic refusal") from error
+
+                with (patch.object(WorkspaceStore, "save_draft", injected),
+                      self.assertRaises(AssertionError) as failed):
+                    self._distinct_messages_race()
+                detail = str(failed.exception)
+                for field in ('"worker": 0', '"worker": 1', '"phase": "save_draft"',
+                              '"elapsed_ms":', '"cause_site":', "WorkspaceError", "injected"):
+                    self.assertIn(field, detail)
+                self.assertNotIn("PRIVATE", detail)
+                if cause_type == "sqlite":
+                    self.assertIn('"sqlite_errorcode": 5', detail)
+                    self.assertIn("SQLITE_BUSY", detail)
+                else:
+                    self.assertIn("PermissionError", detail)
+                    self.assertIn('"errno": 13', detail)
+                    self.assertIn('"winerror": 5', detail)
 
     def test_interrupted_first_schema_commit_leaves_final_absent_and_reopen_works(self):
         directory = self.root / "interrupted first open"
