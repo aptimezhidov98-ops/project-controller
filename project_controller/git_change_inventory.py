@@ -16,6 +16,7 @@ from typing import IO, Literal, TypeVar
 from .git_blob_batch import confirm_blob_batch, pinned_blob_size, read_blob_batch
 from .git_blob_batch import exact_oid as exact_oid
 from .local_file import validate_local_path
+from .python_paths import has_python_suffix
 
 MAX_CHANGES = 256
 _OUTPUT_BYTES = 192 * 1024
@@ -54,9 +55,13 @@ class ChangedPath:
     result_blob: str
 
     @property
-    def supports_file_review(self) -> bool:
+    def is_regular_modification(self) -> bool:
         return (self.status == "modified" and self.base_mode == self.result_mode
-                and self.result_mode in {"100644", "100755"} and self.path.endswith(".py"))
+                and self.result_mode in {"100644", "100755"})
+
+    @property
+    def supports_file_review(self) -> bool:
+        return self.is_regular_modification and has_python_suffix(self.path)
 
 
 @dataclass(frozen=True)
