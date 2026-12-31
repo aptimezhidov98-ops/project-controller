@@ -13,8 +13,8 @@ from tempfile import TemporaryFile
 from time import monotonic
 from typing import IO, Literal, TypeVar
 
+from .git_blob_batch import confirm_blob_batch, pinned_blob_size, read_blob_batch
 from .git_blob_batch import exact_oid as exact_oid
-from .git_blob_batch import pinned_blob_size, read_blob_batch
 from .local_file import validate_local_path
 
 MAX_CHANGES = 256
@@ -400,12 +400,16 @@ class LocalGit:
             raise InventoryError("Expected a complete blob ID.")
         return self._read(("cat-file", "blob", oid), limit)
 
+    def _blob_batch_read(self, args: tuple[str, ...], cap: int, queries: bytes) -> bytes:
+        return self._read(("cat-file", *args), cap, input_data=queries)
+
     def blobs(self, oids: tuple[str, ...], limit: int, *, require_present: bool = False) -> dict[str, bytes | None]:
         """Read only identified, size-checked blobs under the existing comparison deadline."""
-        def batch_read(args: tuple[str, ...], cap: int, queries: bytes) -> bytes:
-            return self._read(("cat-file", *args), cap, input_data=queries)
+        return read_blob_batch(oids, limit, self._blob_batch_read, require_present=require_present)
 
-        return read_blob_batch(oids, limit, batch_read, require_present=require_present)
+    def confirm_cached_blobs(self, oids: tuple[str, ...], limit: int) -> None:
+        """Metadata only for facts whose exact blob contents were verified before."""
+        confirm_blob_batch(oids, limit, self._blob_batch_read)
 
     def _read_deadline(self) -> float:
         now = monotonic()

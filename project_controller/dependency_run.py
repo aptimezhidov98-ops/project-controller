@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from threading import Event
 from typing import Literal
 
-from .dependency_checkpoint import AnalysisCheckpoint, NoProgress, _Scan
+from .dependency_checkpoint import (
+    AnalysisCheckpoint,
+    AnalysisReuse,
+    NoProgress,
+    ReuseChanged,
+    _PriorFacts,
+    _Scan,
+)
 from .dependency_inventory import (
     _PAGE_ROWS,
     InventoryPin,
@@ -51,6 +58,7 @@ class AnalysisUpdate:
     batch_width: int
     retry_after: float | None = None
     skipped: tuple[tuple[str, int], ...] = ()
+    reuse_warning: str | None = None
 
 
 class _Changed(ValueError):
@@ -86,7 +94,7 @@ def _reason(error: BaseException) -> str:
             break
         error = error.__cause__
     for kind, reason in ((PublicationUnconfirmed, "publication_unconfirmed"), (_Changed, "head_changed"),
-                         (NoProgress, "no_progress"), (MemoryError, "memory_pressure"),
+                         (ReuseChanged, "reuse_prior_changed"), (NoProgress, "no_progress"), (MemoryError, "memory_pressure"),
                          (StepExpired, "step_timeout"), (GitTimeout, "git_timeout"),
                          (SourceUnavailable, "source_unavailable"), (DependencyLimit, "resource_limit"),
                          (InventoryError, "git_unconfirmed")):
@@ -106,12 +114,16 @@ class _Run:
     checkpoint: AnalysisCheckpoint | None
     files: int
     width: int
+    reuse: AnalysisReuse | None = None
+    reuse_warning: str | None = None
+    reuse_validated: bool = False
     scan: _Scan | None = None
     retries: int = 0
     skipped: tuple[tuple[str, int], ...] = ()
 
     def update(self, status: _Status, reason: str | None = None, delay: float | None = None) -> AnalysisUpdate:
-        return AnalysisUpdate(status, reason, self.checkpoint, self.files, self.width, delay, self.skipped)
+        return AnalysisUpdate(status, reason, self.checkpoint, self.files, self.width, delay, self.skipped,
+                              self.reuse_warning)
 
     def reduce(self) -> None:
         self.files = max(1, self.files // 2)
@@ -121,10 +133,25 @@ class _Run:
         inv = open_inventory(self.repository, self.state, self.pin, step_seconds=self.policy.step_seconds,
                              cancel=self.cancel)
         old = self.checkpoint
-        if old is not None:
+        prior = None
+        if old is not None or self.reuse is not None:
+            _check_head(inv, self.cancel)
+        if self.reuse is not None:
+            try:
+                prior = _PriorFacts.open(inv, PROFILES[self.profile], self.reuse, self.cancel)
+            except (ValueError, OSError, MemoryError) as error:
+                if self.reuse_validated:
+                    raise ReuseChanged("Previously opened prior is no longer confirmed.") from error
+                # No prior facts have been used by this run. Continue only from
+                # the independently verified current input.
+                self.reuse_warning = "prior_" + _reason(error)
+                self.reuse = None
+            else:
+                self.reuse_validated = True
+            inv.resume()
             _check_head(inv, self.cancel)
         return _Scan.start(inv, PROFILES[self.profile], old.digest if old else None, self.cancel,
-                           expected=old, width=self.width)
+                           expected=old, width=self.width, reuse=prior)
 
     def advance(self) -> AnalysisUpdate:
         if self.scan is None:
@@ -176,7 +203,8 @@ class _Run:
 
 def managed_analysis(repository_path: str, state_dir: str, pin: InventoryPin, *, profile: str,
                      policy: AnalysisPolicy, previous: AnalysisCheckpoint | None = None,
-                     cancel: Event | None = None, memory_pressure: Event | None = None) -> Iterator[AnalysisUpdate]:
+                     cancel: Event | None = None, memory_pressure: Event | None = None,
+                     reuse: AnalysisReuse | None = None) -> Iterator[AnalysisUpdate]:
     """Consume until a terminal update or pause by retaining the last trusted checkpoint."""
     policy.validate()
     if not isinstance(profile, str) or profile not in PROFILES:
@@ -185,8 +213,12 @@ def managed_analysis(repository_path: str, state_dir: str, pin: InventoryPin, *,
                                  or type(previous.next_file) is not int or previous.next_file < 0
                                  or type(previous.complete) is not bool):
         raise ValueError("Invalid previous analysis reference.")
+    if reuse is not None:
+        if not isinstance(reuse, AnalysisReuse):
+            raise ValueError("Expected a complete trusted prior reference.")
+        reuse.validate()
     run = _Run(repository_path, state_dir, pin, profile, policy, cancel or Event(), previous,
-               policy.files_per_step, min(policy.files_per_step, _MAX_OBJECTS))
+               policy.files_per_step, min(policy.files_per_step, _MAX_OBJECTS), reuse)
     while not run.cancel.is_set():
         if memory_pressure is not None and memory_pressure.is_set():
             run.reduce()

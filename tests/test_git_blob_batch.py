@@ -3,7 +3,11 @@
 import unittest
 from unittest.mock import Mock, call
 
-from project_controller.git_blob_batch import read_blob_batch
+from project_controller.git_blob_batch import (
+    SourceUnavailable,
+    confirm_blob_batch,
+    read_blob_batch,
+)
 
 A, B, C = ("a" * 40, "b" * 40, "c" * 40)
 
@@ -55,3 +59,24 @@ class GitBlobBatchTests(unittest.TestCase):
         read = Mock(return_value=header(A, kind="tree") + header(B, size=8))
         self.assertEqual(read_blob_batch((A, B), 3, read), {A: None, B: None})
         self.assertEqual(read.call_args_list, [call(("--batch-check",), 192, f"{A}\n{B}\n".encode())])
+
+
+    def test_confirm_cached_objects_only_reads_metadata_and_retains_presence_guards(self):
+        read = Mock(return_value=header(A) + header(B, size=131073))
+        confirm_blob_batch((A, B, A), 512*1024, read)
+        self.assertEqual(read.call_args_list, [call(("--batch-check",), 192, f"{A}\n{B}\n".encode())])
+        for raw, expected in ((header(A)+f"{B} missing\n".encode(), SourceUnavailable),
+                              (header(A)+header(B, kind="tree"), ValueError),
+                              (header(A)+header(B, size=524289), ValueError),
+                              (header(B)+header(A), ValueError),
+                              (header(A)+header(B)+b"extra\n", ValueError)):
+            with self.subTest(raw=raw):
+                read = Mock(return_value=raw)
+                with self.assertRaises(expected):
+                    confirm_blob_batch((A, B), 512*1024, read)
+                self.assertEqual(read.call_count, 1)
+        for oids in (("HEAD",), ("0"*40,), (A,)*49):
+            read = Mock()
+            with self.assertRaises(ValueError):
+                confirm_blob_batch(oids, 512*1024, read)
+            read.assert_not_called()
