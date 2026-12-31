@@ -1,6 +1,8 @@
 """Stage 3d pinned lexical facts: expected calls and bounded unknowns."""
 
 import ast
+import hashlib
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -373,9 +375,54 @@ class PublicAccuracyTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
-    def test_actual_run_operation_source_and_public_pinned_report(self):
-        path = "project_controller/dependency_links.py"
-        source = (Path(__file__).resolve().parents[1] / path).read_bytes()
+    @staticmethod
+    def _incident_rows(graph, path, symbol):
+        def pointer(node):
+            return {"id": node["id"], "path": node["path"],
+                    "symbol": node["name"], "span": node["span"]}
+
+        rows = []
+        for edge in graph["edges"]:
+            source, target = edge["source"], edge["target"]
+            outgoing = (source["path"], source["name"]) == (path, symbol)
+            incoming = (target["path"], target["name"]) == (path, symbol)
+            if edge["kind"] == "call" and (outgoing or incoming):
+                direction = "self" if outgoing and incoming else "outgoing" if outgoing else "incoming"
+                rows.append({"category": "lexical", "direction": direction, "kind": "call",
+                             "source": pointer(source), "target": pointer(target), "span": edge["span"],
+                             "evidence": edge["evidence"], "test_reference": False})
+        return rows
+
+    def _public_endpoint(self, report, graph, path, symbol):
+        req = self.fixture.request(report,path=path,symbol=symbol)
+        value = run_operation(OPERATION,req)
+        self.assertEqual(value,self.fixture.call(report,path=path,symbol=symbol,code=4))
+        self.assertEqual(value["runtime"],"not_observed")
+        expected = self._incident_rows(graph,path,symbol)
+        shown = value["counts"]["lexical"]["shown"]
+        self.assertEqual(value["counts"]["lexical"]["total"],len(expected))
+        self.assertEqual(value["links"],expected[:shown])
+        self.assertEqual(len(value["links"]),shown)
+        self.assertEqual(value["omitted_rows"],len(expected)-shown)
+        self.assertEqual(value["connection_status"],"recorded_in_scope")
+        # These fixtures contain only call rows and fewer than the row cap.
+        # IDs include analyzer version and source bytes, so their canonical
+        # order (and the number that fit) can vary. Prove the next row really
+        # cannot fit, rather than expecting an arbitrary five to be shown.
+        self.assertLess(len(expected),12)
+        if value["omitted_rows"]:
+            next_value = dict(value,links=expected[:shown+1],omitted_rows=value["omitted_rows"]-1,
+                              counts=dict(value["counts"],lexical={"total":len(expected),"shown":shown+1}))
+            self.assertGreater(len(metadata.canonical(next_value))+1,4096)
+            self.assertEqual(value["status"],"incomplete")
+        return value,expected
+
+    @staticmethod
+    def _coordinates(rows):
+        return {(r["direction"],r["source"]["symbol"],r["target"]["symbol"],tuple(r["span"])) for r in rows}
+
+    def _check_actual_operation(self,path):
+        source = (Path(__file__).resolve().parents[1] / "project_controller/dependency_links.py").read_bytes()
         body = ast.parse(source)
         incoming = [(n.lineno,n.col_offset) for n in ast.walk(body) if isinstance(n,ast.Call)
                     and isinstance(n.func,ast.Name) and n.func.id=="run_operation"]
@@ -383,31 +430,47 @@ class PublicAccuracyTests(unittest.TestCase):
         self.fixture.repo.put(path,source)
         revision = self.fixture.repo.commit()
         report = self.fixture.report(revision,"--profile","broad","--focus",path)
-        req = self.fixture.request(report,path=path,symbol="run_operation")
-        value = run_operation(OPERATION,req)
-        cli = self.fixture.call(report,path=path,symbol="run_operation",code=4)
-        self.assertEqual(value,cli)
+        raw = report[0].read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),report[1])
+        graph = json.loads(raw)
+        self.assertEqual((graph["tree"],graph["commit"]),(report[2],revision))
+        value,incident = self._public_endpoint(report,graph,path,"run_operation")
         definition = next(n for n in body.body if isinstance(n,ast.FunctionDef) and n.name=="run_operation")
         self.assertEqual(value["definition"]["span"], [definition.lineno,definition.end_lineno])
-        self.assertEqual(value["runtime"],"not_observed")
-        expected = set()
         self.assertEqual(incoming[0][1],17)
+        expected = {("incoming","dependency_links_command","run_operation",(incoming[0][0],incoming[0][0]))}
+        counterparts = {"dependency_links_command": ("outgoing","dependency_links_command","run_operation",(incoming[0][0],incoming[0][0]))}
         for name,column in (("_valid_request",11),("_observe",15)):
             node = next(child for child in ast.walk(definition) if isinstance(child,ast.Call)
                         and isinstance(child.func,ast.Name) and child.func.id==name)
             self.assertEqual(node.col_offset,column)
-            expected.add(("outgoing","run_operation",name,node.lineno))
-        calls = {(r["direction"],r["source"]["symbol"],r["target"]["symbol"],r["span"][0])
-                 for r in value["links"] if r["category"]=="lexical" and r["kind"]=="call"}
-        self.assertLessEqual(expected,calls)
-        # Existing 4096-byte reply is deliberately bounded. The one omitted
-        # incident edge must be observable through the other endpoint.
-        self.assertEqual(value["counts"]["lexical"], {"total":6,"shown":5})
-        self.assertEqual(value["omitted_rows"],1)
-        caller = run_operation(OPERATION,self.fixture.request(report,path=path,symbol="dependency_links_command"))
-        self.assertIn(("outgoing","dependency_links_command","run_operation",incoming[0][0]),
-                      {(r["direction"],r["source"]["symbol"],r["target"]["symbol"],r["span"][0])
-                       for r in caller["links"] if r["category"]=="lexical" and r["kind"]=="call"})
+            expected.add(("outgoing","run_operation",name,(node.lineno,node.lineno)))
+            counterparts[name] = ("incoming","run_operation",name,(node.lineno,node.lineno))
+        base_calls = [child for child in ast.walk(definition) if isinstance(child,ast.Call)
+                      and isinstance(child.func,ast.Name) and child.func.id=="_base"]
+        self.assertEqual(len(base_calls),3)
+        expected.update(("outgoing","run_operation","_base",(node.lineno,node.lineno)) for node in base_calls)
+        self.assertEqual(self._coordinates(incident),expected)
+        self.assertEqual(len(incident),6)
+        self.assertGreater(value["omitted_rows"],0)
+        # Inspect the other endpoint of each requested relationship. Even if
+        # a runtime's canonical order hides one in both bounded replies, the
+        # independently verified raw map above and exact prefix/overflow
+        # checks prove it was recorded and not silently lost.
+        for symbol,coordinate in counterparts.items():
+            endpoint,rows = self._public_endpoint(report,graph,path,symbol)
+            self.assertIn(coordinate,self._coordinates(rows))
+            if not endpoint["omitted_rows"]:
+                self.assertIn(coordinate,self._coordinates(endpoint["links"]))
+        return value
+
+    def test_actual_run_operation_source_and_public_pinned_report(self):
+        self._check_actual_operation("project_controller/dependency_links.py")
+
+    def test_public_run_operation_bounded_on_long_safe_relative_path(self):
+        path = "project_controller/bounded_response_fixture_" + "x"*32 + "/dependency_links.py"
+        value = self._check_actual_operation(path)
+        self.assertGreater(value["omitted_rows"],1)
 
 
 
