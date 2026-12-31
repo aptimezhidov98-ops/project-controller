@@ -5,6 +5,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Iterator
+from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import Event
@@ -368,7 +369,8 @@ def _report(commit: str, tree: str, prior: Record | None, previous: Graph | None
 
 
 def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
-             pins: list[tuple[str, FileStamp]], *, max_bytes: int = _MAX_BYTES) -> BoundPlanBytes:
+             pins: list[tuple[str, FileStamp]], *, max_bytes: int = _MAX_BYTES,
+             cancel: Event | None = None) -> BoundPlanBytes:
     _check_deadline(scope.repository)
     if len(data) > max_bytes:
         raise DependencyLimit("Artifact exceeds resource limit.")
@@ -376,6 +378,8 @@ def _publish(binding: _Binding, scope: LessonGitScope, data: bytes, prefix: str,
     name = f"{prefix}-{pin}.json"
     path = str(Path(binding.state.path) / name)
     def before_publish() -> None:
+        if cancel is not None and cancel.is_set():
+            raise CancelledError
         _check_deadline(scope.repository)
     def current() -> None:
         _check_deadline(scope.repository)

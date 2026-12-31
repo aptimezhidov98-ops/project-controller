@@ -1752,6 +1752,60 @@ late collisions and deleted targets do not inherit old links. No artifact
 schema, default profile or general resource limit changes. Check
 `python -B -m unittest discover -s tests -p "test_dependency_reuse.py"`.
 
+#### Managed map session and retained recovery (internal worker entry)
+
+`dependency_session.managed_map(project, state_dir, profile=profile,
+policy=AnalysisPolicy(128, 25, (0.25, 1.0)), byte_budget=budget, cancel=event)`
+connects the actual inventory, managed analysis, graph build and verified
+selection operations. `project` is the registered local Project and `state_dir`
+is its existing separate private map directory. The explicit graph byte budget
+is unchanged by this coordinator. Consume the iterator on a worker; on pause
+or cancellation set the Event and consume its terminal update (or close the
+iterator before abandoning it). Inventory now also checks cancellation per
+Git listing record, page and before publication. An already active bounded
+operation may finish. No Tk integration is claimed by this worker API.
+
+A small `dependency-session-v1-<profile>.json` receipt, bound to project ID,
+physical directory identities and exact analyzer, retains the independently
+confirmed inventory/checkpoint, last verified selection and any candidate
+pending publication. It uses existing private file reads, staged checked
+atomic replacement and a cooperating per-profile process lock. It stores no
+source, facts or graph rows. A new HEAD uses only the independently retained
+complete prior; `resume=True` is solely the same HEAD's retained work.
+No discovered artifact or arbitrary current pointer authorizes resumption.
+If a receipt is missing, incompatible or damaged, the program refuses to
+adopt an existing pointer and leaves that graph and its artifacts intact.
+Use a separate fresh private state directory for a new incompatible analyzer;
+no automatic migration or deletion of old artifacts is performed.
+
+On an interrupted graph selection, the next session verifies the exact
+pending candidate, complete fact chain and matching pointer before retaining
+it; if HEAD advanced, the recovered snapshot is explicitly historical, not
+current. Before accepting normal publication, its already verified graph,
+inventory, complete fact and pointer stamps plus original Git scope are
+reconfirmed at the staged receipt CAS boundary, not by reparsing sources.
+A provisional receipt retains one previous verified graph pin until the
+candidate and replacement have been confirmed. Interrupted or failed
+acceptance therefore exposes the predecessor, not an unconfirmed candidate.
+Even a settled receipt is not enough to claim a current verified selection:
+on reopening, confirm its complete fact chain as well as graph and pointer.
+When selecting a new predecessor, verify the most recent candidate and, if
+it is damaged, retain the independently verified older graph instead; the
+chosen predecessor's verified stamps also remain guarded through staging.
+No list of older graphs is searched or retained in the receipt.
+If the old pointer is unchanged, it reports `publication_not_selected` and
+clears only that pending intent; a later explicit Continue can use the
+complete checkpoint. A conflicting/unconfirmed selection is not replayed.
+`open_saved_graph` reads only the independently retained last verified graph;
+it can be historical, and current freshness must be checked separately.
+Counters from each analysis update describe only the verified prefix:
+parsed files and parsed files with issues, nonparsed statuses, total and skip
+reasons; `parsed` does not mean all links were established. While a new input
+is being listed there is no invented progress percentage or old cursor.
+Test the worker with `python -B -m unittest discover -s tests -p
+"test_dependency_session.py"`. UI controls, bounded Tk progress delivery and
+native Windows manual acceptance remain separate work.
+
 Pass `step_seconds` explicitly to graph building, opening, observation or
 publication for bounded work between verified progress points. The final
 selection still has to finish its checks within the current deadline.
