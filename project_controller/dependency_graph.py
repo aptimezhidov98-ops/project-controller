@@ -56,6 +56,9 @@ def _valid_edge(row: Record, profile: DependencyProfile, *, candidate: bool) -> 
     if candidate:
         return (row["kind"] == "candidate_import" and row["evidence"] == "unconfirmed_lexical_candidate"
                 and source["name"] == target["name"] == "<module>")
+    if profile.scoped_calls and row["kind"] == "call" and "." in target["name"]:
+        if source["path"] != target["path"] or "<locals>" not in target["name"].split("."):
+            return False
     return (row["evidence"] == "unique_lexical_not_runtime"
             and ((row["kind"] == "import" and source["name"] == "<module>")
                  or (row["kind"] == "call" and target["name"] != "<module>")))
@@ -82,7 +85,7 @@ def _symbols(files: list[Record], profile: DependencyProfile) -> tuple[dict[tupl
         for name, start, end, conditional in file["functions"]:
             function = _node(file, name, [start, end], profile=profile)
             by_file[label, name] = function
-            if module and file["unique_module"] and not conditional and "." not in name:
+            if module and file["unique_module"] and not conditional and ("." not in name or (profile.scoped_calls and "<locals>" in name.split("."))):
                 functions[module, name] = function
     return by_file, modules, functions
 

@@ -1549,14 +1549,13 @@ parse metadata; unreadable/unparsed slots are observed again. The default
 `--profile compact` uses the existing 4,096 lexical tokens per Python file.
 Explicit `--profile broad` raises **only** that per-file budget to 6,144 tokens;
 both use the same definition, grammar, source-byte, file, nesting,
-f-string, edge, artifact and deadline bounds. The lexical-v5 analyzer observes
+f-string, edge, artifact and deadline bounds. The lexical-v7 analyzer observes
 scoped definition locations over the whole already bounded AST without
 scoring or hashing function bodies. At most 128 definitions per file are
 retained in qualified-name order; additional definitions make the file
 incomplete (`function_limit`), not a claim that omitted definitions or their
 connections are absent. A repeated function/class identity anywhere in the
-bounded AST remains ambiguous, including after the retained prefix. Existing
-whole-tree lexical binding checks still apply; other source/quality commands
+bounded AST remains ambiguous, including after the retained prefix. Whole-scope lexical binding and mutation checks still apply; other source/quality commands
 retain their original 64-definition limit. For each admitted AST the map
 retains all safe observed import rows and members (original member order), and
 all eligible lexical call occurrences, without the former 128-fact truncation.
@@ -1569,10 +1568,10 @@ and stops before constructing an excess edge. If the artifact budget cannot
 fit another complete file's metadata, that file is omitted as unexamined;
 a graph/artifact resource failure cannot publish a new confirmed report.
 Both profiles have distinct exact runtime analyzer and node IDs, including
-those for unchanged files. Old lexical-v3/v4 artifacts (with their earlier
-fact/definition bounds) remain readable via pinned `dependency-links` only
-with the exact runtime and matching companion; rebuild under v5 rather than
-relabel or reuse an old index/suggestion.
+those for unchanged files. Old lexical-v3/v4/v5 artifacts (compact/broad) and lexical-v6 (large) remain
+readable via pinned `dependency-links` only with their exact runtime and
+matching companion. Rebuild under v7 rather than relabel or reuse an old
+index/suggestion. The analysis profiles and all existing limits are unchanged.
 Choose a fresh build for another profile or interpreter; a `--previous` index or
 `--suggestions` envelope with a different analyzer is refused before source
 blob reads. There is no implicit downgrade, migration or fallback.
@@ -1649,9 +1648,38 @@ imports remain separate. Each new tree requires its own checkpoint and
 fresh resolution, including unchanged callers. Previous pins describe
 historical trees and are never merged into the current graph.
 
+The v7 lexical analyzer records per-module/function/class bindings across the
+whole admitted AST, including competing assignments. Direct uniquely bound
+imports and local definitions may supply a target. It observes reachable
+try/except/else/finally, if/else, with, loop, method and nested function
+bodies; literal dead branches, short circuits and abrupt exits do not produce
+call evidence. Known built-in literal containers distinguish empty, nonempty
+and unpack-only unknown cases; a nonempty loop's abrupt exit cannot also
+reach its else suite. A provably unreachable definition is marked uncertain
+(`unreachable_definition`). Exact lexical nested calls can target a retained
+`<locals>` qualified definition only within the same file. A decorated nested
+binding remains uncertain, although its lexical body can be observed. Methods
+are known sources, not proof of receiver dispatch. Conditional bindings, global/nonlocal
+declarations, wildcard/dynamic namespace access, namespace ambiguity,
+unresolved object/member dispatch and unobserved scopes remain conservative.
+Simple name alias/unpacking and imported package member paths are tracked only
+to invalidate possibly changed members, not infer calls. One explicit
+unshadowed read-only `vars(obj).values()` comprehension iterator is not a
+namespace write or escaped dict; other reflective uses still block lexical
+calls. Lambdas/comprehension executions, complex dynamic object flow (including
+aliases routed through arbitrary container lookups), arbitrary exception
+semantics and runtime ordering are not inferred. Stored spans
+remain exact start/end lines (not columns); the tests also check AST
+occurrence columns. This is static lexical evidence only, not a proof of
+runtime execution or all dependencies. The existing per-file/edge/artifact
+limits and bounded public reply remain in place.
+
 Keep the returned GraphPin independently. Pass it to
 `dependency_snapshot.open_graph(repository_path, state_dir, pin)` to check
-the complete v2 manifest and page chain before use. Each reference records
+the complete v2 manifest and page chain before use. A prior supported exact-
+runtime analyzer can be read explicitly with `historical=True`; the observed
+`graph.analyzer` identifies it. That read-only mode cannot authorize resume,
+reuse, current selection or publication. Each reference records
 a start row, count, byte size and digest. Each page holds at most 20,000
 records and 16 MiB. Edges precede their source file summary and can cross
 page boundaries. Identical edges count once even across a page break.
@@ -1884,7 +1912,8 @@ before deciding what to do. The move may already have succeeded.
 Use `open_current_graph(repository_path, state_dir, trusted=pin)` only with
 an independently retained pin. A pointer and its checksum alone do not
 establish trust. A stale selection or changed HEAD fails the current read.
-A historical graph remains readable by its original pin with `open_graph`.
+A historical graph remains readable by its original pin with `open_graph`;
+for an older analyzer explicitly use `historical=True`.
 To bypass the cache, pass `trusted=None` and skip publication. To regenerate
 graph pages from verified facts without replacing existing objects, pass
 `rebuild=True` to `build_graph` and retain the new pin. Damaged facts need
