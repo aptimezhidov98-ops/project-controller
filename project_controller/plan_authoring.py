@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from .ci_admission import ci_policy_digest
 from .github import GitHubError, is_literal_branch_ref, validate_repository
 from .project_plan_view import PlanObservation, PlanViewError, read_observed_plan
-from .quality_manifest import is_change_set_mode
+from .quality_modes import supports_criteria_review
 from .task_plan import (
     MANUAL_CRITERIA_REVIEW,
     MANUAL_REPAIR_LIMIT,
@@ -134,7 +134,7 @@ def configure_manual_review_options(task: TaskDefinition, repair_limit: int | No
     if type(all_criteria) is not bool:
         raise PlanViewError("Выберите режим ручного ревью критериев.")
     inputs = dict(task.inputs)
-    if all_criteria and not is_change_set_mode(inputs.get("quality_mode")):
+    if all_criteria and not supports_criteria_review(inputs.get("quality_mode")):
         raise PlanViewError("Обязательные отметки всех критериев требуют режима многофайловой проверки Python.")
     for key, value in ((MANUAL_REPAIR_LIMIT, None if repair_limit is None else str(repair_limit)),
                        (MANUAL_CRITERIA_REVIEW, "all" if all_criteria else None)):

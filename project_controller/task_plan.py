@@ -7,6 +7,7 @@ from typing import TypedDict
 
 from .json_input import LocalJSONDepthError, decode_local_json
 from .local_file import LocalFileError, read_local_bytes
+from .quality_modes import supports_criteria_review
 
 MAX_BYTES = 256 * 1024
 MAX_DEPTH = 64
@@ -169,11 +170,7 @@ def criteria_review_required(task: dict) -> bool:
 
 def _validate_criteria_mode(task: dict) -> None:
     if MANUAL_CRITERIA_REVIEW in task["inputs"]:
-        # quality_manifest already uses the plan schema; resolve its mode only
-        # at validation time, without introducing a top-level import cycle.
-        from .quality_manifest import is_change_set_mode
-
-        _require(criteria_review_required(task) and is_change_set_mode(task["inputs"].get("quality_mode")))
+        _require(criteria_review_required(task) and supports_criteria_review(task["inputs"].get("quality_mode")))
 
 
 def criteria_check_template(task: dict) -> list[dict]:
