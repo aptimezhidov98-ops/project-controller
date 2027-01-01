@@ -6,9 +6,11 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from functools import partial
+from typing import cast
 
 from .admission import ReviewedChecks, read_reviewed_checks
 from .change_set_report import criteria_review_summary, empty_result_view, result_view
+from .change_set_result import FileResult
 from .ci_admission import CIProof, unknown_ci_request
 from .github import GitHubError
 from .handoff import looks_sensitive
@@ -225,6 +227,52 @@ def render_review_card(card: dict, *, cli: bool = False) -> str:
     return text
 
 
+def _contract_review(report: dict[str, object]) -> dict[str, object]:
+    """Project only observations already established for this exact review target."""
+    fields = {"file", "verdict", "reason", "lines", "omitted", "issues", "import_verdict", "compilation"}
+    files = cast(list[FileResult], report["files"])
+    mandatory = {key: report[key] for key in ("verdict", "reason", "rule", "findings", "ci", "review_status")}
+    mandatory["repair_draft_available"] = report["repair_draft"] is not None
+    instructions = {
+        "imports_consumers_compatibility": (
+            "Inspect imports and dependency directions, callers, consumers and compatibility for every scoped file, "
+            "including test helpers. Missing map links do not establish absence of dependencies."),
+        "structure_documentation": (
+            "Review module responsibilities, clarity, complexity, duplication and consistency of documentation "
+            "with the changed contracts. Inspect relevant consumers and documents independently."),
+        "error_paths": (
+            "Inspect failure paths, recovery and relevant negative tests for the changed contracts. "
+            "Record missing or unverified cases; this card runs no tests."),
+        "test_behavior": (
+            "Review actual test behavior, assertions and affected coverage. Lexical test definitions, compilation "
+            "and CI status alone do not prove coverage or correctness; run only explicitly authorized trusted tests."),
+    }
+    return {
+        "kind": "manual_contract_review_v1", "status": "advisory_only", "snapshot": "response_template",
+        "authority": "not_evaluated", "scope": "requirements.scope", "mandatory": mandatory,
+        "file_scope": "observed_local_rule_and_compilation_if_required",
+        "files": [{key: value for key, value in item.items() if key in fields} for item in files],
+        "checks": {key: {"status": "unverified", "scope": "requirements.scope", "instruction": instruction}
+                   for key, instruction in instructions.items()},
+    }
+
+
+def _with_contract_review(card: dict, report: dict[str, object]) -> tuple[dict, str]:
+    # The original card already fits the legacy GUI limit. Optional additions
+    # must also fit compact ASCII (CLI); never drop the original card or report.
+    full = _contract_review(report)
+    omitted = {"status": "omitted", "reason": "card_output_limit", "mandatory_verdict": report["verdict"],
+               "next_step": "inspect_full_result_and_manually_review_contracts"}
+    for brief, status in ((full, "included"), (omitted, "omitted_output_limit")):
+        expanded = {**card, "contract_review": brief}
+        try:
+            render_review_card(expanded, cli=True)
+        except (ValueError, UnicodeError):
+            continue
+        return expanded, status
+    return card, "omitted_output_limit"
+
+
 def review_card(target: ReviewTarget, *, io: ReviewIO | None = None) -> tuple[dict[str, object], int]:
     """Describe the exact existing result and the response contract, not a review."""
     report, reason, observation = _observe(target, io)
@@ -248,7 +296,8 @@ def review_card(target: ReviewTarget, *, io: ReviewIO | None = None) -> tuple[di
         except (ValueError, UnicodeError):
             reason = "review_card_limit"
         else:
-            card = candidate
+            card, status = _with_contract_review(candidate, report)
+            report["contract_review_status"] = status
     report.update(review_card=card, review_card_reason=reason)
     return report, 0 if card is not None else 4
 

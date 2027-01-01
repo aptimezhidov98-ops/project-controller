@@ -39,6 +39,7 @@ class ReviewCard:
     bundle: ReviewBundle
     task_id: str
     text: str
+    advisory_omitted: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,7 @@ def selected_review_card(bundle: ReviewBundle, task_id: str) -> ReviewCard:
         read_observed_plan(bundle.project, bundle.plan)
         text = render_review_card(card)
     require_project_available(bundle.project)
-    return ReviewCard(bundle, task_id, text)
+    return ReviewCard(bundle, task_id, text, report.get("contract_review_status") == "omitted_output_limit")
 
 
 def selected_ci_card(bundle: ReviewBundle, task_id: str, ids: Sequence[str]) -> ReviewCard:
