@@ -54,7 +54,13 @@ if phase == 'receipt':
     receipt._move = provisional
 else:
     pub._move = crash
-list(managed_map(project, state, profile='compact', policy=AnalysisPolicy(1, 25, ()), byte_budget=1<<22))
+last = None
+for last in managed_map(project, state, profile='compact', policy=AnalysisPolicy(1, 25, ()), byte_budget=1<<22):
+    pass
+# Reaching this point means the intended forced exit never happened.
+print(json.dumps({"stage": last.stage if last else None, "reason": last.reason if last else None,
+                  "last_good_present": bool(last and last.last_good is not None)}), file=sys.stderr, flush=True)
+sys.exit(74)
 """
 
 
@@ -133,10 +139,23 @@ class SessionTests(unittest.TestCase):
         return pub.observe_publication(*self.paths, profile="compact")
 
     def crash(self, phase):
+        def receipt_bytes():
+            try:
+                return self.receipt.read_bytes()
+            except OSError:
+                return None
+        prior = receipt_bytes()
         result = subprocess.run([sys.executable, "-B", "-c", _CRASH, str(self.state), phase],
                                 input=json.dumps(asdict(self.project)).encode(), capture_output=True,
                                 check=False, timeout=60)
-        self.assertEqual(result.returncode, {"before": 71, "after": 72, "receipt": 73}[phase], result.stderr)
+        expected = {"before": 71, "after": 72, "receipt": 73}[phase]
+        message = result.stderr
+        if result.returncode != expected:
+            current = receipt_bytes()
+            unchanged = prior == current if prior is not None and current is not None else None
+            message = (f"{result.stderr!r}; prior_receipt_observed={prior is not None}; "
+                       f"prior_receipt_unchanged={unchanged}")
+        self.assertEqual(result.returncode, expected, message)
 
     def test_inventory_cancellation_stops_before_manifest_on_non_python_record(self):
         raw = self.t.blob(b"notes")
@@ -206,6 +225,48 @@ class SessionTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in parses.call_args_list], ["b.py"])
         self.assertEqual(self.saved().pin.inventory, new)
         self.assertEqual(dict(done.analysis.counts)["parsed"], 3)
+
+    def test_unexpected_crash_fixture_return_distinguishes_timeout_and_boundary(self):
+        old = self.t.commit(self.t.t.ordinary(1))
+        self.assertEqual(list(self.run_map())[-1].stage, "complete")
+        before = self.receipt.read_bytes()
+        self.t.commit(self.t.t.ordinary(2), parent=old)
+        import_line = "from project_controller.dependency_session import managed_map\n"
+        self.assertIn(import_line, _CRASH)
+        expire = """
+from project_controller import git_change_inventory as git
+read_deadline = git.LocalGit._read_deadline
+def expired(repository):
+    repository.deadline = git.monotonic() - 1
+    return read_deadline(repository)
+git.LocalGit._read_deadline = expired
+"""
+        run = subprocess.run
+        marker = self.state.parent / "objects"
+        for reason, source in (
+            ("git_timeout", _CRASH.replace(import_line, import_line + expire)),
+            ("unconfirmed_input", _CRASH),
+        ):
+            with self.subTest(reason=reason):
+                def child(command, *, selected_source=source, **kwargs):
+                    self.assertEqual(command[3], _CRASH)
+                    return run([*command[:3], selected_source, *command[4:]], **kwargs)
+                if reason == "unconfirmed_input":
+                    marker.mkdir()
+                try:
+                    with patch.object(subprocess, "run", side_effect=child), self.assertRaises(AssertionError) as caught:
+                        self.crash("receipt")
+                finally:
+                    if marker.exists():
+                        marker.rmdir()
+                self.assertEqual(self.receipt.read_bytes(), before)
+                message = str(caught.exception)
+                self.assertIn("74 != 73", message)
+                self.assertIn('"stage": "stopped"', message)
+                self.assertIn('"reason": "' + reason + '"', message)
+                self.assertIn('"last_good_present": false', message)
+                self.assertIn("prior_receipt_unchanged=True", message)
+                self.assertNotIn(str(self.state), message)
 
     def test_real_crash_before_and_after_selection_does_not_replay_or_lose_last_good(self):
         old = self.t.commit(self.t.t.ordinary(2))

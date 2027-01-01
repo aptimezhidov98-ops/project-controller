@@ -10,8 +10,9 @@ from unittest.mock import patch
 import test_diff_coverage as git_fixture
 from test_plan_local import run_cli
 
-from project_controller import lesson_git_scope
+from project_controller import dependency_map, lesson_git_scope
 from project_controller.git_change_inventory import LocalGit
+from project_controller.task_plan import is_input_revision
 
 
 def observed_listing(entries, limit=512):
@@ -55,10 +56,25 @@ class DependencyMapTests(unittest.TestCase):
         }.items():
             self.repo.put(path, body)
         self.base = self.repo.commit()
+        self._unconfirmed_reports = []
 
     def call(self, revision, *extra, code=None, repo=None, state=None):
-        rc, out, err = run_cli("dependency-map", "--repository", repo or self.repo.root,
-                               "--state-dir", state or self.state, "--commit", revision, "--full", *extra)
+        observe = dependency_map._observe
+        category = None
+        def observed(args):
+            nonlocal category
+            try:
+                return observe(args)
+            except dependency_map._ERRORS as error:
+                # The CLI intentionally redacts exceptions. Keep a safe,
+                # fixture-local category without exposing paths or payloads.
+                category = type(error).__name__
+                if type(error) is ValueError and error.args == ("Private state intersects a possible Git boundary.",):
+                    category = "state_git_boundary"
+                raise
+        with patch.object(dependency_map, "_observe", new=observed):
+            rc, out, err = run_cli("dependency-map", "--repository", repo or self.repo.root,
+                                   "--state-dir", state or self.state, "--commit", revision, "--full", *extra)
         self.assertEqual(err, "", out)
         if code is not None:
             self.assertEqual(rc, code, out)
@@ -68,13 +84,49 @@ class DependencyMapTests(unittest.TestCase):
         self.assertNotIn(str(self.root), out)
         self.assertNotIn("secrets/private.py", out)
         self.assertNotIn("PRIVATE_LITERAL", out)
+        if category is not None:
+            self._unconfirmed_reports.append((report, category))
         return report
 
     def index(self, report):
         pin = report["index_sha256"]
+        if not is_input_revision(pin):
+            category = next((label for failed, label in self._unconfirmed_reports if failed is report), "unavailable")
+            reason = report.get("reason")
+            if reason not in ("resource_limit", "index_or_observation_unconfirmed"):
+                reason = "unavailable"
+            self.fail(f"Dependency index not confirmed: reason={reason} category={category}")
         path = self.state / f"dependency-map-{pin}.json"
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), pin)
         return path, pin
+
+    def test_missing_index_reports_actual_refusal_before_read_and_preserves_prior_artifacts(self):
+        from time import monotonic
+
+        first = self.call(self.base, code=4)
+        self.index(first)
+        before = {p.name: p.read_bytes() for p in self.state.iterdir()}
+        with patch.object(dependency_map, "monotonic", lambda: monotonic() + 26):
+            timeout = self.call(self.base, code=4)
+        marker = self.root / "objects"
+        marker.mkdir()
+        try:
+            blocked = self.call(self.base, code=4)
+        finally:
+            marker.rmdir()
+        for report, reason, category in (
+            (timeout, "resource_limit", "StepExpired"),
+            (blocked, "index_or_observation_unconfirmed", "state_git_boundary"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertIsNone(report["index_sha256"])
+                with (patch.object(Path, "read_bytes", side_effect=AssertionError("unexpected index read")),
+                      self.assertRaises(AssertionError) as caught):
+                    self.index(report)
+                self.assertIn("reason=" + reason, str(caught.exception))
+                self.assertIn("category=" + category, str(caught.exception))
+                self.assertNotIn(str(self.root), str(caught.exception))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.state.iterdir()})
 
     def test_large_historical_tree_publishes_and_reopens_only_after_verified_listing(self):
         import subprocess
