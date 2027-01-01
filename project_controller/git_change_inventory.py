@@ -125,7 +125,14 @@ def _consume_git(executable: str, root: Path, args: tuple[str, ...], consume: Ca
             raise InventoryError("Cannot read local Git output.")
         with ThreadPoolExecutor(max_workers=1) as reader:
             try:
-                pending = reader.submit(consume, stream)
+                try:
+                    pending = reader.submit(consume, stream)
+                except RuntimeError as error:
+                    # CPython reports a failed native thread start as this exact error.
+                    # Do not relabel an unrelated executor or consumer failure as unavailable Git.
+                    if error.args != ("can't start new thread",):
+                        raise
+                    raise InventoryError("Local Git reader could not start.") from error
                 output = pending.result(timeout=max(0, deadline - monotonic()))
                 if process.wait(timeout=max(0, deadline - monotonic())) != 0:
                     raise InventoryError("Local Git could not read the pinned objects.")

@@ -1,12 +1,17 @@
 """Public CLI cases for advisory Python complexity on two pinned Git commits."""
 
 import json
+import threading
 import unittest
+from unittest.mock import patch
 
 import test_diff_assessment as assessment
 import test_diff_coverage as inventory
 import test_gate_local as gate
+from test_plan_local import run_cli
 from test_quality_python import FILE
+
+from project_controller import python_function_inventory
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for local change comparison")
@@ -109,6 +114,82 @@ class DiffComplexityTests(unittest.TestCase):
         ordinary = fixture.assess(result, 3, *flags)
         self.assertEqual(compared.pop("complexity")["status"], "measured")
         self.assertEqual(compared, ordinary)
+
+    def test_optional_reader_start_failure_keeps_all_three_mandatory_verdicts(self):
+        for status, expected_code in (("blocked", 3), ("recheck", 4), ("verified_for_scope", 0)):
+            with self.subTest(status=status):
+                self.assert_optional_reader_failure(status, expected_code)
+
+    def assert_optional_reader_failure(self, status, expected_code):
+        fixture = assessment.DiffAssessmentTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        result = fixture.change_two(second=gate.FORBIDDEN if status == "blocked" else gate.CLEAR)
+        if status == "blocked":
+            pins = fixture.pin(fixture.evidence(result, assessment.SECOND, gate.FORBIDDEN, approved=False))
+        else:
+            evidence = [fixture.evidence(result, FILE, gate.CLEAR)]
+            if status == "verified_for_scope":
+                evidence.append(fixture.evidence(result, assessment.SECOND, gate.CLEAR))
+            pins = fixture.pin(*evidence)
+        args = ("diff-coverage", "--repository", fixture.repo.root, "--base", fixture.base,
+                "--result", result, *pins, "--assess-change")
+        git_status = fixture.repo.git("status", "--porcelain")
+        before = {p.name: p.read_bytes() for p in (fixture.repo.root / "evidence").iterdir()}
+        code, out, error = run_cli(*args)
+        self.assertEqual((code, error), (expected_code, ""))
+        plain = json.loads(out)
+        self.assertEqual(plain["assessment"]["status"], status)
+        self.assertEqual((plain["acceptance"], plain["authorization"]), ("not_evaluated", "not_evaluated"))
+        self.assertEqual(bool(plain["assessment"]["repair_draft"]), status == "blocked")
+        if status == "blocked":
+            self.assertEqual(plain["assessment"]["repair_draft"]["status"], "prepared")
+        read = python_function_inventory.read_syntax
+        failed = False
+
+        def fail_first_read(*read_args, **kwargs):
+            nonlocal failed
+            if failed:
+                return read(*read_args, **kwargs)
+            failed = True
+            # The normal Git reader and subprocess still run; only native thread startup fails.
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                return read(*read_args, **kwargs)
+
+        with patch.object(python_function_inventory, "read_syntax", side_effect=fail_first_read):
+            try:
+                code, out, error = run_cli(*args, "--compare-complexity")
+            except RuntimeError as err:
+                self.fail(f"Optional reader failure discarded the mandatory assessment: {err}")
+        self.assertEqual((code, error), (expected_code, ""))
+        report = json.loads(out)
+        advice = report.pop("complexity")
+        self.assertEqual(report, plain)
+        self.assertEqual(advice["status"], "partial")
+        rows = {r["path"]: r for r in advice["files"]}
+        self.assertEqual(rows[FILE], {"path": FILE, "status": "unverified", "reason": "source_unavailable",
+                                     "functions": []})
+        self.assertEqual(rows[assessment.SECOND]["status"], "compared")
+        self.assertEqual(fixture.repo.git("status", "--porcelain"), git_status)
+        self.assertEqual({p.name: p.read_bytes() for p in (fixture.repo.root / "evidence").iterdir()}, before)
+
+    def test_mandatory_reader_start_failure_cannot_create_an_assessment(self):
+        fixture = assessment.DiffAssessmentTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        result = fixture.change_two()
+        pins = fixture.pin(*(fixture.evidence(result, path, gate.CLEAR) for path in (FILE, assessment.SECOND)))
+        args = ("diff-coverage", "--repository", fixture.repo.root, "--base", fixture.base,
+                "--result", result, *pins, "--assess-change", "--compare-complexity")
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            try:
+                code, out, error = run_cli(*args)
+            except RuntimeError as err:
+                self.fail(f"Mandatory reader failure escaped the controlled inventory error: {err}")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("reader", error)
+        self.assertNotIn(str(fixture.repo.root), error)
+        self.assertNotIn("Traceback", error)
 
     def test_metric_counts_named_syntax_without_running_async_body(self):
         self.repo.put(FILE, b"async def score(xs):\n    return xs\n")
