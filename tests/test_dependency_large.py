@@ -107,8 +107,12 @@ class LargeModuleTests(unittest.TestCase):
                     ("parser_result_limit", b""), (None, b"not-json"), (None, b'{"status":"parsed"}')]
         for failure, payload in expected:
             with self.subTest(failure=failure, payload=payload):
-                with patch.object(dependency_large, "_collect", return_value=(failure, payload)):
+                # Inject the worker reply, not the collector which owns the
+                # real child and reader cleanup.
+                with patch.object(dependency_large, "_receive", return_value=(failure, payload)) as received:
                     report = self.fixture.call(commit, "--profile", "large", code=4)
+                received.assert_called_once()
+                self.assertIsNotNone(received.call_args.args[0].poll(), "test parser worker was not reaped")
                 rows = self.files(report)
                 self.assertEqual(rows["pkg/a.py"]["issues"], [failure or "parser_failed"])
                 self.assertEqual(rows["pkg/a.py"]["functions"], [])
