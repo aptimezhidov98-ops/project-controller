@@ -27,9 +27,15 @@ from .handoff import format_handoff
 from .history import capture_baseline, compare_and_save
 from .history_attempts import ATTEMPT_DETAILS
 from .journal import journal_command
-from .json_input import unambiguous_loads
 from .lessons import lessons_command
 from .log_brief import log_brief_command
+from .model_policy import (
+    ModelPolicyLoadError,
+    PolicyLimits,
+    PolicyLimitsError,
+    load_model_policy,
+    parse_policy_limits,
+)
 from .next_action import next_action
 from .plan import plan_command
 from .quality import quality_command
@@ -148,6 +154,24 @@ def _review_effort(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     return requested[0]
 
 
+def _add_policy_limits_argument(parser: argparse.ArgumentParser, argv: list[str]) -> None:
+    if any(arg in ("-h", "--help", "--policy-limits") or arg.startswith("--policy-limits=") for arg in argv):
+        parser.add_argument("--policy-limits", nargs=2, action="append", metavar=("BYTES", "DEPTH"),
+                            help="explicit finite expanded policy bounds (default: 1048576 bytes, depth 128)")
+
+
+def _policy_limits(parser: argparse.ArgumentParser, args: argparse.Namespace) -> PolicyLimits:
+    selected = getattr(args, "policy_limits", None)
+    if selected is None:
+        return PolicyLimits()
+    if len(selected) != 1:
+        parser.error("--policy-limits may be given only once")
+    try:
+        return parse_policy_limits(selected[0])
+    except PolicyLimitsError as error:
+        parser.error(f"--policy-limits: {error}")
+
+
 def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="project_controller recommend", description="Suggest a model from a local policy."
@@ -155,6 +179,7 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("task", choices=TASK_MINIMUM)
     parser.add_argument("--policy", type=Path, required=True, metavar="FILE")
     parser.add_argument("--minimum-effort", choices=EFFORT_ORDER)
+    _add_policy_limits_argument(parser, argv)
     parser.add_argument("--format", choices=("json", "text"), default="json")
     # Keep old argument diagnostics byte-identical unless help or this option
     # was explicitly requested. In particular, --s is not an implicit opt-in.
@@ -187,13 +212,14 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     args.review_effort = _review_effort(parser, args)
     args.choice = _manual_choice(parser, args)
     args.snapshot = _snapshot_selection(parser, args)
+    args.limits = _policy_limits(parser, args)
     return args
 
 
 def recommend_command(argv):
     args = _recommend_arguments(argv)
     try:
-        policy = unambiguous_loads(args.policy.read_text(encoding="utf-8-sig"), reject_constants=True)
+        policy = load_model_policy(args.policy, limits=args.limits)
         if args.spent is None:
             result = recommend(args.task, policy, args.minimum_effort)
         else:
@@ -206,6 +232,16 @@ def recommend_command(argv):
     except KeyboardInterrupt:
         print("project-controller: interrupted", file=sys.stderr)
         return 130
+    except ModelPolicyLoadError as error:
+        message = str(error)
+        if error.reason in ("size", "depth"):
+            message += (f" Selected bounds: {args.limits.max_bytes} bytes, depth {args.limits.max_depth}. "
+                        "Choose --policy-limits BYTES DEPTH explicitly if needed.")
+        print(f"project-controller: {message}", file=sys.stderr)
+        return 1
+    except MemoryError:
+        print("project-controller: Insufficient resources to evaluate the selected policy.", file=sys.stderr)
+        return 1
     except (OSError, ValueError) as error:
         print(f"project-controller: {error}", file=sys.stderr)
         return 1
