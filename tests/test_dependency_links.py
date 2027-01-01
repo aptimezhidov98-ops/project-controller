@@ -53,6 +53,62 @@ class DependencyLinksTests(unittest.TestCase):
         self.assertEqual(result["authority"], "not_evaluated")
         return result
 
+    def summary(self, report, **kwargs):
+        from dataclasses import replace
+
+        from project_controller.dependency_links import OPERATION, run_operation
+        request = replace(self.request(report, **kwargs), evidence_summary=True)
+        return run_operation(OPERATION, request)
+
+    def test_summary_separates_static_evidence_from_execution_and_changes(self):
+        file, pin, tree = report = self.report()
+        with patch.object(dependency_graph, "resolve", side_effect=AssertionError("unexpected rebuild")):
+            value = self.summary(report)
+            code, out, err = run_cli("dependency-links", "--repository", self.repo.root, "--state-dir", self.state,
+                                     "--tree", tree, "--report", file, pin, "--path", "pkg/use.py",
+                                     "--symbol", "wrapper", "--evidence-summary")
+        self.assertEqual((code, err, json.loads(out)), (4, "", value))
+        self.assertLessEqual(len(out.replace("\n", "\r\n").encode()), 4096)
+        self.assertNotIn("links", value)
+        self.assertNotIn("evidence_summary", self.call(report))
+        self.assertEqual((value["runtime"], value["authority"]), ("not_observed", "not_evaluated"))
+        facts = value["evidence_summary"]
+        self.assertEqual((facts["static_imports"], facts["lexical_calls"], facts["test_references"]), (1, 2, 2))
+        self.assertEqual(facts["file_change"], "no_comparison")
+        self.assertEqual(facts["refutation"], "not_evaluated")
+        self.repo.put("pkg/use.py", b"from pkg.core import calculate\ndef wrapper(): return calculate()\n")
+        self.repo.put("config.json", b"{}")
+        updated = self.report(self.repo.commit(), "--previous", *self.fixture.index(json.loads(file.read_bytes())))
+        new = self.summary(updated)
+        self.assertEqual(new["coverage"]["shared_resources"], "changed_unexamined")
+        self.assertEqual(new["evidence_summary"]["file_change"], "modified")
+        self.assertEqual(new["status"], "incomplete")
+        self.assertEqual(self.summary(report)["freshness"], "historical_commit")
+        self.assertNotIn("evidence_summary", self.summary(report, symbol="unknown"))
+
+    def test_summary_cannot_cross_project_or_continue_a_detail_page(self):
+        from dataclasses import replace
+
+        from project_controller.dependency_links import OPERATION, run_operation
+        report = self.report()
+        other = maps.DependencyMapTests()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        self.assertEqual(self.summary(report, repository=other.repo.root)["status"], "recheck")
+        request = replace(self.request(report), evidence_summary=True, continuation="1.1." + "a"*64)
+        self.assertEqual(run_operation(OPERATION, request)["reason"], "invalid_request")
+
+    def test_summary_cli_rejects_repeated_flag_and_detail_continuation(self):
+        file, pin, tree = self.report()
+        for extra in (("--evidence-summary",), ("--continuation", "1.1." + "a"*64)):
+            with self.subTest(extra=extra), patch("project_controller.dependency_links.run_operation", return_value={"status": "observed"}) as run:
+                rc, output, error = run_cli("dependency-links", "--repository", self.repo.root, "--state-dir", self.state,
+                                            "--tree", tree, "--report", file, pin, "--path", "pkg/use.py",
+                                            "--symbol", "wrapper", "--evidence-summary", *extra)
+                self.assertEqual((rc, output), (2, ""))
+                self.assertTrue(error)
+                run.assert_not_called()
+
     def test_exact_cli_core_mock_parity_incident_links_and_no_reanalysis(self):
         report = self.report(None, "--focus", "pkg/core.py")
         from project_controller.dependency_links import run_operation
@@ -133,6 +189,10 @@ class DependencyLinksTests(unittest.TestCase):
         self.repo.put("pkg/use.py", b"from pkg import core\ndef wrapper():\n    return core.calculate()\n")
         changed = self.repo.commit()
         later = self.report(changed, "--previous", *self.fixture.index(json.loads(suggested[0].read_bytes())))
+        summary = self.summary(later)["evidence_summary"]
+        self.assertGreater(summary["historical_links"], 0)
+        self.assertGreater(summary["file_candidates"], 0)
+        self.assertEqual((summary["stale_file_suggestions"], summary["suggestions"]), (1, 0))
         value = self.call(later)
         self.assertGreater(value["counts"]["candidate_context"]["total"], 0)
         self.assertGreater(value["counts"]["historical"]["total"], 0)
@@ -278,6 +338,8 @@ class DependencyLinksTests(unittest.TestCase):
         revision = self.repo.commit()
         report = self.report(revision)
         value = self.call(report, path="pkg/core.py", symbol="calculate")
+        facts = self.summary(report, path="pkg/core.py", symbol="calculate")["evidence_summary"]
+        self.assertEqual((facts["static_imports"], facts["lexical_calls"]), (25, 25))
         self.assertEqual(value["counts"]["lexical"]["total"], 50)
         self.assertGreater(value["omitted_rows"], 0)
         self.assertEqual(value["omitted_rows"], sum(row["total"]-row["shown"] for row in value["counts"].values()))
