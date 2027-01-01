@@ -107,10 +107,10 @@ class ParallelTests(unittest.TestCase):
     def test_only_exact_platform_and_dependency_skips_are_allowed(self):
         self.assertEqual(runner.expected_skips(windows=False, properties=True), {})
         self.assertEqual(len(runner.expected_skips(windows=True, properties=True)), 1)
-        self.assertEqual(len(runner.expected_skips(windows=True, properties=False)), 3)
-        self.assertEqual(len(runner.expected_skips(windows=False, properties=False)), 2)
+        self.assertEqual(len(runner.expected_skips(windows=True, properties=False)), 4)
+        self.assertEqual(len(runner.expected_skips(windows=False, properties=False)), 3)
         self.assertFalse(runner.complete({"ordinary"}, {}, properties=True, windows=False))
-        self.assertTrue(runner.complete(set(runner.REQUIRED_PROPERTIES), {}, properties=True, windows=False))
+        self.assertTrue(runner.complete(set(runner.CURRENT_REQUIRED_PROPERTIES), {}, properties=True, windows=False))
         allowed = runner.expected_skips(windows=False, properties=False)
         self.assertTrue(runner.complete({"ordinary"}, allowed, properties=False, windows=False))
         self.assertFalse(runner.complete({"ordinary"}, {**allowed, "new": "skip"}, properties=False, windows=False))
@@ -118,7 +118,7 @@ class ParallelTests(unittest.TestCase):
                                          properties=False, windows=False))
 
     def test_strict_local_rejects_even_ci_allowed_skips_and_missing_properties(self):
-        passed = set(runner.REQUIRED_PROPERTIES)
+        passed = set(runner.CURRENT_REQUIRED_PROPERTIES)
         self.assertTrue(runner.complete(passed, {}, properties=True, windows=False, strict_local=True))
         self.assertTrue(runner.complete(passed, {}, properties=True, windows=True, strict_local=True))
         for windows, properties in ((True, True), (False, False), (True, False)):
@@ -132,10 +132,25 @@ class ParallelTests(unittest.TestCase):
         self.assertFalse(runner.complete(passed, {}, properties=False, windows=False, strict_local=True))
         self.assertFalse(runner.complete(set(), {}, properties=True, windows=False, strict_local=True))
 
+    def test_missing_generated_trace_or_unexpected_skip_cannot_pass_current_gate(self):
+        from test_ci_properties import PROTOCOL_IDS
+
+        expected = runner.CURRENT_REQUIRED_PROPERTIES
+        self.assertTrue(PROTOCOL_IDS <= expected)
+        for name in PROTOCOL_IDS:
+            for strict in (True, False):
+                self.assertFalse(runner.complete(set(expected - {name}), {}, properties=True, windows=False,
+                                                 strict_local=strict))
+                self.assertFalse(runner.complete(set(expected - {name}), {name: "unexpected"},
+                                                 properties=True, windows=False, strict_local=strict))
+        self.assertEqual(runner.expected_skips(windows=False, properties=False)[
+            "unittest.loader.ModuleSkipped.test_protocol_traces_properties"],
+            "install Hypothesis to run generated protocol traces")
+
     def test_strict_local_run_rejects_exact_windows_ci_skip(self):
         # A complete synthetic worker result can be accepted by the CI
         # policy, but the same result is incomplete in the local gate.
-        passed = tuple(sorted(runner.REQUIRED_PROPERTIES))
+        passed = tuple(sorted(runner.CURRENT_REQUIRED_PROPERTIES))
         skipped = tuple(runner.expected_skips(windows=True, properties=True).items())
         expected = passed + tuple(name for name, _ in skipped)
         result = runner.BatchResult(expected, passed, skipped, True, 0.1, "")

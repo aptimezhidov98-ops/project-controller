@@ -15,8 +15,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import lru_cache
 
-from project_controller.local_checks import REQUIRED_PROPERTIES
-from scripts.check_ci_properties import LocalPropertyResult
+from scripts.check_ci_properties import CURRENT_REQUIRED_PROPERTIES, LocalPropertyResult
 
 Group = unittest.TestCase | unittest.TestSuite
 
@@ -47,6 +46,7 @@ def expected_skips(*, windows: bool, properties: bool) -> dict[str, str]:
         allowed[prefix + "test_history_freshness_properties"] = "install Hypothesis to run generated history checks"
         allowed[prefix + "test_reservation_snapshot_properties"] = (
             "install Hypothesis to run generated reservation snapshot checks")
+        allowed[prefix + "test_protocol_traces_properties"] = "install Hypothesis to run generated protocol traces"
     return allowed
 
 
@@ -55,9 +55,9 @@ def complete(passed: set[str], skipped: dict[str, str], *, properties: bool, win
     if strict_local:
         # The local developer gate requires Hypothesis and a complete,
         # skip-free run even on a platform where CI allows named skips.
-        return bool(passed) and properties and not skipped and REQUIRED_PROPERTIES <= passed
+        return bool(passed) and properties and not skipped and CURRENT_REQUIRED_PROPERTIES <= passed
     return (bool(passed) and skipped == expected_skips(windows=windows, properties=properties)
-            and (not properties or REQUIRED_PROPERTIES <= passed))
+            and (not properties or CURRENT_REQUIRED_PROPERTIES <= passed))
 
 
 class ObservedResult(LocalPropertyResult):

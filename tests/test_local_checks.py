@@ -12,7 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from test_ci_properties import example
+from test_ci_properties import PROTOCOL_IDS, example
 from test_quality_python import run_cli
 
 from scripts import check_ci_properties as ci
@@ -70,6 +70,15 @@ class LocalCheckTests(unittest.TestCase):
                 self.assertEqual((status, result["result"], result["source"]), (code, expected, "reported_from_local_run"))
                 self.assertEqual(result["properties"], dict.fromkeys(IDS, "passed"))
                 self.assertEqual(result["counts"]["run"], 5)
+
+    def test_current_generated_cases_count_without_changing_v1_names(self):
+        code, written = self.record([example(name) for name in set(IDS) | PROTOCOL_IDS])
+        inspected, report = self.inspect()
+        self.assertEqual((code, inspected, written["schema"], report["requirement"]),
+                         (0, 0, "local_unittest/v1", "full_unittest_and_four_properties"))
+        self.assertEqual(written["properties"], dict.fromkeys(IDS, "passed"))
+        self.assertEqual(report["properties"], written["properties"])
+        self.assertEqual(written["counts"]["run"], 7)
 
     def test_each_non_success_is_distinct_including_unexpected_success_and_missing(self):
         target, *others = IDS

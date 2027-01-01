@@ -32,6 +32,16 @@ def _statics() -> bool:
 def _suite(pattern: str) -> bool:
     print(f"+ unittest discover -s tests -p {pattern!r}", flush=True)
     suite = unittest.TestLoader().discover(str(_ROOT / "tests"), pattern=pattern)
+    if pattern == "test*.py":
+        from scripts.check_ci_properties import LocalPropertyResult
+
+        planned = suite.countTestCases()
+        outcome = unittest.TextTestRunner(verbosity=1, resultclass=LocalPropertyResult).run(suite)
+        assert isinstance(outcome, LocalPropertyResult)
+        if not outcome.current_complete(planned):
+            print("INCOMPLETE: failed, skipped or missing required full-suite checks.", file=sys.stderr)
+            return False
+        return True
     outcome = unittest.TextTestRunner(verbosity=1).run(suite)
     if not outcome.testsRun or outcome.skipped:
         print(f"INCOMPLETE: {outcome.testsRun} tests run, {len(outcome.skipped)} skipped.", file=sys.stderr)

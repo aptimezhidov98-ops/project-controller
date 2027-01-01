@@ -9,7 +9,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from test_ci_properties import PROTOCOL_IDS, example
+
 from scripts import check_quality
+from scripts.check_ci_properties import REQUIRED_PROPERTIES
 
 
 class QualityRunnerTests(unittest.TestCase):
@@ -115,6 +118,15 @@ class QualityRunnerTests(unittest.TestCase):
                 self.assertEqual(run.call_args_list[1].args[0],
                                  [sys.executable, "-B", "-m", "scripts.parallel_tests", "--workers", "2", "--strict-local"])
                 coverage.assert_not_called()
+
+    def test_serial_full_gate_requires_new_cases_but_focused_suite_is_not_full(self):
+        all_cases = REQUIRED_PROPERTIES | PROTOCOL_IDS
+        for pattern, ids, expected in (("test*.py", all_cases, True), ("test*.py", REQUIRED_PROPERTIES, False),
+                                       ("test_fixture.py", {"ordinary"}, True)):
+            with (redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()),
+                  patch.object(unittest.TestLoader, "discover", return_value=unittest.TestSuite(
+                      example(name) for name in ids))):
+                self.assertEqual(check_quality._suite(pattern), expected)
 
     def test_subprocess_rejects_success_text_with_skipped_test(self):
         with tempfile.TemporaryDirectory() as directory:
