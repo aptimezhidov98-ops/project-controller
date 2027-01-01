@@ -11,6 +11,7 @@ from .claim import claim_command
 from .coverage import branch_coverage
 from .dependency_links import dependency_links_command
 from .dependency_map import dependency_map_command
+from .dependency_runtime import dependency_observe_command
 from .diagnostics import diagnose_failures
 from .diff_coverage import diff_coverage_command
 from .dispatch import dispatch_command
@@ -380,6 +381,7 @@ _LOCAL_COMMANDS = {
     "claim": claim_command,
     "dependency-links": dependency_links_command,
     "dependency-map": dependency_map_command,
+    "dependency-observe": dependency_observe_command,
     "diff-coverage": diff_coverage_command,
     "dispatch": dispatch_command,
     "draft": draft_command,

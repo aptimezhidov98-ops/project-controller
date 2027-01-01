@@ -329,12 +329,31 @@ class LocalGit:
         output = self._read(("ls-tree", "-z", "--full-tree", tree, "--", *paths), 1024)
         return _one_python_blob(output, paths)
 
+    def _literal_entries(self, tree: str, paths: tuple[str, ...]) -> bytes:
+        if not exact_oid(tree) or not 1 <= len(paths) <= 8 or len(set(paths)) != len(paths):
+            raise InventoryError("Invalid local tree selection.")
+        for path in paths:
+            if (not path.isprintable() or len(path.encode("utf-8")) > _MAX_PATH_BYTES
+                    or any(part in {"", ".", ".."} for part in path.split("/"))):
+                raise InventoryError("Invalid local tree path.")
+        literals = tuple(":(literal)" + path for path in paths)
+        return self._read(("ls-tree", "-z", "--full-tree", tree, "--", *literals), 2048 * len(paths))
+
     def _literal_entry(self, tree: str, path: str) -> bytes:
-        if (not exact_oid(tree) or not path.isprintable()
-                or len(path.encode("utf-8")) > _MAX_PATH_BYTES
-                or any(part in {"", ".", ".."} for part in path.split("/"))):
-            raise InventoryError("Invalid local tree path.")
-        return self._read(("ls-tree", "-z", "--full-tree", tree, "--", ":(literal)" + path), 2048)
+        return self._literal_entries(tree, (path,))
+
+    def regular_blobs_at(self, tree: str, paths: tuple[str, ...]) -> dict[str, str]:
+        """Resolve a small explicit selection in one query with exact membership."""
+        rows = self._literal_entries(tree, paths).split(b"\0")
+        if rows.pop() or len(rows) != len(paths):
+            raise InventoryError("Incomplete tracked selection.")
+        pins: dict[str, str] = {}
+        for row in rows:
+            file = _tree_python_file(row)
+            if file.path not in paths or file.path in pins or file.blob is None:
+                raise InventoryError("Expected distinct regular tracked files.")
+            pins[file.path] = file.blob
+        return pins
 
     def path_absent(self, tree: str, path: str) -> bool:
         """Only a successful empty literal query proves absence; errors propagate."""
