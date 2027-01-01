@@ -10,11 +10,13 @@ ATTEMPT_REGRESSION = "attempt_regression"
 ATTEMPT_UNKNOWN = "attempt_unknown"
 ATTEMPT_CONFLICT = "attempt_conflict"
 ATTEMPT_EVIDENCE_ERROR = "attempt_evidence_unavailable"
+HISTORY_SIZE_LIMIT = "history_size_limit"
 ATTEMPT_DETAILS = {
     ATTEMPT_REGRESSION: "The observation contains an older attempt than local history records for the same run.",
     ATTEMPT_UNKNOWN: "GitHub omitted an attempt number already established by local history.",
     ATTEMPT_CONFLICT: "GitHub returned contradictory outcomes for the same attempt; confirm a newer completed attempt.",
     ATTEMPT_EVIDENCE_ERROR: "Local attempt evidence could not be verified.",
+    HISTORY_SIZE_LIMIT: "Local history exceeded the supported snapshot size limit; existing data was not replaced.",
 }
 _MAX_TRACKED = 4096
 

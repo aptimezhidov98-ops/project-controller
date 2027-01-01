@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import stat
 import tempfile
@@ -13,6 +14,7 @@ from .history_attempts import (
     ATTEMPT_DETAILS,
     ATTEMPT_EVIDENCE_ERROR,
     ATTEMPT_REGRESSION,
+    HISTORY_SIZE_LIMIT,
     AttemptEvidenceError,
     AttemptMemory,
     TerminalObservation,
@@ -31,11 +33,22 @@ NEXT_STEPS = {
 
 
 _UNREADABLE = object()
+_TOO_LARGE = object()
 _NOT_CAPTURED = object()
 ATTEMPT_REGRESSION_DETAIL = ATTEMPT_DETAILS[ATTEMPT_REGRESSION]
 _CONFLICT_STEP = "Recheck the target before updating history."
 _MAX_GENERATION = (1 << 63) - 1
 _MAX_ARCHIVED_HEADS = 16
+# Fits a full archive (16 * 4096 conflicts), all current attempt evidence and
+# 1000 unusually large workflow names/URLs in the existing JSON encoding.
+# Historical formats don't bound every string/number; a bigger valid file is
+# possible and must be preserved, not treated as an empty history.
+_MAX_HISTORY_BYTES = 32 * 1024 * 1024
+_HISTORY_CHUNK_BYTES = 64 * 1024
+
+
+class _HistoryTooLarge(OSError):
+    """The snapshot cannot be read or published within the same byte limit."""
 
 
 def _target(repository, pull_request, branch):
@@ -48,13 +61,47 @@ def _snapshot_path(directory, identity):
     return directory / f"{key}.json"
 
 
-def _read_bytes(path):
+def _read_bounded(stream) -> bytearray:
+    data = bytearray()
+    while True:
+        size = min(_HISTORY_CHUNK_BYTES, _MAX_HISTORY_BYTES + 1 - len(data))
+        chunk = stream.read(size)
+        if not chunk:
+            return data
+        if len(data) + len(chunk) > _MAX_HISTORY_BYTES:
+            raise _HistoryTooLarge()
+        data.extend(chunk)
+
+
+def _read_bytes(path) -> bytearray | None:
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise OSError("Invalid history snapshot file.")
-        return path.read_bytes()
+        info = path.stat()
     except FileNotFoundError:
         return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("Invalid history snapshot file.")
+    # A file already observed to exist but lost before/during opening is an
+    # unreadable baseline, not a confirmed absent one.
+    with path.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError("Invalid history snapshot file.")
+        if opened.st_size > _MAX_HISTORY_BYTES:
+            raise _HistoryTooLarge()
+        data = _read_bounded(stream)
+        after = os.fstat(stream.fileno())
+        if (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(data) != after.st_size:
+            raise OSError("History snapshot changed during reading.")
+        return data
+
+
+def _read_observed_snapshot(path, *, previously_observed: bool) -> bytearray | None:
+    contents = _read_bytes(path)
+    if contents is None and previously_observed:
+        # Do not recreate an empty anchor or treat a previous observation as
+        # superseded merely because its on-disk evidence disappeared.
+        raise AttemptEvidenceError()
+    return contents
 
 
 def _snapshot_token(contents):
@@ -70,6 +117,8 @@ def capture_baseline(directory, repository, pull_request, *, branch=None):
 def _capture_token(path):
     try:
         return _snapshot_token(_read_bytes(path))
+    except _HistoryTooLarge:
+        return _TOO_LARGE
     except OSError:
         return _UNREADABLE
 
@@ -188,15 +237,24 @@ def compare_and_save(directory, report, *, baseline=_NOT_CAPTURED, conflicts_onl
     current = {"version": 1, "identity": identity, "head_sha": report["head_sha"],
                "summary": report["summary"], "workflow_runs": report["workflow_runs"]}
     try:
+        if baseline is _TOO_LARGE:
+            raise _HistoryTooLarge()
         if baseline is _UNREADABLE:
             raise OSError("Could not read the initial history baseline.")
-        if conflicts_only and not report.get("attempt_conflicts") and _read_bytes(path) is None:
-            return _resume_wait() if incomplete_wait else _not_saved(None)
+        observed = baseline is not None
+        if conflicts_only and not report.get("attempt_conflicts"):
+            observed = _read_observed_snapshot(path, previously_observed=observed) is not None
+            if not observed:
+                return _resume_wait() if incomplete_wait else _not_saved(None)
         with history_lock(path):
             result = _classify_history(path, current, report, baseline=baseline,
-                                       contents=_read_bytes(path), conflicts_only=conflicts_only,
+                                       contents=_read_observed_snapshot(path, previously_observed=observed),
+                                       conflicts_only=conflicts_only,
                                        terminal_observations=terminal_observations)
             return _resume_wait() if incomplete_wait and "reason" not in result else result
+    except _HistoryTooLarge:
+        return {"status": "unavailable", "reason": HISTORY_SIZE_LIMIT,
+                "next_step": f"Snapshot size limit is {_MAX_HISTORY_BYTES} bytes. Preserve existing history."}
     except AttemptEvidenceError:
         return {"status": "unavailable", "reason": ATTEMPT_EVIDENCE_ERROR,
                 "next_step": "Check or recover the existing history snapshot before using this result."}
@@ -359,15 +417,43 @@ def compare_snapshots(previous, current):
             "added_runs": added, "removed_runs": removed, "changed_runs": changed}
 
 
+def _write_snapshot_body(stream, snapshot) -> bytes:
+    written = 0
+    digest = hashlib.sha256()
+    try:
+        # Keep the existing wire format (default JSON encoder, ASCII escaping).
+        # Count each encoded piece before writing; never build a second entire
+        # serialized document or publish bytes beyond the reader's limit.
+        for piece in json.JSONEncoder().iterencode(snapshot):
+            if len(piece) > _MAX_HISTORY_BYTES - written:
+                raise _HistoryTooLarge()
+            data = piece.encode("ascii")
+            if stream.write(data) != len(data):
+                raise OSError("Incomplete history snapshot write.")
+            written += len(data)
+            digest.update(data)
+    except (ValueError, TypeError, RecursionError) as error:
+        raise AttemptEvidenceError() from error
+    return digest.digest()
+
+
+def _validate_staged_snapshot(path, identity, expected_digest: bytes) -> None:
+    contents = _read_bytes(path)
+    if contents is None or _snapshot_token(contents) != expected_digest:
+        raise OSError("History snapshot staging could not be verified.")
+    stored, _, _ = _decode_snapshot(contents, identity)
+    _snapshot_memory(stored)
+
+
 def write_snapshot(path, snapshot):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         # Keep the temporary file beside the destination for an atomic replacement.
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         delete=False) as stream:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump(snapshot, stream)
+            digest = _write_snapshot_body(stream, snapshot)
+        _validate_staged_snapshot(temporary, snapshot["identity"], digest)
         temporary.replace(path)
     finally:
         if temporary is not None:
