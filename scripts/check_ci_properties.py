@@ -20,6 +20,12 @@ from project_controller.local_checks import (
 )
 from project_controller.local_file import validate_local_path
 
+# The current developer/CI gate has additional cases. The public v1 report
+# still describes precisely its original four named properties.
+CURRENT_REQUIRED_PROPERTIES = REQUIRED_PROPERTIES | frozenset(
+    "test_protocol_traces_properties.ProtocolTraceProperties." + name for name in (
+        "test_budgeted_restart_trace", "test_reassigned_late_receipt_trace", "test_claim_bound_credit_trace"))
+
 
 class PropertyResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
@@ -33,7 +39,7 @@ class PropertyResult(unittest.TextTestResult):
 
 
 class LocalPropertyResult(PropertyResult):
-    """Count complete test lifecycles; keep names only for the four required cases."""
+    """Count complete test lifecycles; project the original four names into a v1 receipt."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -47,7 +53,7 @@ class LocalPropertyResult(PropertyResult):
         super().startTest(test)
         self.consistent &= self.active is None
         self.active, self.terminal_events = test, 0
-        if test.id() in REQUIRED_PROPERTIES:
+        if test.id() in CURRENT_REQUIRED_PROPERTIES:
             self.states[test.id()] = Event.UNVERIFIED if test.id() in self.states else Event.NOT_OBSERVED
 
     def stopTest(self, test: unittest.TestCase) -> None:
@@ -99,6 +105,13 @@ class LocalPropertyResult(PropertyResult):
         return LocalRun("discoverable", "completed", {"run": self.testsRun, **self.counts},
                         {name: self.states.get(name, Event.MISSING) for name in sorted(REQUIRED_PROPERTIES)})
 
+    def current_passed(self) -> set[str]:
+        return {name for name, state in self.states.items() if state == Event.PASSED}
+
+    def current_complete(self, planned: int) -> bool:
+        return (self.receipt(planned).verdict()[1] == 0
+                and CURRENT_REQUIRED_PROPERTIES <= self.current_passed())
+
 
 def _run(*, local: bool = False) -> tuple[PropertyResult, int | None]:
     suite = unittest.defaultTestLoader.discover("tests")
@@ -113,13 +126,15 @@ def main() -> int:
     if importlib.util.find_spec("hypothesis") is None:
         print("Hypothesis is required in this CI job.", file=sys.stderr)
         return 1
-    result, _ = _run()
-    missing = REQUIRED_PROPERTIES - result.passed_properties
-    print(f"Required Hypothesis tests passed: {len(result.passed_properties)}/{len(REQUIRED_PROPERTIES)}.",
+    result, planned = _run(local=True)
+    assert isinstance(result, LocalPropertyResult) and isinstance(planned, int)
+    passed = result.current_passed()
+    missing = CURRENT_REQUIRED_PROPERTIES - passed
+    print(f"Required Hypothesis tests passed: {len(passed)}/{len(CURRENT_REQUIRED_PROPERTIES)}.",
           file=sys.stderr)
     for name in sorted(missing):
         print(f"Not passed: {name}", file=sys.stderr)
-    return 0 if result.wasSuccessful() and not missing else 1
+    return 0 if result.current_complete(planned) else 1
 
 
 def _observe_once() -> tuple[LocalRun, int]:

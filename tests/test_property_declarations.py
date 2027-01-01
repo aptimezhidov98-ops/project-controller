@@ -192,3 +192,11 @@ class PropertyDeclarationTests(unittest.TestCase):
             "HistoryFreshnessProperties.test_wait_history_is_independent_of_nonterminal_order"])
         self.assertEqual([x["id"] for x in self.report(sha, "declared", paths[1])["cases"]], [
             "SnapshotCapacityProperties.test_exact_capacity_follows_distinct_scope_limits_and_holds"])
+
+    def test_generated_protocol_source_declares_all_three_required_cases(self):
+        path = "tests/test_protocol_traces_properties.py"
+        sha = self.commit((git_fixture.ROOT / path).read_text(encoding="utf-8"), path)
+        self.assertEqual([x["id"] for x in self.report(sha, "declared", path)["cases"]], [
+            "ProtocolTraceProperties.test_budgeted_restart_trace",
+            "ProtocolTraceProperties.test_reassigned_late_receipt_trace",
+            "ProtocolTraceProperties.test_claim_bound_credit_trace"])

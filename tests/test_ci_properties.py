@@ -26,6 +26,10 @@ def example(test_id, outcome="ok"):
     return Fixture()
 
 
+PROTOCOL_IDS = frozenset("test_protocol_traces_properties.ProtocolTraceProperties." + name for name in (
+    "test_budgeted_restart_trace", "test_reassigned_late_receipt_trace", "test_claim_bound_credit_trace"))
+
+
 class CIPropertyGuardTests(unittest.TestCase):
     def checked(self, cases, *, installed=True):
         stream = io.StringIO()
@@ -46,12 +50,14 @@ class CIPropertyGuardTests(unittest.TestCase):
                              for name in required), 3)
         self.assertIn("test_reservation_snapshot_properties.SnapshotCapacityProperties."
                       "test_exact_capacity_follows_distinct_scope_limits_and_holds", required)
-        code, log = self.checked([example(name) for name in required] + [example("ordinary")])
+        current = required | PROTOCOL_IDS
+        code, log = self.checked([example(name) for name in current] + [example("ordinary")])
         self.assertEqual(code, 0)
-        self.assertIn("4/4", log)
+        self.assertIn("7/7", log)
+        self.assertEqual(ci.CURRENT_REQUIRED_PROPERTIES, current)
 
     def test_missing_skipped_expected_failure_and_similar_name_cannot_substitute(self):
-        target, *other = sorted(ci.REQUIRED_PROPERTIES)
+        target, *other = sorted(ci.REQUIRED_PROPERTIES | PROTOCOL_IDS)
         for outcome in ("missing", "skip", "xfail", "failure", "error"):
             with self.subTest(outcome=outcome):
                 required = [example(name) for name in other]
@@ -61,10 +67,28 @@ class CIPropertyGuardTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("Not passed: " + target, log)
 
+    def test_each_new_generated_case_is_required_not_just_discovered(self):
+        required = ci.REQUIRED_PROPERTIES | PROTOCOL_IDS
+        for target in PROTOCOL_IDS:
+            for outcome in ("missing", "skip", "xfail", "failure", "error"):
+                cases = [example(name) for name in required - {target}]
+                if outcome != "missing":
+                    cases.append(example(target, outcome))
+                code, log = self.checked(cases)
+                self.assertEqual(code, 1, (target, outcome))
+                self.assertIn("Not passed: " + target, log)
+
+    def test_duplicate_new_id_and_unrelated_skip_cannot_pass_current_gate(self):
+        target = next(iter(PROTOCOL_IDS))
+        required = ci.REQUIRED_PROPERTIES | PROTOCOL_IDS
+        for extra in (example(target), example(target, "skip"), example("ordinary", "skip")):
+            code, _ = self.checked([*(example(name) for name in required), extra])
+            self.assertEqual(code, 1)
+
     def test_unrelated_failure_still_fails_full_suite(self):
-        code, log = self.checked([*(example(name) for name in ci.REQUIRED_PROPERTIES), example("ordinary", "failure")])
+        code, log = self.checked([*(example(name) for name in ci.REQUIRED_PROPERTIES | PROTOCOL_IDS), example("ordinary", "failure")])
         self.assertEqual(code, 1)
-        self.assertIn("4/4", log)
+        self.assertIn("7/7", log)
 
     def test_missing_dependency_is_not_a_passing_empty_suite(self):
         code, log = self.checked([], installed=False)
