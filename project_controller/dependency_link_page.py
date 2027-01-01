@@ -47,11 +47,14 @@ def _offset(token: str | None, scope: str, total: int) -> int:
 def _response(base: Record, totals: Counter[str], total: int, scope: str, offset: int,
               visible: list[Record], *, oversized: Record | None = None) -> Record:
     shown = Counter(row["category"] for row in visible)
-    counts = {key: {"total": totals[key], "shown": shown[key]} for key in _CATEGORIES}
+    categories = (*_CATEGORIES, "refuted") if "proof" in base else _CATEGORIES
+    counts = {key: {"total": totals[key], "shown": shown[key]} for key in categories}
     end = offset + len(visible) + int(oversized is not None)
     remaining = total - end
+    # Refuted rows explain exclusions; they count for pagination, not connection presence.
+    connections = total - totals["refuted"]
     result = dict(base, counts=counts, links=visible, omitted_rows=total-len(visible),
-                  connection_status="recorded_in_scope" if total else "no_recorded_connections_in_scope")
+                  connection_status="recorded_in_scope" if connections else "no_recorded_connections_in_scope")
     if result["omitted_rows"] and result["status"] == "observed":
         result.update(status="incomplete", reason="bounded_output")
     if offset or remaining or oversized is not None:

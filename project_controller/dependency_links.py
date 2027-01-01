@@ -4,9 +4,11 @@ import argparse
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from threading import Event
 
+from . import dependency_refutation as refute
 from .dependency_graph import _MAX_EDGES, _node, _valid_edge
 from .dependency_link_page import bounded_links, valid_continuation
 from .dependency_link_page import fits as _fits
@@ -58,6 +60,7 @@ class DependencyLinksRequest:
     project: Project | None = None
     continuation: str | None = None
     evidence_summary: bool = False
+    effective: bool = False
 
 
 def _base(status: str, reason: str) -> Record:
@@ -72,7 +75,7 @@ def _py_path(value: object) -> bool:
 
 def _valid_request(value: object) -> bool:
     return (isinstance(value, DependencyLinksRequest) and exact_oid(value.tree) and is_input_revision(value.report_sha256)
-            and type(value.evidence_summary) is bool and not (value.evidence_summary and value.continuation is not None)
+            and type(value.effective) is bool and type(value.evidence_summary) is bool and not (value.evidence_summary and value.continuation is not None)
             and _py_path(value.path) and safe_name(value.symbol) and valid_continuation(value.continuation)
             and all(isinstance(item, str) and item.isprintable() and len(item) <= 4096 and Path(item).is_absolute()
                     for item in (value.repository, value.state_dir, value.report_file))
@@ -278,6 +281,27 @@ def _edge_rows(report: Record, node: Record) -> list[Record]:
     return result
 
 
+def _effective_rows(report: Record, nodes: dict[str, Record], node: Record, verdict: refute.Verdict) -> list[Record]:
+    if not verdict.sites:
+        return _edge_rows(report, node) + _suggestion_rows(report, nodes, node)
+    changed, refuted = [], []
+    for edge in report["edges"]:
+        site = verdict.at(edge)
+        if site is None:
+            changed.append(edge)
+            continue
+        corrected = dict(edge, target=site.replacement, evidence="corrected_direct_lexical_binding")
+        changed.append(corrected)
+        if node["id"] in (site.original["id"], site.replacement["id"], site.source["id"]):
+            refuted.append({"category": "refuted", "kind": "call", "source": _pointer(site.source),
+                            "target": _pointer(site.original), "replacement": _pointer(site.replacement),
+                            "span": site.span, "columns_utf8": site.columns, "evidence": refute.REASON,
+                            "direction": "replacement" if site.replacement["id"] == node["id"] else
+                            _direction(site.source["id"] == node["id"], site.original["id"] == node["id"]),
+                            "claim": "direct_lexical_binding_at_site"})
+    return _edge_rows(dict(report, edges=changed), node) + refuted + _suggestion_rows(report, nodes, node)
+
+
 def _suggestion_rows(report: Record, nodes: dict[str, Record], node: Record) -> list[Record]:
     result = []
     for row in report["suggestions"]:
@@ -330,16 +354,21 @@ def _selected_page(result: Record, report: Record, rows: list[Record], request: 
                    binding_digest: str) -> Record:
     if request.evidence_summary:
         result["evidence_summary"] = _evidence_summary(report, rows, request, binding_digest)
+        if request.effective:
+            result["evidence_summary"].update(refutation=result["proof"]["status"],
+                                               refuted=sum(row["category"] == "refuted" for row in rows))
         return result if _fits(result) else _base("recheck", "response_limit")
     scope = sha(canonical([OPERATION, binding_digest, request.report_sha256, report["index_sha256"],
                            report["graph_sha256"], report["tree"], report["commit"], report["analyzer"],
                            request.path, request.symbol]))
+    if request.effective:
+        scope = sha(canonical([scope, result["proof"]]))
     page = bounded_links(result, rows, scope, request.continuation)
     return page if page is not None else _base("recheck", "response_limit")
 
 
 def _selection(report: Record, nodes: dict[str, Record], request: DependencyLinksRequest, freshness: str,
-               binding_digest: str) -> Record:
+               binding_digest: str, profile_name: str, verdict: refute.Verdict | None) -> Record:
     source = next((row for row in report["source_observations"] if row["path"] == request.path), None)
     result = {**_base("incomplete", "report_incomplete"), "analyzer": report["analyzer"], "commit": report["commit"], "tree": report["tree"],
               "report_sha256": request.report_sha256, "index_sha256": report["index_sha256"], "freshness": freshness,
@@ -362,7 +391,15 @@ def _selection(report: Record, nodes: dict[str, Record], request: DependencyLink
                     result["reason"] = "head_unconfirmed"
                 else:
                     result.update(status="observed", reason="pinned_report_observed")
-            rows = _edge_rows(report, node) + _suggestion_rows(report, nodes, node)
+            if verdict is not None:
+                result["proof"] = {"view": "effective", "verifier": refute.VERIFIER, "status": verdict.status,
+                                   "scope": "selected_pinned_module", "binding": binding_digest,
+                                   "profile": profile_name,
+                                   "graph": report["graph_sha256"], "blob": node["blob"],
+                                   "claim": "direct_lexical_binding_at_site", "working_tree": "unverified"}
+                rows = _effective_rows(report, nodes, node, verdict)
+            else:
+                rows = _edge_rows(report, node) + _suggestion_rows(report, nodes, node)
             return _selected_page(result, report, rows, request, binding_digest)
         incomplete = {"function_limit", "ambiguous_function_name", "ambiguous_function_binding",
                       "redacted_or_unsupported_label", "fact_limit", "source_too_complex"}
@@ -393,7 +430,20 @@ def _observe(request: DependencyLinksRequest, cancel: Event | None = None) -> Re
     index = _snapshot_metadata(companion, binding, git, profile=profile)
     nodes = _nodes(index, profile)
     _check_report(report, index, nodes, profile)
-    result = _selection(report, nodes, request, _freshness(git, report["commit"]), binding.digest)
+    freshness = _freshness(git, report["commit"])
+    verdict = None
+    if request.effective:
+        if freshness != "head_commit_matches_worktree_not_checked":
+            verdict = refute.Verdict("historical_or_unconfirmed")
+        else:
+            file = next((f for f in index["files"] if f["path"] == request.path), None)
+            raw = list(islice((e for e in report["edges"] if e["source"]["path"] == request.path),
+                              refute.MAX_SITE_ROWS + 1))
+            verdict = refute.verify(file, raw, profile, git)
+            freshness = _freshness(git, report["commit"])
+            if freshness != "head_commit_matches_worktree_not_checked":
+                verdict = refute.Verdict("historical_or_unconfirmed")
+    result = _selection(report, nodes, request, freshness, binding.digest, profile.name, verdict)
     scope.confirm()
     confirm_bound_file(binding.state, request.report_file, observed.stamp)
     confirm_bound_file(binding.state, index_path, companion.stamp)
@@ -424,14 +474,16 @@ def dependency_links_command(argv: list[str]) -> int:
     mode.add_argument("--continuation", action="append", default=[])
     mode.add_argument("--evidence-summary", action="count", default=0,
                       help="Summarize all recorded links for this symbol without running tests or paging.")
+    parser.add_argument("--effective", action="count", default=0,
+                        help="Check direct private-name bindings in the selected pinned module; does not execute it.")
     args = parser.parse_args(argv)
     required = (args.repository, args.state_dir, args.tree, args.path, args.symbol, args.report)
-    if any(len(value) != 1 for value in required) or len(args.continuation) > 1 or args.evidence_summary > 1:
+    if any(len(value) != 1 for value in required) or len(args.continuation) > 1 or args.evidence_summary > 1 or args.effective > 1:
         parser.error("Options must occur once.")
     file, pin = args.report[0]
     request = DependencyLinksRequest(args.repository[0], args.state_dir[0], args.tree[0], file, pin, args.path[0], args.symbol[0],
                                      continuation=args.continuation[0] if args.continuation else None,
-                                     evidence_summary=bool(args.evidence_summary))
+                                     evidence_summary=bool(args.evidence_summary), effective=bool(args.effective))
     if not _valid_request(request):
         parser.error("Expected absolute local paths, exact pins, permitted Python path and exact qualified local symbol.")
     try:

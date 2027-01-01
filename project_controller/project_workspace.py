@@ -485,6 +485,9 @@ class ProjectWorkspace:
         links_actions.grid(row=3, sticky="w", pady=(10, 4))
         self.chat_links_button = ttk.Button(links_actions, text="Связи функции…", command=self.observe_chat_links)
         self.chat_links_button.grid(row=0, column=0, sticky="w")
+        self.chat_effective_button = ttk.Button(links_actions, text="С проверкой привязок…",
+                                                command=partial(self.observe_chat_links, effective=True))
+        self.chat_effective_button.grid(row=0, column=1, sticky="w", padx=4)
         self.chat_links_next = ttk.Button(links_actions, text="Следующие связи отчёта", command=self.continue_chat_links)
         self.chat_links_next.grid(row=1, column=0, sticky="w", pady=2)
         self.chat_links_status = tk.StringVar(value=_LINKS_EMPTY)
@@ -516,7 +519,7 @@ class ProjectWorkspace:
         return (token == self._links_sequence and scope == self._links_scope and scope == self._chat_context()
                 and self.section == "chat" and not self._index and self.available)
 
-    def observe_chat_links(self) -> None:
+    def observe_chat_links(self, *, effective: bool = False) -> None:
         scope = self._chat_context()
         if (scope is None or self.section != "chat" or self._index or self._busy
                 or not self.available or self.tasks.editor is not None):
@@ -542,7 +545,7 @@ class ProjectWorkspace:
             self.chat_links_status.set("RECHECK: выбран другой проект.")
             return
         self.chat_links_status.set("Читаю закреплённый отчёт…")
-        self._read_chat_links(request, token, scope)
+        self._read_chat_links(replace(request, effective=True) if effective else request, token, scope)
 
     def _read_chat_links(self, request: DependencyLinksRequest, token: int, scope: tuple[Project, str]) -> None:
         cancel = Event()
@@ -1218,6 +1221,7 @@ class ProjectWorkspace:
             (self.copy_button, ready and self.conversation_id is not None),
             (self.chat_plan_button, editing and self.section == "chat" and not self._index),
             (self.chat_links_button, editing and self.section == "chat" and not self._index),
+            (self.chat_effective_button, editing and self.section == "chat" and not self._index),
         )
         for button, enabled in states:
             button.configure(state="normal" if enabled else "disabled")
