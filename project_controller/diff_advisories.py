@@ -26,6 +26,7 @@ class AdvisoryOptions:
     flags: set[str]
     mode: ParseMode
     compare: bool
+    risk: bool = False
 
 
 def add_advisory_options(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
@@ -57,7 +58,10 @@ def advisory_options(args: argparse.Namespace, parser: argparse.ArgumentParser) 
         consumers = len(flags & groups) + bool(flags - groups)
         if consumers < 2 or comparison > 1 or (mode is not None and (len(mode) != 1 or comparison)):
             parser.error("Choose one reuse mode or comparison and at least two distinct advisory parser consumers.")
-    return AdvisoryOptions(flags, "on" if mode == ["on"] else "off", bool(comparison))
+    risk = getattr(args, "risk_review", 0)
+    if risk > 1:
+        parser.error("Provide --risk-review at most once.")
+    return AdvisoryOptions(flags, "on" if mode == ["on"] or risk else "off", bool(comparison), bool(risk))
 
 
 def advisory_blocks(repository: LocalGit, changes: list[ChangedPath], advisories: set[str],

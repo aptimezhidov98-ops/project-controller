@@ -34,6 +34,7 @@ from .diff_advisories import (
     advisory_blocks,
     advisory_options,
 )
+from .diff_risk_review import describe_risk, select_risk
 from .file_evidence_inventory import CommitPair, FileEvidenceInventory, ReviewedFilePlan
 from .finding_diff_lines import map_finding_lines
 from .finding_locations import (
@@ -291,6 +292,7 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     for flag in value_options:
         parser.add_argument("--" + flag, action="append")
     _add_assessment_options(parser, supplied)
+    _add_risk_option(parser, supplied)
     if "--format" in supplied:
         parser.add_argument("--format", action="append", choices=("context",),
                             help="show a short local Git change context, without other reports")
@@ -301,6 +303,16 @@ def _parser(argv: list[str]) -> argparse.ArgumentParser:
     _add_direct_read_options(parser, supplied)
     add_advisory_options(parser, supplied)
     return parser
+
+
+def _add_risk_option(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
+    if "--risk-review" in supplied:
+        allowed = {"--risk-review", "--repository", "--base", "--result", "--assess-change", "--follow-local-imports",
+                   "--help", *("--" + flag for flag in _EVIDENCE_FLAGS)}
+        if any(flag.startswith("--") and flag not in allowed for flag in supplied):
+            parser.error("Use --risk-review without other advisory, comparison or context modes.")
+    parser.add_argument("--risk-review", action="count", default=0,
+                        help="select optional review observations from the pinned change inventory")
 
 
 def _add_changed_importer_option(parser: argparse.ArgumentParser, supplied: set[str]) -> None:
@@ -433,7 +445,7 @@ def _arguments(
             parser.error("Provide exact evidence SHA-256 pins.")
     assess, follow = _assessment_flags(args, parser, has_evidence=bool(evidence))
     advisories = advisory_options(args, parser)
-    enabled = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories.flags))
+    enabled = _context_format(args, parser, has_other_modes=bool(evidence or assess or follow or advisories.flags or advisories.risk))
     imports = getattr(args, "with_direct_imports", 0)
     if imports and (not enabled or imports != 1):
         parser.error("Use --with-direct-imports once with --format context.")
@@ -555,7 +567,8 @@ def _inventory_command(argv: list[str]) -> int:
                   "acceptance": "not_evaluated", "authorization": "not_evaluated"}
         if assessment is not None:
             report["assessment"] = assessment
-        encoded = _render_inventory(report, diff, rows, advisories, locations, diff_lines=options.diff_lines)
+        encoded = _render_inventory(report, diff, rows, advisories, locations, diff_lines=options.diff_lines,
+                                    follow_imports=options.follow_imports)
     except InventoryError as error:
         diagnostic = "Source manifest inventory unavailable." if context.manifest else str(error)
         print(f"project-controller: {diagnostic}", file=sys.stderr)
@@ -571,20 +584,37 @@ def _inventory_command(argv: list[str]) -> int:
 
 
 def _render_inventory(report: dict[str, object], diff: LocalChangeSet, rows: list[ChangeReport],
-                      advisories: AdvisoryOptions, locations: FindingLocations | None, *, diff_lines: bool) -> str:
+                      advisories: AdvisoryOptions, locations: FindingLocations | None, *, diff_lines: bool,
+                      follow_imports: bool) -> str:
     # Preserve the original inventory limit and verdict. The opt-in location
     # block is bounded separately by its fixed fields and maximum of 64 lines.
     encoded = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
     if len(encoded) + 1 > _MAX_REPORT_BYTES:
         raise InventoryError("Local coverage report exceeds its output limit.")
-    if not advisories.flags and locations is None:
+    if not advisories.flags and not advisories.risk and locations is None:
         return encoded
     if locations is not None:
         report["finding_locations"] = locations
-    if advisories.flags:
-        syntax = AdvisorySyntax(diff.repository, "on") if advisories.mode == "on" else None
-        report.update(advisory_blocks(diff.repository, diff.changes, advisories.flags, syntax))
+    _attach_advisory_reports(report, diff, rows, advisories, follow_imports=follow_imports)
     if diff_lines and locations is not None:
         current = any(row["path"] == locations["file"] and row["coverage"] != "unverified" for row in rows)
         report["diff_lines"] = map_finding_lines(diff, locations, current=current)
     return json.dumps(report, ensure_ascii=True, separators=(",", ":"))
+
+
+def _attach_advisory_reports(report: dict[str, object], diff: LocalChangeSet, rows: list[ChangeReport],
+                             advisories: AdvisoryOptions, *, follow_imports: bool) -> None:
+    risk = select_risk(diff.changes) if advisories.risk else None
+    flags = risk.flags if risk is not None else advisories.flags
+    syntax = AdvisorySyntax(diff.repository, "on") if flags and advisories.mode == "on" else None
+    blocks = advisory_blocks(diff.repository, diff.changes, flags, syntax) if flags else {}
+    work = syntax.summary() if risk is not None and syntax is not None else None
+    if risk is not None and work and work["identity_mismatches"]:
+        # Do not publish optional facts as observations of the pinned bytes when
+        # the shared legacy adviser read has detected a different blob identity.
+        blocks = {}
+    report.update(blocks)
+    if risk is not None:
+        report["risk_review"] = describe_risk(risk, blocks, work, follow_imports=follow_imports,
+                                              unverified=[row["path"] for row in rows if row["coverage"] == "unverified"],
+                                              blocked=[row["path"] for row in rows if row["coverage"] == "blocked"])
