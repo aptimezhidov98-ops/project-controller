@@ -4,14 +4,21 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from time import monotonic
 from unittest.mock import patch
 
 from test_diff_coverage import GIT
 
-from project_controller.git_change_inventory import InventoryError, LocalGit, _run_git
+from project_controller.git_change_inventory import (
+    InventoryError,
+    LocalGit,
+    _consume_git,
+    _run_git,
+)
 
 
 class GitProcessTests(unittest.TestCase):
@@ -44,6 +51,48 @@ class GitProcessTests(unittest.TestCase):
             for expected, script, bound in cases:
                 with self.subTest(expected=expected):
                     self.assert_aborted(Path(directory), expected, script, bound)
+
+    def test_failed_reader_start_is_distinct_from_unexpected_runtime_errors_and_reaps_child(self):
+        for startup, detail, expected in (
+            (True, "can't start new thread", InventoryError),
+            (True, "fixture-only unrelated reader failure", RuntimeError),
+            (False, "can't start new thread", RuntimeError),
+        ):
+            with self.subTest(startup=startup, detail=detail):
+                self.assert_reader_failure(startup, detail, expected)
+
+    def assert_reader_failure(self, startup, detail, expected):
+        create = subprocess.Popen
+        children = []
+        injected = RuntimeError(detail)
+
+        def spawn(command, **options):
+            # A real, still-running producer must be terminated even when no reader started.
+            child = create([sys.executable, "-B", "-c", "import time; time.sleep(20)"], **options)
+            children.append(child)
+            return child
+
+        def consume(stream):
+            if not startup:
+                raise injected
+            return stream.read(16)
+
+        start = patch.object(threading.Thread, "start", side_effect=injected) if startup else nullcontext()
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("project_controller.git_change_inventory.subprocess.Popen", side_effect=spawn),
+              start, self.assertRaises((InventoryError, RuntimeError)) as caught):
+            _consume_git(sys.executable, Path(directory), ("cat-file", "blob", "a" * 40), consume,
+                         monotonic() + 5)
+        child, = children
+        self.assertIsNotNone(child.poll())
+        self.assertNotEqual(child.returncode, 0)
+        self.assertTrue(child.stdout.closed)
+        self.assertIsInstance(caught.exception, expected)
+        if expected is InventoryError:
+            self.assertIs(caught.exception.__cause__, injected)
+            self.assertIn("reader", str(caught.exception))
+        else:
+            self.assertIs(caught.exception, injected)
 
     def test_batch_input_preserves_the_output_cap_and_reaps_the_child(self):
         create = subprocess.Popen
