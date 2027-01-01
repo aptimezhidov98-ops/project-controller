@@ -273,11 +273,16 @@ class CoordinatorTrace:
         obsolete = event("late-old", "result_received", task_id="A", input_revision=old.revision,
                          attempt_id=old.name, result_sha256=digest)
         path = self.project.parent / "dispatch.json"
-        raw = json.dumps(snapshot(obsolete, obsolete, target=target)).encode()
-        path.write_bytes(raw)
-        report = public(self.case, (*CLI, "dispatch", "--file", path), "unknown")
-        self.case.assertEqual((report["next_action"], path.read_bytes()), ("reconcile_status", raw))
-        self.assert_state()
+        # Also vary just one pin at a time: rejecting a receipt only because
+        # both changed would not establish either individual identity check.
+        for observation in (obsolete, dict(obsolete, attempt_id=current.name),
+                            dict(obsolete, input_revision=current.revision)):
+            raw = json.dumps(snapshot(observation, observation, target=target)).encode()
+            path.write_bytes(raw)
+            report = public(self.case, (*CLI, "dispatch", "--file", path), "unknown")
+            self.case.assertEqual((report["reason"], report["next_action"], path.read_bytes()),
+                                  ("no_current_evidence", "reconcile_status", raw))
+            self.assert_state()
 
 
 def interleave(trace, actions):
