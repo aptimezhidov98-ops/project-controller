@@ -175,6 +175,14 @@ def _link_text(result: maps.LinkResult, *, detail: bool = False) -> str:
     lines += _sample("Прямые статические связи", result.direct, result.direct_total, 24 if detail else 4, result.offsets[0])
     lines += _sample("Ссылки из тестов (не результаты тестирования)", result.tests, result.test_total, 12 if detail else 3, result.offsets[1])
     lines += _sample("Неподтверждённый контекст модуля", result.candidates, result.candidate_total, 8 if detail else 0, result.offsets[2])
+    if result.proof_status is not None:
+        lines.append("Проверка привязки имени в сохранённой версии: " + result.proof_status)
+        lines.append("Проверен только снимок Git, не рабочие изменения и не выполнение.")
+        shown = result.refuted if detail else result.refuted[:4]
+        lines.append(f"Опровергнуто для выбранной функции: {len(result.refuted)}; показано {len(shown)}.")
+        for site in shown:
+            lines.append(f'{site.source["name"]}, строка {site.span[0]}: вместо {site.original["name"]} '
+                         f'Python ищет {site.replacement["name"]} внутри этого класса. Это не наблюдение исполнения.')
     lines.append(_NOTE)
     return "\n".join(lines)
 
@@ -278,6 +286,8 @@ class ProjectMapPanel:
         self._label(ttk, frame, self.status, 5)
         self.links_button = ttk.Button(frame, text="Связи из карты…", command=self.query)
         self.links_button.grid(row=6, sticky="w", pady=(8, 4))
+        self.effective_button = ttk.Button(frame, text="Проверить привязки имён…", command=partial(self.query, effective=True))
+        self.effective_button.grid(row=11, sticky="w", pady=2)
         self._label(ttk, frame, self.link_status, 7)
         self.detail_button = ttk.Button(frame, text="Подробнее о связях", command=self.detail)
         self.detail_button.grid(row=8, sticky="w")
@@ -327,7 +337,7 @@ class ProjectMapPanel:
             self.mode.set(f"Режим: {_MODES[profile]} значащих токенов на файл\nВерсия: {PROFILES[profile].analyzer}")
         ready = ready and scope is not None and not self.active
         self.selector.configure(state="readonly" if ready else "disabled")
-        for button in (self.start_button, self.resume_button, self.inspect_button, self.links_button):
+        for button in (self.start_button, self.resume_button, self.inspect_button, self.links_button, self.effective_button):
             button.configure(state="normal" if ready else "disabled")
         stopping = self.job is not None and not self.job.cancel.is_set()
         self.pause_button.configure(state="normal" if stopping else "disabled")
@@ -390,7 +400,7 @@ class ProjectMapPanel:
                                         parent=self.host.root)
         return (path, symbol) if symbol is not None else None
 
-    def query(self) -> None:
+    def query(self, *, effective: bool = False) -> None:
         if not self._ready() or self.scope is None:
             return
         scope, generation = self.scope, self.generation
@@ -404,7 +414,8 @@ class ProjectMapPanel:
         if selection is None:
             return
         self._clear_links()
-        self._launch(partial(_read, partial(maps.observe_links, scope, *selection)), "Читаю сохранённую карту…")
+        read = partial(maps.observe_links, scope, *selection)
+        self._launch(partial(_read, partial(read, effective=True) if effective else read), "Читаю сохранённую карту…")
 
     def detail(self) -> None:
         if self._ready() and self.last_result is not None:
@@ -417,6 +428,8 @@ class ProjectMapPanel:
         cursor = self.last_result.continuation
         if cursor is not None:
             work = partial(maps.observe_links, self.scope, cursor.path, cursor.symbol, continuation=cursor)
+            if cursor.proof_scope is not None:
+                work = partial(work, effective=True)
             self._launch(partial(_read, work), "Читаю следующую часть той же карты…")
 
     def _stop(self, intent: str) -> None:

@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event
 
 from . import dependency_publication as pub
+from . import dependency_refutation as refute
 from .dependency_map import _bind
 from .dependency_metadata import PROFILES, Record, safe_name, safe_path, sha
 from .dependency_receipt import ReceiptStore
@@ -136,6 +137,7 @@ class LinkCursor:
     path: str
     symbol: str
     offsets: tuple[int, int, int]
+    proof_scope: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,9 @@ class LinkResult:
     candidate_total: int = 0
     offsets: tuple[int, int, int] = (0, 0, 0)
     continuation: LinkCursor | None = None
+    proof_status: str | None = None
+    proof_verifier: str | None = None
+    refuted: tuple[refute.Site, ...] = ()
 
 
 class _Read:
@@ -309,28 +314,91 @@ def _link_offsets(scope: MapScope, path: str, symbol: str, cursor: LinkCursor | 
     return cursor.offsets
 
 
+class _Effective:
+    """Raw graph emits a file's rows before its summary. Buffer only the selected source's
+    bounded rows. Keep independent raw counts for a stale selection or an incomplete proof.
+    """
+    def __init__(self, path: str, symbol: str, offsets: tuple[int, int, int]) -> None:
+        self.links = _Links(path, symbol, offsets)
+        self.raw: list[Record] = []
+        self.verdict = refute.Verdict("not_established")
+        self.over_limit = False
+
+    def edge(self, edge: Record) -> None:
+        if edge["source"]["path"] != self.links.path or self.over_limit:
+            self.links.edge(edge)
+        elif len(self.raw) < refute.MAX_SITE_ROWS:
+            self.raw.append(edge)
+        else:
+            self.over_limit = True
+            for row in self.raw:
+                self.links.edge(row)
+            self.raw.clear()
+            self.links.edge(edge)
+
+    def file(self, file: Record, reader: _Read) -> None:
+        self.links.file(file)
+        if file["path"] != self.links.path or reader.graph is None:
+            return
+        if self.over_limit:
+            self.verdict = refute.Verdict("unverified_scope")
+        else:
+            git = reader.graph._inventory._scope.repository
+            self.verdict = refute.verify(file, self.raw, PROFILES[reader.scope.profile], git)
+            for row in self.raw:
+                site = self.verdict.at(row)
+                self.links.edge(dict(row, target=site.replacement) if site else row)
+            self.raw.clear()
+
+    def result(self, original: _Links, summary: GraphSummary | None, scope: MapScope,
+               cursor: LinkCursor | None) -> LinkResult:
+        current = summary is not None and summary.current
+        selected = self.links if current else original
+        status = self.verdict.status if current else "historical_or_unconfirmed"
+        proof_scope = (refute.VERIFIER, status)
+        if cursor is not None and cursor.proof_scope != proof_scope:
+            raise ValueError("Map link continuation proof changed.")
+        result = selected.result(summary, scope)
+        following = replace(result.continuation, proof_scope=proof_scope) if result.continuation else None
+        sites = tuple(site for site in self.verdict.sites.values()
+                      if current and any(endpoint["name"] == selected.symbol
+                                         for endpoint in (site.original, site.replacement, site.source)))
+        return replace(result, proof_status=status, proof_verifier=refute.VERIFIER, refuted=sites, continuation=following)
+
+
+def _scan_links(reader: _Read, links: _Links, checked: _Effective | None) -> None:
+    for row in reader.rows():
+        if "file" in row:
+            links.file(row["file"])
+            if checked:
+                checked.file(row["file"], reader)
+        else:
+            links.edge(row)
+            if checked:
+                checked.edge(row)
+
+
 def observe_links(scope: MapScope, path: str, symbol: str, cancel: Event, *,
-                  continuation: LinkCursor | None = None) -> LinkResult:
+                  continuation: LinkCursor | None = None, effective: bool = False) -> LinkResult:
     if cancel.is_set():
         raise CancelledError
     if not safe_path(path) or not path.endswith(".py") or not (symbol == "<module>" or safe_name(symbol)):
         raise ValueError("Choose a relative Python file and exact function name.")
     offsets = _link_offsets(scope, path, symbol, continuation)
+    if type(effective) is not bool or (continuation is not None and effective != (continuation.proof_scope is not None)):
+        raise ValueError("Map link continuation mode unconfirmed.")
+    checked = _Effective(path, symbol, offsets) if effective else None
     state = state_directory(scope, create=False)
     links = _Links(path, symbol, offsets)
     if state is None:
         if continuation is not None:
             raise ValueError("Map link continuation unavailable.")
-        return links.result(None, scope)
+        return checked.result(links, None, scope, None) if checked else links.result(None, scope)
     reader = _Read(scope, state, cancel)
     if continuation is not None and (reader.graph is None or reader.graph.pin != continuation.pin):
         raise ValueError("Map link continuation selection changed.")
-    for row in reader.rows():
-        if "file" in row:
-            links.file(row["file"])
-        else:
-            links.edge(row)
+    _scan_links(reader, links, checked)
     summary = reader.summary()
     if cancel.is_set():
         raise CancelledError
-    return links.result(summary, scope)
+    return checked.result(links, summary, scope, continuation) if checked else links.result(summary, scope)
