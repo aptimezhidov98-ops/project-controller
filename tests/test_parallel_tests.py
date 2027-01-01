@@ -1,6 +1,12 @@
 """Safety checks for the optional parallel unittest runner."""
 
+import io
+import sys
 import unittest
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import parallel_tests as runner
@@ -110,6 +116,69 @@ class ParallelTests(unittest.TestCase):
         self.assertFalse(runner.complete({"ordinary"}, {**allowed, "new": "skip"}, properties=False, windows=False))
         self.assertFalse(runner.complete({"ordinary"}, dict.fromkeys(allowed, "other"),
                                          properties=False, windows=False))
+
+    def test_strict_local_rejects_even_ci_allowed_skips_and_missing_properties(self):
+        passed = set(runner.REQUIRED_PROPERTIES)
+        self.assertTrue(runner.complete(passed, {}, properties=True, windows=False, strict_local=True))
+        self.assertTrue(runner.complete(passed, {}, properties=True, windows=True, strict_local=True))
+        for windows, properties in ((True, True), (False, False), (True, False)):
+            allowed = runner.expected_skips(windows=windows, properties=properties)
+            with self.subTest(windows=windows, properties=properties):
+                self.assertTrue(allowed)
+                self.assertTrue(runner.complete(passed, allowed, properties=properties, windows=windows))
+                self.assertFalse(runner.complete(passed, allowed, properties=properties, windows=windows,
+                                                 strict_local=True))
+        self.assertFalse(runner.complete({"ordinary"}, {}, properties=True, windows=False, strict_local=True))
+        self.assertFalse(runner.complete(passed, {}, properties=False, windows=False, strict_local=True))
+        self.assertFalse(runner.complete(set(), {}, properties=True, windows=False, strict_local=True))
+
+    def test_strict_local_run_rejects_exact_windows_ci_skip(self):
+        # A complete synthetic worker result can be accepted by the CI
+        # policy, but the same result is incomplete in the local gate.
+        passed = tuple(sorted(runner.REQUIRED_PROPERTIES))
+        skipped = tuple(runner.expected_skips(windows=True, properties=True).items())
+        expected = passed + tuple(name for name, _ in skipped)
+        result = runner.BatchResult(expected, passed, skipped, True, 0.1, "")
+        for strict in (False, True):
+            with (self.subTest(strict=strict), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+                  patch.object(runner, "os", SimpleNamespace(name="nt")),
+                  patch.object(runner.importlib.util, "find_spec", return_value=object()),
+                  patch.object(runner, "discover", return_value=[unittest.TestSuite(example(n) for n in expected)]),
+                  patch.object(runner, "ProcessPoolExecutor") as pool):
+                completed = Future()
+                completed.set_result(result)
+                pool.return_value.__enter__.return_value.submit.return_value = completed
+                self.assertEqual(runner.run(2, strict_local=strict), not strict)
+
+    def test_strict_local_missing_hypothesis_stops_before_discovery_or_workers(self):
+        with (redirect_stderr(io.StringIO()) as output,
+              patch.object(runner.importlib.util, "find_spec", return_value=None),
+              patch.object(runner, "discover") as discover, patch.object(runner, "ProcessPoolExecutor") as pool):
+            self.assertFalse(runner.run(2, strict_local=True))
+            self.assertIn("Hypothesis", output.getvalue())
+            discover.assert_not_called()
+            pool.assert_not_called()
+
+    def test_strict_local_cli_is_opt_in_and_child_failure_still_propagates(self):
+        for strict in (False, True):
+            with (self.subTest(strict=strict),
+                  patch.object(sys, "argv", ["parallel_tests", "--workers", "2"] + (["--strict-local"] if strict else [])),
+                  patch.object(runner, "run", return_value=True) as run):
+                try:
+                    code = runner.main()
+                except SystemExit as error:
+                    code = error.code
+                self.assertEqual(code, 0)
+                run.assert_called_once_with(2, strict_local=strict)
+
+        with (redirect_stdout(io.StringIO()), patch.object(runner.importlib.util, "find_spec", return_value=object()),
+              patch.object(runner, "discover", return_value=[example("worker-case")]),
+              patch.object(runner, "ProcessPoolExecutor") as pool):
+            failed = Future()
+            failed.set_exception(BrokenProcessPool("synthetic worker crash"))
+            pool.return_value.__enter__.return_value.submit.return_value = failed
+            with self.assertRaises(BrokenProcessPool):
+                runner.run(2, strict_local=True)
 
     def test_incomplete_lifecycle_and_worker_disagreement(self):
         class Interrupted(unittest.TestCase):

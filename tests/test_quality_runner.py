@@ -1,9 +1,11 @@
 """Regression coverage for the developer quality runner's process boundary."""
 
+import io
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -37,6 +39,82 @@ class QualityRunnerTests(unittest.TestCase):
             self.assertTrue(check_quality._run_suites([]))
         suite.assert_called_once_with("test*.py")
         process.assert_not_called()
+
+    def _main(self, *args):
+        with patch.object(sys, "argv", ["check_quality.py", *args]), patch.object(sys, "path", list(sys.path)):
+            try:
+                return check_quality.main()
+            except SystemExit as error:
+                return error.code
+
+    def test_default_and_coverage_file_keep_existing_full_coverage_path(self):
+        for args, paths in (((), []),
+                            (("--coverage-file", "project_controller/local_checks.py"),
+                             [str(check_quality._ROOT / "project_controller/local_checks.py")])):
+            with (self.subTest(args=args),
+                  patch.object(check_quality.importlib.util, "find_spec", return_value=object()),
+                  patch.object(check_quality, "_statics", return_value=True) as statics,
+                  patch.object(check_quality, "_focused", return_value=True) as focused,
+                  patch.object(check_quality, "_with_coverage", return_value=True) as coverage,
+                  patch.object(check_quality.subprocess, "run") as process):
+                self.assertEqual(self._main(*args), 0)
+                statics.assert_called_once_with()
+                focused.assert_called_once_with([])
+                coverage.assert_called_once_with(paths)
+                process.assert_not_called()
+
+    def test_invalid_parallel_coverage_options_stop_before_checks(self):
+        cases = (
+            (("--workers", "2"), "requires --no-coverage"),
+            (("--workers", "2", "--coverage-file", "project_controller/local_checks.py"), "requires --no-coverage"),
+            (("--no-coverage", "--coverage-file", "project_controller/local_checks.py"),
+             "--coverage-file cannot be used with --no-coverage"),
+            (("--workers", "3"), "invalid choice"),
+        )
+        for args, reason in cases:
+            with (self.subTest(args=args), redirect_stderr(io.StringIO()) as output,
+                  patch.object(check_quality, "_statics") as statics,
+                  patch.object(check_quality, "_run_suites") as suites):
+                self.assertEqual(self._main(*args), 2)
+                self.assertIn(reason, output.getvalue())
+                statics.assert_not_called()
+                suites.assert_not_called()
+
+    def test_explicit_no_coverage_runs_exact_one_strict_full_worker_command(self):
+        for workers in (1, 2):
+            with (self.subTest(workers=workers), redirect_stdout(io.StringIO()) as output,
+                  patch.object(check_quality.importlib.util, "find_spec", return_value=object()),
+                  patch.object(check_quality, "_statics", return_value=True) as statics,
+                  patch.object(check_quality, "_suite") as direct,
+                  patch.object(check_quality, "_with_coverage") as coverage,
+                  patch.object(check_quality.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0)) as run):
+                self.assertEqual(self._main("--workers", str(workers), "--no-coverage"), 0)
+                statics.assert_called_once_with()
+                direct.assert_not_called()
+                coverage.assert_not_called()
+                run.assert_called_once_with(
+                    [sys.executable, "-B", "-m", "scripts.parallel_tests", "--workers", str(workers), "--strict-local"],
+                    cwd=check_quality._ROOT, check=False,
+                )
+                self.assertIn("coverage was not measured", output.getvalue())
+
+    def test_parallel_full_still_runs_after_failed_checks_and_propagates_any_failure(self):
+        for static_ok, focus_status, worker_status in ((False, 0, 0), (True, 1, 0), (True, 0, 7), (True, 0, -9)):
+            with (self.subTest(static_ok=static_ok, focus=focus_status, worker=worker_status),
+                  redirect_stdout(io.StringIO()),
+                  patch.object(check_quality.importlib.util, "find_spec", return_value=object()),
+                  patch.object(check_quality, "_statics", return_value=static_ok),
+                  patch.object(check_quality, "_with_coverage") as coverage,
+                  patch.object(check_quality.subprocess, "run", side_effect=[
+                      subprocess.CompletedProcess([], focus_status), subprocess.CompletedProcess([], worker_status),
+                  ]) as run):
+                self.assertEqual(self._main("--test", "test_fixture.py", "--workers", "2", "--no-coverage"), 1)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args_list[0].args[0][-1], "test_fixture.py")
+                self.assertEqual(run.call_args_list[1].args[0],
+                                 [sys.executable, "-B", "-m", "scripts.parallel_tests", "--workers", "2", "--strict-local"])
+                coverage.assert_not_called()
 
     def test_subprocess_rejects_success_text_with_skipped_test(self):
         with tempfile.TemporaryDirectory() as directory:
