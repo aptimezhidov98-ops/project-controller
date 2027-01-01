@@ -1,6 +1,7 @@
+import io
 import unittest
 from email.message import Message
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from urllib.error import HTTPError
 
 from project_controller.beginner_auth_read import AuthenticatedReads, SignInExpired
@@ -15,10 +16,14 @@ class AuthenticatedReadsTests(unittest.TestCase):
         opener_patch = patch("project_controller.beginner_auth_read.build_opener")
         self.addCleanup(opener_patch.stop)
         self.opener = opener_patch.start().return_value
-        self.response = MagicMock()
-        self.response.headers = Message()
-        self.response.read.return_value = b'{"full_name":"owner/repo","private":false}'
-        self.opener.open.return_value.__enter__.return_value = self.response
+        self.body = b'{"full_name":"owner/repo","private":false}'
+
+        def response(*args, **kwargs):
+            result = io.BytesIO(self.body)
+            result.headers = Message()
+            return result
+
+        self.opener.open.side_effect = response
         self.read = AuthenticatedReads("owner/repo", TOKEN)
 
     def test_only_exact_target_gets_the_bearer_header(self):
@@ -37,7 +42,7 @@ class AuthenticatedReadsTests(unittest.TestCase):
         with self.assertRaises(GitHubError):
             self.read(REPO + "/actions/runs")
         self.opener.open.assert_not_called()
-        self.response.read.return_value = b'{"full_name":"owner/repo","private":true}'
+        self.body = b'{"full_name":"owner/repo","private":true}'
         with self.assertRaises(GitHubError):
             self.read(REPO)
         with self.assertRaises(GitHubError):

@@ -11,6 +11,12 @@ from urllib.request import Request, urlopen
 from .json_input import unambiguous_loads
 
 _INVALID_RUN_EVENT = "Invalid GitHub response for workflow run event."
+# Per returned HTTP body, not the number of pages or rows. A typical 100-row
+# check-runs page with two near-64 KiB output fields per row fits within this
+# ceiling; larger legitimate pages are possible and must fail closed.
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_RESPONSE_CHUNK_BYTES = 64 * 1024
+_BODY_LENGTH_INVALID = "GitHub response body length could not be verified."
 
 
 class GitHubError(Exception):
@@ -19,6 +25,14 @@ class GitHubError(Exception):
 
 class GitHubTimeout(GitHubError):
     """A single transport operation timed out, not necessarily the overall wait."""
+
+
+class GitHubBodyError(GitHubError):
+    """The returned HTTP body could not be confirmed as complete."""
+
+
+class GitHubBodyTooLarge(GitHubBodyError):
+    """The returned HTTP body exceeded the local resource limit."""
 
 
 class SignInExpired(GitHubError):
@@ -130,6 +144,43 @@ class GitHubRead(Protocol):
     def __call__(self, path: str, query: dict | None = None) -> tuple[object, bool]: ...
 
 
+def _declared_body_length(headers) -> str | None:
+    lengths = [value for name, value in headers.items() if name.lower() == "content-length"]
+    if not lengths:
+        return None
+    # Reject ambiguous framing, even repeated identical length fields.
+    if len(lengths) != 1 or any(name.lower() == "transfer-encoding" for name, _ in headers.items()):
+        raise GitHubBodyError(_BODY_LENGTH_INVALID)
+    if not isinstance(lengths[0], str):
+        raise GitHubBodyError(_BODY_LENGTH_INVALID)
+    digits = lengths[0].strip(" \t")
+    if not digits.isascii() or not digits.isdecimal():
+        raise GitHubBodyError(_BODY_LENGTH_INVALID)
+    # Compare canonical decimal text at EOF, without allocating from the
+    # declaration or converting unbounded header digits to an integer.
+    return digits.lstrip("0") or "0"
+
+
+def _read_response_body(response) -> bytearray:
+    declared = _declared_body_length(response.headers)
+    body = bytearray()
+    while True:
+        size = min(_RESPONSE_CHUNK_BYTES, _MAX_RESPONSE_BYTES + 1 - len(body))
+        chunk = response.read(size)
+        if not isinstance(chunk, bytes):
+            raise GitHubBodyError("Invalid GitHub response body.")
+        if not chunk:
+            if declared is not None and declared != str(len(body)):
+                raise GitHubBodyError(_BODY_LENGTH_INVALID)
+            return body
+        if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+            raise GitHubBodyTooLarge(
+                f"GitHub response body exceeds the supported size limit of {_MAX_RESPONSE_BYTES} bytes.")
+        if len(chunk) > size:
+            raise GitHubBodyError(_BODY_LENGTH_INVALID)
+        body.extend(chunk)
+
+
 def read_api_json(path: str, query: dict | None, *, opener, timeout: float,
                   token: str | None = None) -> tuple[object, bool]:
     """Decode one GitHub API response; authenticated callers must bind routes and disable redirects."""
@@ -154,7 +205,7 @@ def read_api_json(path: str, query: dict | None, *, opener, timeout: float,
                     unresolved_next |= field_unresolved
             if unresolved_next and not has_next:
                 raise GitHubError("GitHub pagination Link context could not be verified.")
-            return unambiguous_loads(response.read()), has_next
+            return unambiguous_loads(_read_response_body(response)), has_next
     except HTTPError as error:
         response_headers: Message[str, str] | dict[str, str] = error.headers or {}
         if error.code == 429 or (error.code == 403 and (

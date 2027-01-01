@@ -7,6 +7,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 
 from .github import (
+    GitHubBodyError,
+    GitHubBodyTooLarge,
     GitHubError,
     GitHubRead,
     GitHubTimeout,
@@ -116,14 +118,24 @@ def check(url: str, *, read=read_public_github) -> CheckView:
         return CheckView("GitHub не ответил вовремя", "Попробуйте ещё раз позже.",
                          "Причина: превышено время ожидания ответа.")
     except GitHubError as error:
-        cause = error.__cause__
-        if isinstance(cause, (OSError, HTTPException)) and not isinstance(cause, HTTPError):
-            return CheckView("Не удалось связаться с GitHub", "Проверьте интернет и повторите попытку.",
-                             "Причина: ошибка сетевого запроса.")
-        return CheckView("Не удалось проверить", "Проверьте ссылку и доступность репозитория или попробуйте ещё раз.",
-                         "GitHub не подтвердил нужные данные. Результат проверок неизвестен.")
+        return _github_error_view(error)
 
     return _result_view(repository, label, report)
+
+
+def _github_error_view(error: GitHubError) -> CheckView:
+    if isinstance(error, GitHubBodyTooLarge):
+        return CheckView("Ответ GitHub слишком большой", "Повторите проверку позже.",
+                         "Превышен локальный предел размера ответа. Результат проверок неизвестен.")
+    if isinstance(error, GitHubBodyError):
+        return CheckView("Ответ GitHub не подтверждён", "Повторите проверку позже.",
+                         "Размер или полнота ответа не подтверждены. Результат проверок неизвестен.")
+    cause = error.__cause__
+    if isinstance(cause, (OSError, HTTPException)) and not isinstance(cause, HTTPError):
+        return CheckView("Не удалось связаться с GitHub", "Проверьте интернет и повторите попытку.",
+                         "Причина: ошибка сетевого запроса.")
+    return CheckView("Не удалось проверить", "Проверьте ссылку и доступность репозитория или попробуйте ещё раз.",
+                     "GitHub не подтвердил нужные данные. Результат проверок неизвестен.")
 
 
 def _result_view(repository: str, label: str, report: dict) -> CheckView:

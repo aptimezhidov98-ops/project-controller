@@ -6,6 +6,7 @@ from functools import partial
 from http.client import HTTPException
 
 from .github import (
+    GitHubBodyError,
     GitHubError,
     GitHubTimeout,
     RateLimited,
@@ -196,7 +197,8 @@ def wait_for_report(status, timeout, *, read, clock, sleep, max_requests, initia
     except WaitStopped as stop:
         return _unfinished_report(stop, budget, trusted, evidence)
     except GitHubError as error:
-        if trusted is None or not isinstance(error.__cause__, (OSError, HTTPException)):
+        if trusted is None or not (isinstance(error, GitHubBodyError)
+                                   or isinstance(error.__cause__, (OSError, HTTPException))):
             raise
         report = WaitReport(trusted, "transport_interrupted", evidence)
         if evidence.conflicts:
