@@ -57,6 +57,7 @@ class DependencyLinksRequest:
     symbol: str
     project: Project | None = None
     continuation: str | None = None
+    evidence_summary: bool = False
 
 
 def _base(status: str, reason: str) -> Record:
@@ -71,6 +72,7 @@ def _py_path(value: object) -> bool:
 
 def _valid_request(value: object) -> bool:
     return (isinstance(value, DependencyLinksRequest) and exact_oid(value.tree) and is_input_revision(value.report_sha256)
+            and type(value.evidence_summary) is bool and not (value.evidence_summary and value.continuation is not None)
             and _py_path(value.path) and safe_name(value.symbol) and valid_continuation(value.continuation)
             and all(isinstance(item, str) and item.isprintable() and len(item) <= 4096 and Path(item).is_absolute()
                     for item in (value.repository, value.state_dir, value.report_file))
@@ -299,8 +301,36 @@ def _freshness(repository: LocalGit, commit: str) -> str:
         return "head_unconfirmed"
 
 
+def _file_change(report: Record, path: str) -> str:
+    """A reported file change never proves that the selected symbol changed."""
+    if report["base_commit"] is None:
+        return "no_comparison"
+    if report["coverage"]["change_inventory"] != "observed":
+        return "unconfirmed"
+    matches = [row["status"] for row in report["changes"] if row["path"] == path]
+    if len(matches) == 1:
+        return str(matches[0])
+    return "unconfirmed" if matches or report["coverage"]["filtered_changes"] else "not_listed"
+
+
+def _evidence_summary(report: Record, rows: list[Record], request: DependencyLinksRequest,
+                      binding_digest: str) -> Record:
+    """Count all selected records before paging. Test references overlap static facts."""
+    categories = Counter(row["category"] for row in rows)
+    lexical = Counter(row["kind"] for row in rows if row["category"] == "lexical")
+    return {"binding": binding_digest, "file_change": _file_change(report, request.path),
+            "static_imports": lexical["import"], "lexical_calls": lexical["call"],
+            "test_references": sum(bool(row.get("test_reference")) for row in rows),
+            "file_candidates": categories["candidate_context"], "historical_links": categories["historical"],
+            "suggestions": categories["suggested"], "stale_file_suggestions": categories["stale_context"],
+            "refutation": "not_evaluated"}
+
+
 def _selected_page(result: Record, report: Record, rows: list[Record], request: DependencyLinksRequest,
                    binding_digest: str) -> Record:
+    if request.evidence_summary:
+        result["evidence_summary"] = _evidence_summary(report, rows, request, binding_digest)
+        return result if _fits(result) else _base("recheck", "response_limit")
     scope = sha(canonical([OPERATION, binding_digest, request.report_sha256, report["index_sha256"],
                            report["graph_sha256"], report["tree"], report["commit"], report["analyzer"],
                            request.path, request.symbol]))
@@ -390,13 +420,18 @@ def dependency_links_command(argv: list[str]) -> int:
     for flag in ("repository", "state-dir", "tree", "path", "symbol"):
         parser.add_argument("--" + flag, action="append", required=True)
     parser.add_argument("--report", action="append", nargs=2, required=True, metavar=("FILE", "SHA256"))
-    parser.add_argument("--continuation", action="append", default=[])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--continuation", action="append", default=[])
+    mode.add_argument("--evidence-summary", action="count", default=0,
+                      help="Summarize all recorded links for this symbol without running tests or paging.")
     args = parser.parse_args(argv)
-    if any(len(value) != 1 for value in (args.repository, args.state_dir, args.tree, args.path, args.symbol, args.report)) or len(args.continuation) > 1:
+    required = (args.repository, args.state_dir, args.tree, args.path, args.symbol, args.report)
+    if any(len(value) != 1 for value in required) or len(args.continuation) > 1 or args.evidence_summary > 1:
         parser.error("Options must occur once.")
     file, pin = args.report[0]
     request = DependencyLinksRequest(args.repository[0], args.state_dir[0], args.tree[0], file, pin, args.path[0], args.symbol[0],
-                                     continuation=args.continuation[0] if args.continuation else None)
+                                     continuation=args.continuation[0] if args.continuation else None,
+                                     evidence_summary=bool(args.evidence_summary))
     if not _valid_request(request):
         parser.error("Expected absolute local paths, exact pins, permitted Python path and exact qualified local symbol.")
     try:
