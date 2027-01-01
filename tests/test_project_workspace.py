@@ -449,7 +449,7 @@ class WorkspaceViewTests(unittest.TestCase):
         for manual, ledger, minimum in ((choice, None, "high"), (None, snapshot, "high"), (None, None, None)):
             with self.subTest(manual=manual, ledger=ledger, minimum=minimum):
                 request = ResourceRequest(self.view.project, str(policy), "routine", manual, 0, ledger, minimum)
-                with patch("project_controller.project_resources.read_local_bytes") as read, self.assertRaises(ValueError):
+                with patch("project_controller.project_resources.load_model_policy") as read, self.assertRaises(ValueError):
                     observe_resources(request)
                 read.assert_not_called()
         self.assertFalse(directory.exists())
@@ -572,6 +572,173 @@ class WorkspaceViewTests(unittest.TestCase):
             self.drain()
         ledger_read.assert_not_called()
         self.assertIsNone(panel.observation)
+
+    def test_model_policy_common_bounds_and_legacy_inputs_match_cli_at_public_panel(self):
+        from test_model_policy_loader import nested, padded, raw
+
+        panel, policy, directory, check = self.select_resource_fixture()
+        self.seed_resource_journal(directory)
+        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        doc = json.loads(policy.read_bytes())
+        payloads = [padded(doc, n) for n in (65535, 65536, 65537, 1024 * 1024)]
+        payloads += [nested(doc, n) for n in (32, 33, 65, 128)]
+        payloads.append(raw({**doc, "models": doc["models"] + [
+            {"model": f"model-{i:04d}", "effort": "medium", "cost": i + 1, "available": True}
+            for i in range(2500)]}))
+        for body in payloads:
+            with self.subTest(size=len(body)):
+                policy.write_bytes(body)
+                check()
+                self.drain()
+                code, out, err = run_cli("recommend", "development", "--policy", policy, "--all-budgets",
+                                         "--spent", "0", "--check-pair", "chosen", "medium", "--reservation-snapshot",
+                                         directory, "beta", "B", "dec")
+                self.assertEqual((code, err), (0, ""))
+                self.assertIsNotNone(panel.observation)
+                self.assertEqual(panel.observation.report, json.loads(out))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
+
+    def test_model_policy_explicit_extended_panel_preserves_strict_limits_and_invalidates_old_report(self):
+        from test_model_policy_loader import nested, padded
+
+        panel, policy, directory, check = self.select_resource_fixture()
+        self.seed_resource_journal(directory)
+        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        doc = json.loads(policy.read_bytes())
+        for payload, reason in ((padded(doc, 1024 * 1024 + 1), "размер"), (nested(doc, 129), "вложен")):
+            with self.subTest(reason=reason):
+                policy.write_bytes(payload)
+                with patch("project_controller.project_resources.observe_snapshot") as read:
+                    check()
+                    self.drain()
+                read.assert_not_called()
+                self.assertIsNone(panel.observation)
+                self.assertIn(reason, panel.details.content.lower())
+                panel.fields["policy_limits"].set("1048577 129")
+                self.assertIsNone(panel.observation)
+                check()
+                self.drain()
+                code, out, err = run_cli("recommend", "development", "--policy", policy, "--all-budgets",
+                                         "--spent", "0", "--check-pair", "chosen", "medium", "--reservation-snapshot",
+                                         directory, "beta", "B", "dec", "--policy-limits", "1048577", "129")
+                self.assertEqual((code, err), (0, ""))
+                self.assertIsNotNone(panel.observation)
+                self.assertEqual(panel.observation.report, json.loads(out))
+                panel.fields["policy_limits"].set("std")
+                self.assertIsNone(panel.observation)
+                panel.fields["policy_limits"].set("стандартный (1 МиБ / 128)")
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
+
+    def test_model_policy_extended_paired_mode_matches_cli_and_resets_with_project(self):
+        from test_model_policy_loader import nested
+
+        panel, policy, directory, check = self.select_paired_resource_fixture()
+        doc = json.loads(policy.read_bytes())
+        policy.write_bytes(nested(doc, 129))
+        with patch("project_controller.project_resources.observe_snapshot") as read:
+            check()
+            self.drain()
+            self.assertIsNone(panel.observation)
+            self.assertIn("вложен", panel.details.content.lower())
+            panel.fields["policy_limits"].set("1048576 129")
+            check()
+            self.drain()
+        read.assert_not_called()
+        code, out, err = run_cli("recommend", "routine", "--policy", policy, "--all-budgets", "--spent", "0",
+                                 "--review-minimum-effort", "high", "--policy-limits", "1048576", "129")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertEqual(panel.observation.report["execution_authorization"], "not_evaluated")
+        self.assertFalse(directory.exists())
+        self.add(self.second)
+        self.assertIsNone(panel.observation)
+        self.assertEqual(panel.fields["policy_limits"].get(), "стандартный (1 МиБ / 128)")
+
+    def test_model_policy_replacement_before_return_refuses_stale_panel_and_ledger(self):
+        from test_model_policy_loader import replace_during_close
+
+        from project_controller import model_policy, project_resources
+
+        panel, policy, directory, check = self.select_resource_fixture()
+        self.seed_resource_journal(directory)
+        original = policy.read_bytes()
+        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        check()
+        self.drain()
+        self.assertIsNotNone(panel.observation)
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                policy.write_bytes(original)
+                replacement = None if remove else policy.with_suffix(".replacement.json")
+                if replacement is not None:
+                    replacement.write_bytes(b'{"budget":true}')
+                with (patch.object(model_policy, "open", side_effect=replace_during_close(policy, replacement), create=True),
+                      patch.object(project_resources, "evaluate_policy", wraps=project_resources.evaluate_policy) as evaluate,
+                      patch.object(project_resources, "observe_snapshot", wraps=project_resources.observe_snapshot) as read):
+                    check()
+                    self.drain()
+                self.assertIsNone(panel.observation)
+                self.assertIn("изменился", panel.details.content.lower())
+                evaluate.assert_not_called()
+                read.assert_not_called()
+                if remove:
+                    self.assertFalse(policy.exists())
+                else:
+                    self.assertEqual(policy.read_bytes(), b'{"budget":true}')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
+
+    def test_model_policy_panel_reasons_are_specific_and_do_not_leak_path_or_content(self):
+        panel, policy, directory, check = self.select_resource_fixture()
+        original = policy.read_bytes()
+        for contents, reason in ((b'{"budget":1,"budget":2}', "повтор"), (b'\xff', "utf-8"),
+                                 (b'{"PRIVATE secret":', "json"), (b'{"budget":true}', "структур")):
+            with self.subTest(reason=reason):
+                policy.write_bytes(contents)
+                with patch("project_controller.project_resources.observe_snapshot") as read:
+                    check()
+                    self.drain()
+                read.assert_not_called()
+                self.assertIsNone(panel.observation)
+                self.assertIn(reason, panel.details.content.lower())
+                self.assertNotIn("PRIVATE secret", panel.details.content)
+                self.assertNotIn(str(policy), panel.details.content)
+        policy.write_bytes(original)
+        linked = policy.with_suffix(".link.json")
+        try:
+            linked.symlink_to(policy)
+        except (OSError, NotImplementedError):
+            pass  # Windows accounts without link privileges still test invalid selection below.
+        else:
+            panel.policy_path = str(linked)
+            with patch("project_controller.project_resources.observe_snapshot") as read:
+                check()
+                self.drain()
+            read.assert_not_called()
+            self.assertIsNone(panel.observation)
+            self.assertIn("файл", panel.details.content.lower())
+        # Do not let Path normalization erase a previously refused raw spelling.
+        panel.policy_path = str(policy.parent) + "/unsafe://models.json"
+        with patch("project_controller.project_resources.observe_snapshot") as read:
+            check()
+            self.drain()
+        read.assert_not_called()
+        self.assertIsNone(panel.observation)
+        self.assertIn("путь", panel.details.content.lower())
+        panel.policy_path = policy.name
+        with patch("project_controller.project_resources.observe_snapshot") as read:
+            check()
+            self.drain()
+        read.assert_not_called()
+        self.assertIsNone(panel.observation)
+        self.assertIn("путь", panel.details.content.lower())
+        panel.policy_path = str(policy)
+        panel.fields["policy_limits"].set("1048576 unknown")
+        with patch("project_controller.project_resources.observe_snapshot") as read:
+            check()
+            self.drain()
+        read.assert_not_called()
+        self.assertIsNone(panel.observation)
+        self.assertIn("предел", panel.details.content.lower())
+        self.assertFalse(directory.exists())
 
     def test_resource_panel_rejection_stays_separate_and_late_parameter_edit_discards_report(self):
         panel, _, directory, check = self.select_resource_fixture(estimate=25)

@@ -9,20 +9,25 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .json_input import decode_local_json
-from .local_file import read_local_bytes
+from .model_policy import (
+    ModelPolicyLoadError,
+    PolicyLimits,
+    PolicyLimitsError,
+    load_model_policy,
+    parse_policy_limits,
+)
 from .project_plan_view import require_project_available
 from .recommendation import EFFORT_ORDER, TASK_MINIMUM, ManualChoice, evaluate_policy
 from .reservation_snapshot import SnapshotSelection, observe_snapshot
 from .task_plan import is_task_id
 from .workspace_presentation import hint_button
-from .workspace_store import Project
+from .workspace_store import Project, WorkspaceError
 
 if TYPE_CHECKING:
     import tkinter
     from tkinter import ttk
 
-_POLICY_LIMIT = 64 * 1024
+_STANDARD_POLICY_LIMITS = "стандартный (1 МиБ / 128)"
 _BOUNDARY = ("Все суммы — условные единицы. Отдельная оценка ревью не включена. "
              "Разрешение на исполнение не оценено; ничего не резервируется и не запускается.")
 _PAIRED_BOUNDARY = ("Все суммы — условные оценки из конфигурации политики; реальные расходы не оценены. "
@@ -70,9 +75,26 @@ _LEDGER_REASON = {
     "unobserved_scopes": "Не все три остатка найдены.",
     "three_observed_balances_cover_estimate": "Три наблюдённых остатка покрывают текущую оценку.",
 }
+_POLICY_LOAD_RU = {
+    "size": "Превышен выбранный предел размера политики. Укажите подходящий расширенный предел.",
+    "depth": "Превышен выбранный предел вложенности JSON. Укажите подходящий расширенный предел.",
+    "path": "Выберите явный абсолютный локальный путь политики.",
+    "not_regular": "Выберите обычный локальный файл политики без ссылки на другой файл.",
+    "changed": "Файл политики изменился во время чтения. Повторите проверку.",
+    "missing": "Файл политики не найден.",
+    "access": "Не удалось получить доступ к файлу политики.",
+    "encoding": "Неверная кодировка политики; требуется UTF-8.",
+    "duplicate": "В JSON политики повторяется ключ.",
+    "constant": "JSON политики содержит недопустимое числовое значение.",
+    "json": "Некорректный JSON политики.",
+    "decoder_depth": "Вложенность JSON превышает возможности декодера.",
+    "schema": "Некорректная структура модели или бюджета в политике.",
+    "resource": "Недостаточно ресурсов для чтения или оценки выбранной политики.",
+}
 _FIELDS = (
     ("mode", "Режим оценки", _MANUAL_MODE, (_MANUAL_MODE, _PAIRED_MODE)),
     ("risk", "Тип задачи", "development", tuple(TASK_MINIMUM)),
+    ("policy_limits", "Предел политики (байты, глубина)", _STANDARD_POLICY_LIMITS, ()),
     ("review_minimum_effort", "Минимальный уровень ревью", "high", tuple(EFFORT_ORDER)),
     ("model", "Имя модели из политики", "", ()),
     ("effort", "Уровень рассуждения", "medium", tuple(EFFORT_ORDER)),
@@ -92,6 +114,7 @@ class ResourceRequest:
     spent: int | None
     snapshot: SnapshotSelection | None
     review_minimum_effort: str | None = None
+    limits: PolicyLimits = PolicyLimits()
 
 
 @dataclass(frozen=True)
@@ -113,8 +136,8 @@ def observe_resources(request: ResourceRequest) -> ResourceObservation:
     """Reuse the CLI's policy evaluation, with an optional ledger only for manual choice."""
     require_project_available(request.project)
     path = request.policy_path
-    if not Path(path).is_absolute() or request.task_type not in TASK_MINIMUM:
-        raise ValueError("Expected an explicit local policy and task type.")
+    if request.task_type not in TASK_MINIMUM:
+        raise ValueError("Expected a known task type.")
     snapshot = request.snapshot
     minimum = request.review_minimum_effort
     if minimum is not None:
@@ -125,14 +148,28 @@ def observe_resources(request: ResourceRequest) -> ResourceObservation:
     if snapshot is not None and (not Path(snapshot.directory).is_absolute()
                                  or not all(map(is_task_id, (snapshot.project, snapshot.task, snapshot.period)))):
         raise ValueError("Invalid selected ledger scope.")
-    policy = decode_local_json(read_local_bytes(path, _POLICY_LIMIT), max_depth=32)
-    checked = evaluate_policy(request.task_type, policy, spent=request.spent, all_budgets=True,
-                              check_pair=request.choice, review_minimum_effort=minimum)
+    policy = load_model_policy(path, limits=request.limits, gui=True)
+    try:
+        checked = evaluate_policy(request.task_type, policy, spent=request.spent, all_budgets=True,
+                                  check_pair=request.choice, review_minimum_effort=minimum)
+    except ValueError as error:
+        raise ModelPolicyLoadError("schema") from error
+    except MemoryError as error:
+        raise ModelPolicyLoadError("resource") from error
     report = dict(checked.report)
     if snapshot is not None:
         report["reservation_snapshot"] = observe_snapshot(snapshot, checked)
     require_project_available(request.project)
     return ResourceObservation(request, datetime.now(timezone.utc).isoformat(timespec="seconds"), report)
+
+
+def _observe_for_panel(request: ResourceRequest) -> ResourceObservation:
+    try:
+        return observe_resources(request)
+    except ModelPolicyLoadError as error:
+        # Only known, safe localized policy reasons pass the existing worker
+        # error channel; don't expose paths, JSON, or arbitrary exceptions.
+        raise WorkspaceError(_POLICY_LOAD_RU[error.reason]) from error
 
 
 def _amount(value: object) -> str:
@@ -231,6 +268,8 @@ class ProjectResourcePanel:
         hint_button(tk, ttk, frame, self.root, "Лимиты (оценка)",
                     "Условная оценка по локальной политике и указанному расходу: одна выбранная модель "
                     "с необязательным журналом или работа вместе с ревью по заявленным остаткам. "
+                    "Стандартный предел политики: 1 МиБ и глубина 128. Для расширенного режима введите два "
+                    "целых числа через пробел (байты и глубина), например 2097152 256. "
                     "Неизвестный расход не равен нулю. Реальные тарифы и разрешение на запуск не оцениваются.").grid(
             row=0, column=1, sticky="e")
         ttk.Label(frame, text="Это условные единицы, не деньги и не фактический остаток тарифа.",
@@ -383,17 +422,19 @@ class ProjectResourcePanel:
 
     def _request(self, project: Project) -> ResourceRequest:
         values = {key: field.get().strip() for key, field in self.fields.items()}
+        selected = values["policy_limits"]
+        limits = PolicyLimits() if selected in ("", _STANDARD_POLICY_LIMITS) else parse_policy_limits(selected.split())
         if values["mode"] == _PAIRED_MODE:
             minimum = values["review_minimum_effort"]
             if minimum not in EFFORT_ORDER:
                 raise ValueError("Invalid review minimum effort.")
-            return ResourceRequest(project, self.policy_path, values["risk"], None, _spent(values["spent"]), None, minimum)
+            return ResourceRequest(project, self.policy_path, values["risk"], None, _spent(values["spent"]), None, minimum, limits)
         if values["mode"] != _MANUAL_MODE:
             raise ValueError("Invalid resource mode.")
         snapshot = SnapshotSelection(self.ledger_path, values["journal_project"], values["journal_task"],
                                      values["journal_period"]) if self.ledger_path else None
         return ResourceRequest(project, self.policy_path, values["risk"], ManualChoice(values["model"], values["effort"]),
-                               _spent(values["spent"]), snapshot)
+                               _spent(values["spent"]), snapshot, limits=limits)
 
     def check(self) -> None:
         if not self._ready or self._picking or self.project is None or not self.policy_path:
@@ -403,13 +444,17 @@ class ProjectResourcePanel:
         self.observation = None
         try:
             request = self._request(self.project)
+        except PolicyLimitsError:
+            self._render("Не удалось проверить предел политики. Оставьте стандартный вариант или введите два "
+                         "целых числа: не менее 1048576 байт и глубины 128 (например 2097152 256).")
+            return
         except ValueError:
             self._render("Не удалось проверить ввод. Укажите минимальный уровень ревью и расход (число или «неизвестно»)."
                          if self._paired() else "Не удалось проверить ввод. Укажите модель, уровень и расход (число или «неизвестно»).")
             return
         self._render("Читаю текущую политику для совместной оценки…" if self._paired() else
                      "Читаю текущую политику и выбранный журнал…")
-        self.start(partial(observe_resources, request), partial(self._finished, generation),
+        self.start(partial(_observe_for_panel, request), partial(self._finished, generation),
                    failure=partial(self._failed, generation))
 
     def _finished(self, generation: int, value: ResourceObservation) -> None:
@@ -418,9 +463,11 @@ class ProjectResourcePanel:
             self._render()
         self.changed()
 
-    def _failed(self, generation: int, _message: str) -> None:
+    def _failed(self, generation: int, message: str) -> None:
         if generation == self._generation:
-            self._render("Не удалось подтвердить локальную проверку. Проверьте политику и формат суммы.\n\n" + _PAIRED_BOUNDARY
-                         if self._paired() else "Не удалось подтвердить локальную проверку. Проверьте политику, формат суммы "
-                         "и ID журнала.\n\n" + _BOUNDARY)
+            if message not in _POLICY_LOAD_RU.values():
+                message = ("Проверьте политику и формат суммы." if self._paired() else
+                           "Проверьте политику, формат суммы и ID журнала.")
+            boundary = _PAIRED_BOUNDARY if self._paired() else _BOUNDARY
+            self._render("Не удалось подтвердить локальную проверку. " + message + "\n\n" + boundary)
         self.changed()
