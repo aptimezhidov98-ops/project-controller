@@ -452,6 +452,12 @@ def _run_project_history(argv: list[str]) -> int:
     return project_history_command(argv)
 
 
+def _run_synthetic_quality(argv: list[str]) -> int:
+    from .synthetic_quality import synthetic_quality_command
+
+    return synthetic_quality_command(argv)
+
+
 _LOCAL_COMMANDS = {
     "activity": activity_command,
     "automation-preview": _run_automation_preview,
@@ -476,6 +482,7 @@ _LOCAL_COMMANDS = {
     "recovery-view": recovery_view_command,
     "resume": resume_command,
     "symbol-source": symbol_source_command,
+    "synthetic-quality": _run_synthetic_quality,
 }
 
 
