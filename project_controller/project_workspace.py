@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from .automation_editor_window import AutomationEditorWindow
 from .dependency_links import OPERATION, DependencyLinksRequest, run_operation
+from .project_history_window import ProjectHistoryWindow
 from .project_map_panel import ProjectMapPanel
 from .project_plan_view import PlanObservation
 from .project_resources import ProjectResourcePanel
@@ -200,6 +201,7 @@ class ProjectWorkspace:
         self.choose_dependency_links = choose_dependency_links or self._pick_dependency_links
         self.store: WorkspaceStore | None = None
         self.automation_editor: AutomationEditorWindow | None = None
+        self.history_window: ProjectHistoryWindow | None = None
         self.project: Project | None = None
         self.available = False
         self.conversation_id: str | None = None
@@ -434,6 +436,8 @@ class ProjectWorkspace:
         self.work_automation = ttk.Button(card, text="Визуальная схема (черновик)",
                                           command=partial(self.open_automation, tk, ttk))
         self.work_automation.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.work_history = ttk.Button(card, text="История проекта", command=partial(self.open_project_history, tk, ttk))
+        self.work_history.grid(row=4, column=0, sticky="w", pady=(6, 0))
         self.feature_planning_buttons = [self.work_plan, self.work_automation]
         message.bind("<Configure>", lambda event: message.configure(wraplength=max(1, event.width)))
         self.feature_grid = ttk.Frame(frame, style="ProjectPaper.TFrame")
@@ -478,6 +482,24 @@ class ProjectWorkspace:
             current=lambda: self.project == project and self.store is store and self.available,
             ready=lambda: not self._busy and self.tasks.editor is None,
             changed=self._refresh, closed=self._automation_closed,
+        )
+
+    def _history_closed(self) -> None:
+        self.history_window = None
+
+    def open_project_history(self, tk, ttk) -> None:
+        project, store = self.project, self.store
+        if project is None or store is None or self._busy or self.tasks.editor is not None:
+            return
+        if self.history_window is not None:
+            self.history_window.focus()
+            return
+        self.history_window = ProjectHistoryWindow(
+            tk, ttk, self.root, project, store, start=self._start,
+            current=lambda: self.project == project and self.store is store,
+            ready=lambda: not self._busy and self.tasks.editor is None,
+            changed=self._refresh, closed=self._history_closed,
+            selected_plan=lambda: self.tasks.observation,
         )
 
     def _allow_automation_leave(self) -> bool:
@@ -688,6 +710,8 @@ class ProjectWorkspace:
         self.next_action.set(text)
         for button in self.feature_planning_buttons:
             button.configure(state="normal" if self.available and not self._busy else "disabled")
+        self.work_history.configure(state="normal" if self.store is not None and self.project is not None
+                                    and not self._busy and self.tasks.editor is None else "disabled")
         self.plan_summary.set("План не открыт" if plan is None else
                               f"{plan.logical_project} · {len(plan.tasks)} задач\n" +
                               (f"{task.id} · {task.goal}" if task else "Задача не выбрана"))
@@ -900,6 +924,8 @@ class ProjectWorkspace:
             return False
         if self.automation_editor is not None:
             self.automation_editor.invalidate()
+        if self.history_window is not None:
+            self.history_window.invalidate()
         if not self._body() and self.pending is None:
             return True
         self._guard(close)
@@ -1058,6 +1084,8 @@ class ProjectWorkspace:
     def _project_loaded(self, selection: ProjectSelection) -> None:
         if self.automation_editor is not None and (selection.project != self.project or not selection.available):
             self.automation_editor.invalidate()
+        if self.history_window is not None and (selection.project != self.project or selection.available != self.available):
+            self.history_window.invalidate()
         self.project, self.available = selection.project, selection.available
         self.tasks.bind_project(selection.project)
         self.resources.bind_project(selection.project)
@@ -1276,3 +1304,5 @@ class ProjectWorkspace:
         self._update_dashboard()
         if self.automation_editor is not None:
             self.automation_editor.refresh()
+        if self.history_window is not None:
+            self.history_window.refresh()
