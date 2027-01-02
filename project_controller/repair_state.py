@@ -1,9 +1,11 @@
 """Recognize deterministic manual repair declarations and optional bounded lineage."""
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import Literal, TypedDict
 
+from .change_set_result import ChangeSetObservation, FileResult
 from .handoff import looks_sensitive
-from .quality_manifest import is_change_set_mode
+from .quality_manifest import COMPILED_CHANGE_SET_MODE, is_change_set_mode
 from .task_plan import (
     MANUAL_REPAIR_LIMIT,
     PlanRow,
@@ -127,3 +129,72 @@ def declare_repair(document: dict, task_id: str, revision: str) -> RepairContext
     if context.previous != document:
         raise ValueError("Repair would change other definitions.")
     return context
+
+
+class LineageProgress(TypedDict):
+    status: Literal["no_declared_history", "not_comparable", "no_proven_current_violation",
+                    "no_matching_declared_tree", "declared_tree_recurrence"]
+    current_evidence: Literal["not_evaluated", "not_confirmed", "mandatory_quality_clear", "mandatory_quality_rejected"]
+    matching_entries: list[int]
+    prior_evidence: Literal["declared_lineage_only"]
+    comparable_cause: Literal["not_established"]
+    model_quality: Literal["not_evaluated"]
+    progress: Literal["not_established"]
+    advice: Literal["not_evaluated", "review_cause_before_repeating"]
+
+
+def _complete_file(item: FileResult, *, compiled: bool) -> bool:
+    if (item["verdict"] not in ("clear", "rejected") or item["issues"] or item["omitted"]
+            or not is_input_revision(item["original_sha256"]) or not is_input_revision(item["candidate_sha256"])):
+        return False
+    if not compiled:
+        return True
+    compilation = item.get("compilation")
+    return (compilation is not None and compilation["status"] in ("compiled", "failed")
+            and item.get("import_verdict") in ("clear", "rejected"))
+
+
+def _confirmed_current(task: dict, row: PlanRow, observation: ChangeSetObservation | None) -> bool:
+    if observation is None or observation.identity is None or not repair_source_candidate(task, row):
+        return False
+    identity, result = observation.identity, task["result"]
+    if (result["tree"] != identity.tree or result["artifact_sha256"] != identity.digest
+            or observation.policy_sha != task["inputs"].get("quality_policy")):
+        return False
+    files = observation.files
+    compiled = task["inputs"]["quality_mode"] == COMPILED_CHANGE_SET_MODE
+    return (len(files) == len(task["scope"]) and {item["file"] for item in files} == set(task["scope"])
+            and all(_complete_file(item, compiled=compiled) for item in files))
+
+
+def observe_lineage_progress(task: dict, row: PlanRow, observation: ChangeSetObservation | None) -> LineageProgress:
+    """Use one inspected bounded lineage and fresh local evidence, not past run claims.
+
+    Opaque historical revisions do not establish comparable inputs, policy,
+    base, criteria, or the execution of the old checks. Same tree is only a
+    recurrence in the selected declaration; different tree is not progress.
+    """
+    history = task.get("repair_history", [])
+    report: LineageProgress = {"status": "not_comparable", "current_evidence": "not_confirmed",
+                               "matching_entries": [], "prior_evidence": "declared_lineage_only",
+                               "comparable_cause": "not_established", "model_quality": "not_evaluated",
+                               "progress": "not_established", "advice": "not_evaluated"}
+    if not history:
+        report["status"] = "no_declared_history"
+        report["current_evidence"] = "not_evaluated"
+        return report
+    if observation is None or not _confirmed_current(task, row, observation):
+        return report
+    if not any(item["verdict"] == "rejected" for item in observation.files):
+        report["status"] = "no_proven_current_violation"
+        report["current_evidence"] = "mandatory_quality_clear"
+        return report
+    matches = [index for index, entry in enumerate(history, 1) if entry["from_tree"] == task["result"]["tree"]]
+    report["current_evidence"] = "mandatory_quality_rejected"
+    report["matching_entries"] = matches
+    if matches:
+        report["status"] = "declared_tree_recurrence"
+        report["advice"] = "review_cause_before_repeating"
+    else:
+        report["status"] = "no_matching_declared_tree"
+    return report

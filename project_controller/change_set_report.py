@@ -1,12 +1,16 @@
 """Project the same fresh change-set observation used by strict preparation."""
 
+from typing import cast
+
 from .admission import ReviewedChecks, read_reviewed_checks
 from .change_set_result import FileResult
 from .ci_admission import CIProof
 from .handoff import looks_sensitive
 from .python_compilation import current_compiler_target, valid_compiler_target
 from .quality_manifest import COMPILED_CHANGE_SET_MODE, is_change_set_mode
+from .repair_state import observe_lineage_progress
 from .task_plan import (
+    PlanRow,
     criteria_review_required,
     inspect_plan,
     read_snapshot,
@@ -68,6 +72,8 @@ def result_view(checks: ReviewedChecks, task_id: str, revision: str, plan_pin: s
     else:
         view["ci"] = {"status": "not_required", "reason": "no_ci_requirement"}
     observation = member.observation
+    if budget is not None:
+        view["repair_progress"] = observe_lineage_progress(task, cast(PlanRow, checks.rows[task_id]), observation)
     view.update(_criteria_view(task, observation.review if observation is not None else None))
     if observation is None:
         return view, 4

@@ -2610,6 +2610,52 @@ class WorkspaceViewTests(unittest.TestCase):
         self.window.clipboard_append.assert_not_called()
 
     @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
+    def test_workspace_repair_recurrence_displays_same_advisory_as_cli_at_cap(self):
+        from test_repair_lineage import row, synthetic_result
+
+        from project_controller.repair_state import declare_repair
+
+        def configure(fixture):
+            fixture.a["inputs"]["manual_repair_limit_v1"] = "2"
+            fixture.bind(verdict="failure")
+            fixture.a["review"]["decision"] = "changes_requested"
+            first = declare_repair(fixture.plan, "A", row(fixture.plan)["input_revision"])
+            # Older lineage is a declaration, not independently proved history.
+            middle = synthetic_result(first.current)
+            second = declare_repair(middle, "A", row(middle)["input_revision"])
+            fixture.plan = second.current
+            fixture.a = fixture.plan["tasks"][0]
+            fixture.bind(verdict="failure")
+            fixture.a["review"]["decision"] = "changes_requested"
+
+        fixture, panel = self.select_review_fixture(verdict="failure", selected=changes.FILES[:], configure=configure)
+        self.review_action("Комплект подтверждений…")
+        self.review_action("Проверить план и результат")
+        observed = panel.result_observation.result
+        flags = [flag for flag in self.review_arguments if flag != "--readiness-report"]
+        rc, output_text, err = changes.run_cli(*flags, "--assess-result", "A", "--input-revision",
+                                               fixture.a["result"]["input_revision"])
+        self.assertEqual((rc, err), (3, ""))
+        public = json.loads(output_text)
+        self.assertEqual(observed["repair_progress"], public["repair_progress"])
+        self.assertEqual(public["repair_progress"]["status"], "declared_tree_recurrence")
+        self.assertIn("заявленной цепочке", panel.review_text.content)
+        self.assertIn("Причина прежнего отказа и сопоставимость не установлены", panel.review_text.content)
+        self.assertIn("Качество модели не оценено", panel.review_text.content)
+        self.assertIn("Использовано 2 из 2; осталось 0", panel.review_text.content)
+        self.assertNotIn("Исправьте указанные строки", panel.review_text.content)
+        output = fixture.evidence_dir / "repair-after-cap.json"
+        panel.choose_repair_output = Mock(return_value=str(output))
+        panel.confirm_repair_choice = Mock(return_value=True)
+        self.review_action("Подготовить исправление…")
+        self.assertIsNone(panel.repair_preview.confirmation)
+        self.assertIn("Лимит ручных исправлений исчерпан", panel.review_text.content)
+        self.assertIn("Качество модели не оценено", panel.review_text.content)
+        self.assertFalse(output.exists())
+        panel.confirm_repair_choice.assert_not_called()
+        self.window.clipboard_append.assert_not_called()
+
+    @unittest.skipUnless(changes.git_fixture.GIT, "Git is required for local change evidence")
     def test_workspace_exhausted_repair_shows_checkpoint_and_disables_current_new_attempt(self):
         def configure(fixture):
             fixture.a["inputs"]["manual_repair_limit_v1"] = "0"
