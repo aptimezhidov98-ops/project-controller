@@ -12,13 +12,7 @@ PATH = "pkg/module.py"
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for local module call comparison")
-class DiffModuleCallTests(unittest.TestCase):
-    def setUp(self):
-        fixture = inventory.DiffCoverageTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.repo = fixture
-
+class DiffModuleCallTests(inventory.LazyDiffRepository, unittest.TestCase):
     def compare(self, base, result, *flags):
         return self.repo.report(base, result, "--compare-module-calls", *flags)
 
@@ -81,8 +75,8 @@ outer(inner())
 
     def test_advisory_leaves_strict_assessment_and_exit_unchanged(self):
         fixture = assessment.DiffAssessmentTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         candidate = gate.ORIGINAL + b"\nprint('demo')\n"
         fixture.repo.put(FILE, candidate)
         result = fixture.repo.commit()

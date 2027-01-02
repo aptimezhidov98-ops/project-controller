@@ -31,15 +31,7 @@ def boundary_source(tokens):
 
 
 @unittest.skipUnless(git_fixture.GIT, "Git is required for pinned dependency profiles")
-class DependencyProfileTests(unittest.TestCase):
-    def setUp(self):
-        fixture = maps.DependencyMapTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.fixture = fixture
-        self.repo = fixture.repo
-        self.state = fixture.state
-
+class DependencyProfileTests(maps.LazyDependencyMapFixture, unittest.TestCase):
     def _index(self, report):
         return json.loads(self.fixture.index(report)[0].read_bytes())
 
@@ -233,6 +225,7 @@ class DependencyProfileTests(unittest.TestCase):
         self.assertNotIn(listing[512].blob, [oid for group in calls for oid in group])
 
     def test_broad_deadline_group_failure_and_invalid_profile_are_not_publication(self):
+        fixture = self.fixture  # Prepare the fixture before injecting a CLI binding failure.
         actual = LocalGit.blobs
         def expire(repo, oids, limit):
             value = actual(repo, oids, limit)
@@ -240,8 +233,8 @@ class DependencyProfileTests(unittest.TestCase):
             return value
         with patch.object(dependency_map, "_bind", side_effect=AssertionError("invalid profile I/O")):
             for flags in (("--profile", "other"), ("--profile", "compact", "--profile", "broad")):
-                rc, _, _ = run_cli("dependency-map", "--repository", self.repo.root, "--state-dir", self.state,
-                                   "--commit", self.fixture.base, *flags)
+                rc, _, _ = run_cli("dependency-map", "--repository", fixture.repo.root, "--state-dir", fixture.state,
+                                   "--commit", fixture.base, *flags)
                 self.assertEqual(rc, 2)
         for failure in (InventoryError("batch unavailable"), expire):
             with (patch.object(LocalGit, "blobs", autospec=True, side_effect=failure),
@@ -399,8 +392,9 @@ class DependencyProfileTests(unittest.TestCase):
 
     def test_location_scan_refusal_is_explicit_in_pinned_links(self):
         # The source parse succeeds. Only the subsequent location scan fails.
+        fixture = self.fixture
         with patch("project_controller.python_function_inventory._MapDefinitions.visit", side_effect=RecursionError):
-            report = self.fixture.call(self.fixture.base, code=4)
+            report = fixture.call(fixture.base, code=4)
         row = next(item for item in self._index(report)["files"] if item["path"] == "pkg/use.py")
         self.assertEqual(row["status"], "parsed")
         self.assertIn("source_too_complex", row["issues"])

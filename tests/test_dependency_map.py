@@ -4,6 +4,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from functools import cached_property
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +28,32 @@ def canonical(value):
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
+class LazyDependencyMapFixture:
+    """Only tests using a real map get its private state and Git repository."""
+
+    @cached_property
+    def fixture(self):
+        # If a test catches a setup failure, a different property must not
+        # silently create another partially initialized fixture.
+        if getattr(self, "_dependency_fixture_attempted", False):
+            raise RuntimeError("Dependency map fixture setup already attempted.")
+        self._dependency_fixture_attempted = True
+        self.addCleanup(self.__dict__.pop, "_dependency_fixture_attempted", None)
+        fixture = DependencyMapTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.addCleanup(self.__dict__.pop, "fixture", None)
+        return fixture
+
+    @property
+    def repo(self):
+        return self.fixture.repo
+
+    @property
+    def state(self):
+        return self.fixture.state
+
+
 @unittest.skipUnless(git_fixture.GIT, "Git is required for exact dependency observations")
 class DependencyMapTests(unittest.TestCase):
     def setUp(self):
@@ -42,9 +69,7 @@ class DependencyMapTests(unittest.TestCase):
         self.addCleanup(isolation.stop)
         self.state = self.root / "index"
         self.state.mkdir(mode=0o700)
-        self.repo = git_fixture.DiffCoverageTests()
-        self.repo.setUp()
-        self.addCleanup(self.repo.doCleanups)
+        self.repo = git_fixture.new_diff_repository(self)
         for path, body in {
             "pkg/core.py": b"def calculate():\n    return 1\n",
             "pkg/use.py": b"from pkg.core import calculate as calc\ndef wrapper():\n    return calc()\n",

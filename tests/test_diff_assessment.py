@@ -18,9 +18,7 @@ THIRD = "pkg/third.py"
 @unittest.skipUnless(inventory.GIT, "Git is required for local change assessment")
 class DiffAssessmentTests(unittest.TestCase):
     def setUp(self):
-        fixture = inventory.DiffCoverageTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = inventory.new_diff_repository(self)
         self.repo = fixture
         for path in (FILE, SECOND):
             fixture.put(path, gate.ORIGINAL)
