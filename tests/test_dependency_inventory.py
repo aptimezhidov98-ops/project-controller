@@ -22,8 +22,8 @@ from project_controller.git_change_inventory import InventoryError, LocalGit
 class InventoryTests(unittest.TestCase):
     def setUp(self):
         fixture = map_fixture.DependencyMapTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         self.fixture = fixture
         self.repo, self.state = fixture.repo, fixture.state
         self.root = str(self.repo.root)

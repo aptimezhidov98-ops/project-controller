@@ -349,18 +349,21 @@ class LocalGit:
     def _literal_entry(self, tree: str, path: str) -> bytes:
         return self._literal_entries(tree, (path,))
 
-    def regular_blobs_at(self, tree: str, paths: tuple[str, ...]) -> dict[str, str]:
-        """Resolve a small explicit selection in one query with exact membership."""
+    def regular_entries_at(self, tree: str, paths: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+        """Return mode and object ID by literal path, never trusting output order."""
         rows = self._literal_entries(tree, paths).split(b"\0")
         if rows.pop() or len(rows) != len(paths):
             raise InventoryError("Incomplete tracked selection.")
-        pins: dict[str, str] = {}
+        entries: dict[str, tuple[str, str]] = {}
         for row in rows:
             file = _tree_python_file(row)
-            if file.path not in paths or file.path in pins or file.blob is None:
+            if file.path not in paths or file.path in entries or file.blob is None:
                 raise InventoryError("Expected distinct regular tracked files.")
-            pins[file.path] = file.blob
-        return pins
+            entries[file.path] = (row.partition(b" ")[0].decode("ascii"), file.blob)
+        return entries
+
+    def regular_blobs_at(self, tree: str, paths: tuple[str, ...]) -> dict[str, str]:
+        return {path: oid for path, (_, oid) in self.regular_entries_at(tree, paths).items()}
 
     def path_absent(self, tree: str, path: str) -> bool:
         """Only a successful empty literal query proves absence; errors propagate."""

@@ -116,8 +116,8 @@ for update in managed_map(project, state, profile="compact", policy=AnalysisPoli
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.t = fixture.ReuseTests()
-        self.t.setUp()
         self.addCleanup(self.t.doCleanups)
+        self.t.setUp()
         bound = bind_local_directory(self.t.paths[0])
         self.project = Project(1, str(uuid4()), bound.path, bound.device, bound.inode,
                                datetime.now(timezone.utc).isoformat(timespec="seconds"))
@@ -297,9 +297,10 @@ git.LocalGit._read_deadline = expired
 
     def test_hard_exit_after_each_immutable_artifact_move_can_resume(self):
         from project_controller.dependency_session import managed_map, open_saved_graph
-        old = self.t.commit(self.t.t.ordinary(1))
+        # Each crash case builds its own inventory in a separate state directory.
+        old = self.t.t.commit(self.t.t.ordinary(1))
         tree = self.t.t.tree(self.t.t.ordinary(3))
-        current = self.t.repo.git("commit-tree", tree, "-p", old.commit, "-m", "artifact boundary")
+        current = self.t.repo.git("commit-tree", tree, "-p", old, "-m", "artifact boundary")
         for number, prefix in enumerate(("dependency-inventory-part-", "dependency-inventory-manifest-",
                                          "dependency-facts-", "dependency-checkpoint-",
                                          "dependency-graph-page-v2-", "dependency-graph-v2-")):
@@ -309,7 +310,7 @@ git.LocalGit._read_deadline = expired
                 def run(resume=False, state=state):
                     return list(managed_map(self.project, str(state), profile="compact", policy=self.policy,
                                             byte_budget=1<<22, resume=resume))[-1]
-                self.t.repo.git("update-ref", "HEAD", old.commit)
+                self.t.repo.git("update-ref", "HEAD", old)
                 self.assertEqual(run().stage, "complete")
                 old_graph = open_saved_graph(self.project, str(state), profile="compact").pin
                 self.t.repo.git("update-ref", "HEAD", current)
@@ -625,7 +626,7 @@ git.LocalGit._read_deadline = expired
         self.crash("after")
         candidate = self.observed()
         index = json.loads((self.state / f"dependency-checkpoint-{candidate.pin.checkpoint}.json").read_bytes())
-        part = self.t.m.t.part(index["parts"][-1])
+        part = self.t.checkpoints.part(index["parts"][-1])
         data = part.read_bytes()
         part.write_bytes(b"[]")
         stopped = list(self.run_map(resume=True))[-1]
@@ -779,7 +780,7 @@ git.LocalGit._read_deadline = expired
                     and last["publication"]["pin"]["inventory"]["commit"] == second.commit):
                 pin = self.observed().pin
                 index = json.loads((self.state / f"dependency-checkpoint-{pin.checkpoint}.json").read_bytes())
-                part = self.t.m.t.part(index["parts"][-1])
+                part = self.t.checkpoints.part(index["parts"][-1])
                 damage.append((part, part.read_bytes()))
                 part.write_bytes(b"[]")
         with patch.object(dependency_receipt, "_move", side_effect=corrupt):

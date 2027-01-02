@@ -184,16 +184,19 @@ class ChangeSetBeforeDispatchTests(unittest.TestCase):
             {"file": beta, "side": "original", "code": "unparseable_source"},
             {"file": gamma, "side": "original", "code": "relative_import_unresolved"},
         ]
-        checked = LocalGit.blob
+        expected_ids = fixture.repo.git("rev-parse", *(f"{fixture.base}:{p}" for p in changes.FILES)).splitlines()
         with (patch.object(LocalGit, "changes", side_effect=AssertionError("future result read")),
-              patch.object(LocalGit, "blob", autospec=True, side_effect=checked) as reads):
+              patch.object(LocalGit, "blob", side_effect=AssertionError("extra single read")),
+              patch.object(LocalGit, "blobs", autospec=True, side_effect=LocalGit.blobs) as reads):
             code, out, error = run_cli(*fixture.args("draft", "A"))
             self.assertEqual(error, "")
             draft = json.loads(out)
             readiness_report = fixture.report("readiness", code=4)
             readiness = {row["id"]: row for row in readiness_report["tasks"]}
         self.assertEqual(readiness_report["status"], "incomplete")
-        self.assertEqual(reads.call_count, 2 * len(changes.FILES))
+        self.assertEqual(reads.call_count, 2)
+        for call in reads.call_args_list:
+            self.assertCountEqual(call.args[1], expected_ids)
         self.assertNotIn("__import__", out)
         self.assertEqual((code, draft["status"], draft["next_action"], draft["draft"] is None,
                           readiness["A"]["preparation"], readiness["A"]["reason"]),

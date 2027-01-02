@@ -18,11 +18,14 @@ from project_controller.git_change_inventory import LocalGit
 @unittest.skipUnless(fixture.git_fixture.GIT, "Git is required for analysis checkpoints")
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
-        self.t = fixture.InventoryTests()
-        self.t.setUp()
-        self.addCleanup(self.t.doCleanups)
-        self.state = self.t.state
+        self.setup_repository()
         self.pin = self.t.save(self.t.commit(self.t.ordinary(5)))
+
+    def setup_repository(self):
+        self.t = fixture.InventoryTests()
+        self.addCleanup(self.t.doCleanups)
+        self.t.setUp()
+        self.state = self.t.state
 
     def steps(self, previous=None, *, pin=None, count=2, profile="compact", cancel=None):
         return checkpoint.analysis_steps(self.t.root, str(self.state), pin or self.pin, previous=previous,

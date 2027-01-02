@@ -154,9 +154,9 @@ class ChangeSetObservation:
         return "recheck", "mandatory_check_unconfirmed"
 
 
-def _read_blob(repository: LocalGit, oid: str) -> bytes:
-    data = repository.blob(oid, MAX_SOURCE_BYTES)
-    if len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
+def _checked_blob(blobs: dict[str, bytes | None], oid: str) -> bytes:
+    data = blobs.get(oid)
+    if data is None or len(data) > MAX_SOURCE_BYTES or git_blob_digest(data).hex() != oid:
         raise ValueError("Unconfirmed blob bytes.")
     return data
 
@@ -166,9 +166,11 @@ def prepare_change_set(task: dict, row: dict, files: ChangeSetFiles, repository:
     request = ChangeSetRequest.from_task(task, row, files)
     rule = request.rule(files, reader=reader)
     tree = repository.tree(request.base)
+    pins = repository.regular_blobs_at(tree, request.scope)
+    blobs = repository.blobs(tuple(dict.fromkeys(pins.values())), MAX_SOURCE_BYTES)
     issues: list[OriginalIssue] = []
     for label in request.scope:
-        data = _read_blob(repository, repository.regular_blob_at(tree, label))
+        data = _checked_blob(blobs, pins[label])
         issues.extend(original_applicability_issues(rule, data, label))
     if monotonic() >= repository.deadline:
         raise ValueError("Change-set deadline exceeded.")
@@ -182,15 +184,22 @@ def prepare_change_set(task: dict, row: dict, files: ChangeSetFiles, repository:
     return ChangeSetPreparation(deferred, tuple(issues), target is None or current_compiler_target() == target)
 
 
-def _verify_entry(change_set: LocalChangeSet, change: ChangedPath) -> bool:
-    if not change.supports_file_review:
-        return False
-    repo = change_set.repository
-    try:
-        return (repo.regular_blob_at(change_set.base_tree, change.path, expected_mode=change.base_mode) == change.base_blob
-                and repo.regular_blob_at(change_set.tree, change.path, expected_mode=change.result_mode) == change.result_blob)
-    except _ERRORS:
-        return False
+def _verified_entries(inventory: LocalChangeSet, changes: dict[str, ChangedPath]) -> dict[str, ChangedPath]:
+    if not changes:
+        return {}
+    repo = inventory.repository
+    base = repo.regular_entries_at(inventory.base_tree, tuple(changes))
+    result = repo.regular_entries_at(inventory.tree, tuple(changes))
+    return {path: c for path, c in changes.items()
+            if base.get(path) == (c.base_mode, c.base_blob) and result.get(path) == (c.result_mode, c.result_blob)}
+
+
+def _selected_blobs(repository: LocalGit, verified: dict[str, ChangedPath],
+                    selected: tuple[str, ...]) -> dict[str, bytes | None]:
+    # Never retain bytes across assessments, even for a repeated commit or review.
+    oids = tuple(dict.fromkeys(oid for path, change in verified.items() if path in selected
+                               for oid in (change.base_blob, change.result_blob)))
+    return repository.blobs(oids, MAX_SOURCE_BYTES) if oids else {}
 
 
 def _identity(change_set: LocalChangeSet, scope: tuple[str, ...], confirmed: set[str]) -> ChangeSetIdentity | None:
@@ -210,10 +219,10 @@ def _combined_verdict(import_verdict: str, compilation: CompilationEvidence) -> 
     return "clear" if import_verdict == "clear" and compilation["status"] == "compiled" else "unverified"
 
 
-def _observe_file(request: ChangeSetRequest, change: ChangedPath, rule: Rule, repository: LocalGit) -> FileResult:
+def _observe_file(request: ChangeSetRequest, change: ChangedPath, rule: Rule, blobs: dict[str, bytes | None]) -> FileResult:
     compilation = None
     try:
-        original, candidate = (_read_blob(repository, oid) for oid in (change.base_blob, change.result_blob))
+        original, candidate = (_checked_blob(blobs, oid) for oid in (change.base_blob, change.result_blob))
         if request.quality_python is None:
             result = evaluate_observed_import_change(rule, task_id=request.task, input_revision=request.revision,
                                                      label=change.path, policy_sha=request.policy_sha,
@@ -243,20 +252,45 @@ def _review(task: dict, row: dict, identity: ChangeSetIdentity | None) -> str:
     return row["stage"] if row["stage"] in ("reviewed", "changes_requested", "accepted") else "unverified"
 
 
+def _independent_veto(request: ChangeSetRequest, rule: Rule, inventory: LocalChangeSet,
+                      change: ChangedPath) -> FileResult:
+    """A failed batch must neither hide another file's veto nor provide clearance."""
+    repo = inventory.repository
+    path = change.path
+    try:
+        if (repo.regular_blob_at(inventory.base_tree, path, expected_mode=change.base_mode) != change.base_blob
+                or repo.regular_blob_at(inventory.tree, path, expected_mode=change.result_mode) != change.result_blob):
+            return _unknown_file(request, path, "change_unverified")
+        data: dict[str, bytes | None] = {oid: repo.blob(oid, MAX_SOURCE_BYTES) for oid in (change.base_blob, change.result_blob)}
+        result = _observe_file(request, change, rule, data)
+    except _ERRORS:
+        return _unknown_file(request, path, "change_unverified")
+    return result if result["verdict"] == "rejected" else _unknown_file(request, path, "blob_unverified")
+
+
 def _files(request: ChangeSetRequest, declared: ChangeSetFiles, rule: Rule,
            inventory: LocalChangeSet) -> tuple[tuple[FileResult, ...], ChangeSetIdentity | None]:
-    changed = {item.path: item for item in inventory.changes}
-    verified = {label for label in request.scope if label in changed and _verify_entry(inventory, changed[label])}
+    entries = {c.path: c for c in inventory.changes if c.path in request.scope and c.supports_file_review}
+    identity = None
+    try:
+        entries = _verified_entries(inventory, entries)
+        identity = _identity(inventory, request.scope, set(entries))
+        blobs = _selected_blobs(inventory.repository, entries, declared.selected_files)
+    except _ERRORS:
+        # Path failure leaves no identity. Blob failure retains the tree identity alone.
+        blobs = None
     results = []
     for label in request.scope:
-        if label not in verified:
+        if label not in entries:
             result = _unknown_file(request, label, "change_unverified")
         elif label not in declared.selected_files:
             result = _unknown_file(request, label, "not_selected")
+        elif blobs is None:
+            result = _independent_veto(request, rule, inventory, entries[label])
         else:
-            result = _observe_file(request, changed[label], rule, inventory.repository)
+            result = _observe_file(request, entries[label], rule, blobs)
         results.append(result)
-    return tuple(results), _identity(inventory, request.scope, verified)
+    return tuple(results), identity
 
 
 def observe_change_set(task: dict, row: dict, files: ChangeSetFiles, repository: LocalGit, *,

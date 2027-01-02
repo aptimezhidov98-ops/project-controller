@@ -535,8 +535,11 @@ class RepairLineageCLITests(unittest.TestCase):
         report = self.f.report(code=4)
         self.assertEqual(report["repair_progress"]["advice"], "not_evaluated")
         self.f.policy.write_bytes(policy)
-        with patch.object(changes.LocalGit, "blob", side_effect=PermissionError("synthetic denied read")):
+        with (patch.object(changes.LocalGit, "blobs", side_effect=PermissionError("batch denied")) as batch,
+              patch.object(changes.LocalGit, "blob", side_effect=PermissionError("single denied")) as single):
             report = self.f.report(code=3)  # independently known CI failure remains
+        batch.assert_called_once()
+        single.assert_called()
         self.assertTrue(all(item["verdict"] == "unverified" for item in report["files"]))
         self.assertEqual(report["repair_progress"]["status"], "not_comparable")
         self.assertEqual(report["repair_progress"]["model_quality"], "not_evaluated")
