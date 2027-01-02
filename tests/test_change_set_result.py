@@ -337,7 +337,12 @@ class ChangeSetResultTests(unittest.TestCase):
         self.assertEqual(self.repo.git("status", "--porcelain"), before)
         options = self.args()
         state = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.evidence_dir.iterdir()}
-        self.assertEqual(run_cli(*options), run_cli(*options))
+        first, second = run_cli(*options), run_cli(*options)
+        self.assertEqual(first, second)
+        for code, out, err in (first, second):
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertEqual(json.loads(out), original)
         self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.evidence_dir.iterdir()}, state)
         for extra in (("--change-repository", self.repo.root), ("--assess-result", "A"),
                       ("--draft-task", "B"), ("--readiness-report",), ("--before-dispatch",)):
