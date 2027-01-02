@@ -9,6 +9,12 @@ from .activity import activity_command
 from .added_python import observe_added_python_command
 from .claim import claim_command
 from .coverage import branch_coverage
+from .declared_model_policy import (
+    DATA_CLASSES,
+    VERSION_FIELD,
+    DeclaredChoice,
+    DeclaredPolicySelection,
+)
 from .dependency_links import dependency_links_command
 from .dependency_map import dependency_map_command
 from .dependency_runtime import dependency_observe_command
@@ -87,6 +93,30 @@ def _paired_recommendation_text(result):
             "Execution authorization: not evaluated. Independent review: not evaluated. Provider availability: not evaluated.")
 
 
+def _declared_advisory_text(result):
+    if result.get(VERSION_FIELD) != 2:
+        return ""
+    locations = ", ".join(result["allowed_locations"])
+    text = (f" Declared policy v2; data class: {result['data_class']}; advisory locations: {locations}. "
+            "Actual cost and capability quality: not evaluated.")
+    pairs = (("Worker", result.get("worker")), ("Reviewer", result.get("reviewer"))) if (
+        result.get("mode") == "work_and_review") else (("Pair", result.get("declared_pair")),)
+    for role, pair in pairs:
+        if isinstance(pair, dict):
+            text += f" {role} declared level: {pair['declared_level']}; location: {pair['location']}."
+    if result["reported_shortfall_scopes"]:
+        text += f" Known shortfall scope(s): {', '.join(result['reported_shortfall_scopes'])}."
+    if result["reported_overspent_scopes"]:
+        text += f" Overspent scope(s): {', '.join(result['reported_overspent_scopes'])}."
+    if result.get("compatibility_reason_code") not in (None, result["reason_code"]):
+        text += f" Additional pair constraint: {result['compatibility_reason']}"
+    if result.get("mode") != "work_and_review":
+        text += " Provider availability: not evaluated. Independent review: not evaluated."
+        if result.get("mode") != "manual_pair_check":
+            text += " Execution authorization: not evaluated."
+    return text
+
+
 def _recommendation_text(result):
     tracked = "spent" in result
     if result.get("mode") == "work_and_review":
@@ -115,17 +145,17 @@ def _recommendation_text(result):
         amounts = ", ".join(f"{kind}: {_reported_amount(value)}" for kind, value in snapshot["remaining"].items())
         message += (f" New simulated reservation at snapshot: {snapshot['status']} ({snapshot['reason']}); "
                     f"ledger balances: {amounts}. Nothing reserved.")
-    return message
+    return message + _declared_advisory_text(result)
 
 
-def _manual_choice(parser: argparse.ArgumentParser, args: argparse.Namespace) -> ManualChoice | None:
+def _manual_choice(parser: argparse.ArgumentParser, args: argparse.Namespace) -> ManualChoice | DeclaredChoice | None:
     requested = getattr(args, "check_pair", None)
     if requested is None:
         return None
     if len(requested) != 1 or not args.all_budgets:
         parser.error("--check-pair must be specified once with --all-budgets and --spent")
     try:
-        return ManualChoice(*requested[0])
+        return DeclaredChoice(*requested[0]) if args.declared_selection is not None else ManualChoice(*requested[0])
     except ValueError as error:
         parser.error(str(error))
 
@@ -173,6 +203,34 @@ def _policy_limits(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error(f"--policy-limits: {error}")
 
 
+def _add_declared_policy_arguments(parser: argparse.ArgumentParser, argv: list[str]) -> None:
+    # Add an option only on its explicit spelling (or help), preserving the
+    # legacy help/error behavior for all ordinary invocations.
+    if any(arg in ("-h", "--help", "--declared-policy") for arg in argv):
+        parser.add_argument("--declared-policy", action="count", default=0,
+                            help="use explicit version 2 model-pair declarations and all three balances")
+    if any(arg in ("-h", "--help", "--data-class") or arg.startswith("--data-class=") for arg in argv):
+        parser.add_argument("--data-class", choices=DATA_CLASSES, action="append",
+                            help="declared-policy only; default unknown")
+    if any(arg in ("-h", "--help", "--allow-cloud") for arg in argv):
+        parser.add_argument("--allow-cloud", action="count", default=0,
+                            help="declared-policy only; consider declared cloud pairs for public data")
+
+
+def _declared_selection(parser: argparse.ArgumentParser, args: argparse.Namespace) -> DeclaredPolicySelection | None:
+    version = getattr(args, "declared_policy", 0)
+    data = getattr(args, "data_class", None)
+    cloud = getattr(args, "allow_cloud", 0)
+    if not version:
+        if data is not None or cloud:
+            parser.error("--data-class and --allow-cloud require --declared-policy")
+        return None
+    if (version != 1 or cloud > 1 or (data is not None and len(data) != 1)
+            or not args.all_budgets or args.spent is None):
+        parser.error("--declared-policy requires --all-budgets and --spent; each selection may occur only once")
+    return DeclaredPolicySelection(data[0] if data is not None else "unknown", bool(cloud))
+
+
 def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="project_controller recommend", description="Suggest a model from a local policy."
@@ -181,6 +239,7 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--policy", type=Path, required=True, metavar="FILE")
     parser.add_argument("--minimum-effort", choices=EFFORT_ORDER)
     _add_policy_limits_argument(parser, argv)
+    _add_declared_policy_arguments(parser, argv)
     parser.add_argument("--format", choices=("json", "text"), default="json")
     # Keep old argument diagnostics byte-identical unless help or this option
     # was explicitly requested. In particular, --s is not an implicit opt-in.
@@ -211,6 +270,7 @@ def _recommend_arguments(argv: list[str]) -> argparse.Namespace:
     if args.all_budgets and args.spent is None:
         parser.error("--all-budgets requires --spent")
     args.review_effort = _review_effort(parser, args)
+    args.declared_selection = _declared_selection(parser, args)
     args.choice = _manual_choice(parser, args)
     args.snapshot = _snapshot_selection(parser, args)
     args.limits = _policy_limits(parser, args)
@@ -226,7 +286,7 @@ def recommend_command(argv):
         else:
             checked = evaluate_policy(args.task, policy, args.minimum_effort, spent=args.spent[0],
                                       all_budgets=bool(args.all_budgets), check_pair=args.choice,
-                                      review_minimum_effort=args.review_effort)
+                                      review_minimum_effort=args.review_effort, declared_selection=args.declared_selection)
             result = checked.report
             if args.snapshot is not None:
                 result["reservation_snapshot"] = observe_snapshot(args.snapshot, checked)
