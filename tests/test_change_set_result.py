@@ -24,9 +24,7 @@ CI_POLICY = sha(raw(["tests"]))
 @unittest.skipUnless(git_fixture.GIT, "Git is required for exact local change evidence")
 class ChangeSetResultTests(unittest.TestCase):
     def setUp(self):
-        repo = git_fixture.DiffCoverageTests()
-        repo.setUp()
-        self.addCleanup(repo.doCleanups)
+        repo = git_fixture.new_diff_repository(self)
         self.repo = repo
         for label in FILES:
             repo.put(label, gate.ORIGINAL)
@@ -279,6 +277,72 @@ class ChangeSetResultTests(unittest.TestCase):
         with patch.object(LocalGit, "changes", side_effect=AssertionError("legacy conflict")):
             self.report(code=4)
 
+    def test_one_lookup_per_tree_and_one_bounded_batch_per_observation(self):
+        self.change((gate.CLEAR, gate.CLEAR, gate.CLEAR))
+        digest = self.bind()
+        with (patch.object(LocalGit, "_read", autospec=True, side_effect=LocalGit._read) as reads,
+              patch.object(LocalGit, "blobs", autospec=True, side_effect=LocalGit.blobs) as batches):
+            result = self.report(code=0)
+        self.assertEqual(result["artifact_sha256"], digest)
+        self.assertEqual([item["verdict"] for item in result["files"]], ["clear"] * 3)
+        self.assertEqual(sum(call.args[1][0] == "ls-tree" for call in reads.call_args_list), 2)
+        self.assertEqual(batches.call_count, 1)
+        self.assertEqual(len(batches.call_args.args[1]), 2)
+
+    def test_wrong_mode_in_one_tree_cannot_hide_a_different_rejection(self):
+        self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
+        self.bind()
+        read = LocalGit._read
+        def changed(repo, args, *rest, **kwargs):
+            raw = read(repo, args, *rest, **kwargs)
+            if args[0] == "ls-tree" and b"pkg/alpha.py" in raw:
+                return raw.replace(b"100644 blob", b"100755 blob", 1)
+            return raw
+        with patch.object(LocalGit, "_read", changed):
+            result = self.report(code=3)
+        self.assertIsNone(result["artifact_sha256"])
+        self.assertEqual([r["verdict"] for r in result["files"]], ["unverified", "rejected", "clear"])
+
+    def test_only_selected_objects_read_and_corruption_is_local_to_their_users(self):
+        self.change((gate.CLEAR, gate.FORBIDDEN, b"unused = 1\n"))
+        digest = self.bind()
+        self.entry["selected_files"] = FILES[:2]
+        batch = LocalGit.blobs
+        def damaged(repo, oids, *args, **kwargs):
+            self.assertEqual(len(oids), 3)
+            values = batch(repo, oids, *args, **kwargs)
+            self.assertNotIn(b"unused = 1\n", values.values())
+            for oid, data in values.items():
+                if data == gate.CLEAR:
+                    values[oid] = b"wrong"
+            return values
+        with patch.object(LocalGit, "blobs", damaged):
+            result = self.report(code=3)
+        self.assertEqual(result["artifact_sha256"], digest)
+        self.assertEqual([r["verdict"] for r in result["files"]], ["unverified", "rejected", "unverified"])
+        self.assertEqual(result["files"][2]["reason"], "not_selected")
+
+    def test_broken_batch_preserves_independent_veto_but_cannot_clear_scope(self):
+        self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
+        self.bind()
+        read = LocalGit._read
+        for failure in ("ls-tree", "cat-file"):
+            def interrupted(repo, args, *rest, failure=failure, **kwargs):
+                data = read(repo, args, *rest, **kwargs)
+                multi_path = {":(literal)pkg/beta.py", ":(literal)pkg/alpha.py"} <= set(args)
+                if args[0] == failure and ("--batch" in args or multi_path):
+                    return data[:-1]
+                return data
+            with self.subTest(failure=failure), patch.object(LocalGit, "_read", interrupted):
+                result = self.report(code=3)
+                self.assertEqual([r["verdict"] for r in result["files"]], ["unverified", "rejected", "unverified"])
+                self.assertEqual(result["verdict"], "blocked")
+        self.change((gate.CLEAR, b"x = 1\n", gate.CLEAR))
+        self.bind()
+        with patch.object(LocalGit, "blobs", side_effect=OSError):
+            result = self.report(code=4)
+        self.assertEqual([r["verdict"] for r in result["files"]], ["unverified"] * 3)
+
     def test_inventory_mismatch_and_unsupported_change_never_allow_full_scope(self):
         self.change((gate.CLEAR, gate.FORBIDDEN, gate.CLEAR))
         self.bind()
@@ -286,12 +350,13 @@ class ChangeSetResultTests(unittest.TestCase):
         self.repo.put("pkg/PRIVATE_extra.py", b"default = 1\n")
         self.result = self.repo.commit()
         self.entry["result_commit"] = self.result
-        checked = LocalGit.regular_blob_at
-        def regular(repo, tree, path, **kwargs):
-            self.assertIn(path, FILES)
-            return checked(repo, tree, path, **kwargs)
-        with patch.object(LocalGit, "regular_blob_at", autospec=True, side_effect=regular):
+        checked = LocalGit.regular_entries_at
+        def regular(repo, tree, paths):
+            self.assertEqual(set(paths), set(FILES))
+            return checked(repo, tree, paths)
+        with patch.object(LocalGit, "regular_entries_at", autospec=True, side_effect=regular) as reads:
             result = self.report(code=3)
+        self.assertEqual(reads.call_count, 2)
         self.assertIsNone(result["artifact_sha256"])
         self.assertNotIn("PRIVATE_extra", json.dumps(result))
         self.assertIsNone(result["repair_draft"])
@@ -317,11 +382,12 @@ class ChangeSetResultTests(unittest.TestCase):
         self.assertEqual(result["files"][2]["verdict"], "unverified")
         self.assertIsNotNone(result["artifact_sha256"])  # Identity is not proof of readable content.
         self.entry["selected_files"] = []
-        with patch.object(LocalGit, "blob", side_effect=AssertionError("nothing selected")):
+        with (patch.object(LocalGit, "blob", side_effect=AssertionError("nothing selected")),
+              patch.object(LocalGit, "blobs", side_effect=AssertionError("nothing selected"))):
             report = self.report(code=4)
         self.assertEqual([x["reason"] for x in report["files"]], ["not_selected"]*3)
         self.entry["selected_files"] = FILES[:]
-        with patch.object(LocalGit, "blob", return_value=b"other bytes"):
+        with patch.object(LocalGit, "blobs", side_effect=lambda oids, limit: dict.fromkeys(oids, b"other bytes")):
             self.assertEqual([x["verdict"] for x in self.report(code=4)["files"]], ["unverified"]*3)
 
     def test_working_tree_and_manifest_order_do_not_substitute_evidence_or_modify_files(self):

@@ -7,6 +7,7 @@ from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 
+import test_dependency_checkpoint as checkpoint_fixture
 import test_dependency_run as fixture
 
 from project_controller import dependency_checkpoint, dependency_map
@@ -21,12 +22,13 @@ from project_controller.git_change_inventory import LocalGit
 @unittest.skipUnless(fixture.git_fixture.GIT, "Git is required for exact cross-HEAD reuse")
 class ReuseTests(unittest.TestCase):
     def setUp(self):
-        self.m = fixture.ManagedTests()
-        self.m.setUp()
-        self.addCleanup(self.m.doCleanups)
-        self.t, self.repo = self.m.t.t, self.m.repo
-        self.paths = self.m.paths
-        self.state = self.m.t.state
+        # Each reuse scenario prepares its own commits, never the managed default.
+        self.checkpoints = checkpoint_fixture.CheckpointTests()
+        self.addCleanup(self.checkpoints.doCleanups)
+        self.checkpoints.setup_repository()
+        self.t = self.checkpoints.t
+        self.repo, self.state = self.t.repo, self.t.state
+        self.paths = (self.t.root, str(self.state))
 
     def blob(self, content):
         return self.t.git_bytes("hash-object", "-w", "--stdin", data=content)
@@ -79,7 +81,7 @@ class ReuseTests(unittest.TestCase):
         self.assertCountEqual(read_oids, [x.decode() for x in (changed, renamed, invalid)])
         self.assertEqual([oid for call in metadata.call_args_list for oid in call.args[1]], [unchanged.decode()])
         cold = list(self.scan(new, count=4))[-1]
-        self.assertEqual(self.m.t.rows(done.checkpoint), self.m.t.rows(cold.checkpoint))
+        self.assertEqual(self.checkpoints.rows(done.checkpoint), self.checkpoints.rows(cold.checkpoint))
         self.assertEqual(self.build(new, done.checkpoint), self.build(new, cold.checkpoint))
         # A former checkpoint is not a same-input resume for the new commit.
         stale, = self.scan(new, previous=prior)
@@ -101,11 +103,11 @@ class ReuseTests(unittest.TestCase):
             reused = list(self.scan(new, reuse=AnalysisReuse(old, prior), count=128))[-1]
         self.assertTrue(reused.checkpoint.complete, reused)
         self.assertEqual([c.args[0] for c in calls.call_args_list], ["z/__init__.py"])
-        rows = self.m.t.rows(reused.checkpoint)
+        rows = self.checkpoints.rows(reused.checkpoint)
         self.assertEqual([r["path"] for r in rows[-2:]], ["z.py", "z/__init__.py"])
         self.assertTrue(all(not r["unique_module"] for r in rows[-2:]))
         cold = list(self.scan(new, count=128))[-1]
-        self.assertEqual(rows, self.m.t.rows(cold.checkpoint))
+        self.assertEqual(rows, self.checkpoints.rows(cold.checkpoint))
         actual = self.build(new, reused.checkpoint)
         self.assertEqual(actual, self.build(new, cold.checkpoint))
         self.assertFalse(any(row.get("kind") == "call" and row["source"]["path"] == "x_use.py" and
@@ -128,7 +130,7 @@ class ReuseTests(unittest.TestCase):
                 self.assertEqual(result.status, "complete")
                 self.assertTrue(result.reuse_warning and result.reuse_warning.startswith("prior_"))
                 self.assertEqual([c.args[0] for c in called.call_args_list], ["f000.py", "f001.py", "f002.py"])
-        part = self.m.t.part(self.m.t.index(prior)["parts"][1])
+        part = self.checkpoints.part(self.checkpoints.index(prior)["parts"][1])
         part.write_bytes(b"[]")
         with patch.object(dependency_map, "parse_file", wraps=parse) as called:
             result = list(self.scan(new, reuse=AnalysisReuse(old, prior)))[-1]
@@ -142,7 +144,7 @@ class ReuseTests(unittest.TestCase):
         prior = list(self.scan(old))[-1].checkpoint
         changed = self.blob(b"def changed(): pass\n")
         new = self.commit([self.t.ordinary(1)[0], self.entry("f001.py", changed)], parent=old)
-        prior_part = self.m.t.part(self.m.t.index(prior)["parts"][0])
+        prior_part = self.checkpoints.part(self.checkpoints.index(prior)["parts"][0])
         parse = dependency_map.parse_file
         def damaged(*args, **kwargs):
             result = parse(*args, **kwargs)
@@ -183,7 +185,7 @@ class ReuseTests(unittest.TestCase):
             self.assertEqual((stopped.status, stopped.checkpoint), ("cancelled", first.checkpoint))
             last = list(self.scan(new, reuse=reference, previous=stopped.checkpoint, count=3))[-1]
         self.assertTrue(last.checkpoint.complete)
-        self.assertEqual(self.m.t.rows(last.checkpoint), self.m.t.rows(prior))
+        self.assertEqual(self.checkpoints.rows(last.checkpoint), self.checkpoints.rows(prior))
 
 
     def test_cache_byte_cap_carries_unprocessed_rows_to_next_step_without_reparse(self):
@@ -193,8 +195,8 @@ class ReuseTests(unittest.TestCase):
         old = self.commit(entries)
         prior = list(self.scan(old, count=1))[-1].checkpoint
         new = self.commit(entries, parent=old)
-        rows = self.m.t.rows(prior)
-        old_index = self.m.t.index(prior)
+        rows = self.checkpoints.rows(prior)
+        old_index = self.checkpoints.index(prior)
         cap = max(len(canonical(old_index)), *(len(canonical([row])) for row in rows)) + 16
         self.assertLess(cap, len(canonical(rows[:2])))
         with (patch.object(dependency_checkpoint, "_MAX_BYTES", cap),
@@ -202,7 +204,7 @@ class ReuseTests(unittest.TestCase):
             updates = list(self.scan(new, reuse=AnalysisReuse(old, prior), count=4))
         self.assertEqual([u.checkpoint.next_file for u in updates], [1, 2, 3, 4])
         self.assertTrue(all(u.reuse_warning is None for u in updates))
-        self.assertEqual(self.m.t.rows(updates[-1].checkpoint), rows)
+        self.assertEqual(self.checkpoints.rows(updates[-1].checkpoint), rows)
 
     def test_foreign_actual_project_and_wrong_analyzer_force_clean_scan(self):
         other = fixture.ManagedTests()
@@ -211,7 +213,7 @@ class ReuseTests(unittest.TestCase):
         foreign = list(other.steps())[-1].checkpoint
         old = self.commit(self.t.ordinary(3))
         prior = list(self.scan(old))[-1].checkpoint
-        index = self.m.t.index(prior)
+        index = self.checkpoints.index(prior)
         index["profile"]["analyzer"] += "-foreign-version"
         data = canonical(index)
         digest = sha(data)
@@ -239,7 +241,7 @@ class ReuseTests(unittest.TestCase):
         with patch.object(dependency_checkpoint._Analysis, "save", side_effect=OSError(errno.EBUSY, "fixture busy")):
             retry = next(run)
         self.assertEqual((retry.status, retry.checkpoint), ("retrying", first.checkpoint))
-        self.m.t.part(self.m.t.index(prior)["parts"][1]).write_bytes(b"[]")
+        self.checkpoints.part(self.checkpoints.index(prior)["parts"][1]).write_bytes(b"[]")
         with patch.object(dependency_map, "parse_file", side_effect=AssertionError("unexpected fallback parse")):
             stopped, = run
         self.assertEqual((stopped.status, stopped.reason, stopped.checkpoint),

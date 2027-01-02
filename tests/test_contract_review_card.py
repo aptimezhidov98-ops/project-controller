@@ -96,19 +96,23 @@ class ContractReviewCardTests(unittest.TestCase):
         card_flags = self.card_flags(f)
         before = {p.name: p.read_bytes() for p in f.evidence_dir.iterdir()}
         repo_status = f.repo.git("status", "--porcelain")
-        real_blob = LocalGit.blob
+        queries = [f"{rev}:{label}" for label in changes.FILES[:2] for rev in (f.base, f.result)]
+        expected_ids = set(f.repo.git("rev-parse", *queries).splitlines())
         observations = []
         for args, code in ((flags, 3), (card_flags, 0)):
             with (patch.object(LocalChangeSet, "read", wraps=LocalChangeSet.read) as inventory,
-                  patch.object(LocalGit, "blob", autospec=True, side_effect=real_blob) as blob,
+                  patch.object(LocalGit, "blob", side_effect=AssertionError("extra single read")),
+                  patch.object(LocalGit, "blobs", autospec=True, side_effect=LocalGit.blobs) as batch,
                   patch.object(ast, "parse", wraps=ast.parse) as parse,
                   patch("project_controller.diff_advisories.advisory_blocks", side_effect=AssertionError("new advisory scan"))):
                 observed = self.call(args, code=code)
-                observations.append((observed, inventory.call_count, blob.call_count, parse.call_count))
+                batch.assert_called_once()
+                self.assertCountEqual(batch.call_args.args[1], expected_ids)
+                observations.append((observed, inventory.call_count, batch.call_count, parse.call_count))
         plain, *counts = observations[0]
         card_report, *card_counts = observations[1]
         self.assertEqual(counts, card_counts)
-        self.assertEqual(counts[:2], [1, 4])
+        self.assertEqual(counts[:2], [1, 1])
         self.assertGreater(counts[2], 0)
         self.assertEqual({k: v for k, v in card_report.items() if k not in
                           ("review_card", "review_card_reason", "contract_review_status")}, plain)

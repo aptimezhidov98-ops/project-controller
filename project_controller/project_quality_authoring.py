@@ -65,10 +65,11 @@ def _head_scope(repository: LocalGit, labels: tuple[str, ...], rule: Rule
                 ) -> tuple[str, str, tuple[OriginalIssue, ...]]:
     commit = repository.head_commit()
     tree = repository.tree(commit)
-    oids = tuple(repository.regular_blob_at(tree, label) for label in labels)
-    blobs = repository.blobs(oids, MAX_SOURCE_BYTES)
+    pins = repository.regular_blobs_at(tree, labels)
+    blobs = repository.blobs(tuple(pins.values()), MAX_SOURCE_BYTES)
     issues: list[OriginalIssue] = []
-    for label, oid in zip(labels, oids):
+    for label in labels:
+        oid = pins[label]
         data = blobs.get(oid)
         if data is None or git_blob_digest(data).hex() != oid:
             raise PlanViewError("Файл области не подтверждён в точном базовом коммите.")
