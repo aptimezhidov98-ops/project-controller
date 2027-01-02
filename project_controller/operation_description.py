@@ -176,38 +176,80 @@ def _validate_task(draft: OperationDraft, allowed: set[str]) -> None:
             raise OperationError("Invalid declared resource constraint.")
 
 
-def _validate_git(draft: OperationDraft, contract: OperationContract) -> None:
-    git = draft.git
-    inputs = dict(draft.task.inputs)
-    if not contract.requires_git:
-        if git is not None or {"review_base_commit", "quality_base_commit", "review_result_commit"} & inputs.keys():
-            raise OperationError("Non-code operation cannot use a Git comparison or code-review pins.")
-        return
-    if (type(git) is not GitComparison or git.project_id != draft.project_id
+def _check_git_identity(git: GitComparison, project: str) -> None:
+    if (type(git) is not GitComparison or git.project_id != project
             or not all(exact_oid(value) for value in (git.base_commit, git.base_tree, git.result_commit, git.result_tree))):
         raise OperationError("Code check requires exact commit and tree pins in the selected project.")
     if git.base_commit == git.result_commit and git.base_tree != git.result_tree:
         raise OperationError("One commit cannot declare two different trees.")
+
+
+def _check_declared_git(draft: OperationDraft) -> None:
+    git = draft.git
+    inputs = dict(draft.task.inputs)
+    code_pins = {"review_base_commit", "quality_base_commit", "review_result_commit"}
+    # These are known non-code operation names in the current draft envelope.
+    # An unrecognized version does not turn Git metadata into media evidence.
+    if draft.operation in ("render_png", "local_text_report") and (git is not None or code_pins & inputs.keys()):
+        raise OperationError("Non-code operation cannot use a Git comparison or code-review pins.")
+    if git is None:
+        return
+    _check_git_identity(git, draft.project_id)
     for key, expected in (("review_base_commit", git.base_commit), ("quality_base_commit", git.base_commit),
                           ("review_result_commit", git.result_commit)):
         if inputs.get(key) is not None and inputs[key] != expected:
             raise OperationError("Declared Git comparison contradicts the task's input pins.")
 
 
-def _validate_output(output: ExpectedArtifact, project: str, contract: OperationContract, allowed: set[str]) -> None:
+_FORMATS = ("application/json", "text/plain", "image/png")
+
+
+def _validate_output_selection(output: ExpectedArtifact, project: str, allowed: set[str]) -> None:
     if (type(output) is not ExpectedArtifact or output.project_id != project or not _portable_label(output.path)
-            or output.path not in allowed or output.format != contract.output_format
-            or not _bounded_int(output.max_bytes, 1, contract.output_max_bytes)):
+            or output.path not in allowed or output.format not in _FORMATS
+            or not _bounded_int(output.max_bytes, 1, MAX_OUTPUT_BYTES)):
         raise OperationError("Invalid or out-of-scope expected artifact.")
 
 
-def _material_blockers(material: MaterialRef, slot: InputSlot, project: str, allowed: set[str]) -> set[str]:
-    if (material.project_id != project or not _portable_label(material.path) or material.path not in allowed
-            or material.format != slot.format
+def _validate_material_selection(material: MaterialRef, project: str, allowed: set[str]) -> None:
+    if (type(material) is not MaterialRef or not is_task_id(material.role)
+            or material.project_id != project or not _portable_label(material.path) or material.path not in allowed
+            or material.format not in _FORMATS
             or (material.sha256 is not None and not is_input_revision(material.sha256))
-            or (material.size_bytes is not None and not _bounded_int(material.size_bytes, 0, slot.max_bytes))
+            or (material.size_bytes is not None and not _bounded_int(material.size_bytes, 0, MAX_OUTPUT_BYTES))
             or material.rights not in ("not_applicable", "unknown", "declared_allowed")):
         raise OperationError("Invalid, oversized or out-of-scope declared material.")
+
+
+def validate_declarations(draft: OperationDraft, *, selected_project: str, allowed_paths: tuple[str, ...]) -> None:
+    """Validate the common descriptive envelope, without interpreting an unknown operation.
+
+    This is needed to retain a blocked, unsupported operation in a private
+    visual draft. It is not a description of a supported implementation.
+    """
+    if (type(draft) is not OperationDraft or not is_task_id(selected_project)
+            or not is_task_id(draft.project_id) or draft.project_id != selected_project
+            or not is_task_id(draft.operation) or not _bounded_int(draft.version, 1, 2**31 - 1)):
+        raise OperationError("Operation belongs to a different or unsupported project or envelope.")
+    allowed = _scope(allowed_paths, maximum=_MAX_DECLARED_SCOPE)
+    _validate_task(draft, allowed)
+    _validate_output_selection(draft.output, draft.project_id, allowed)
+    _check_declared_git(draft)
+    if type(draft.materials) is not tuple or len(draft.materials) > 8:
+        raise OperationError("Invalid input collection.")
+    labels = {draft.output.path.casefold()}
+    for material in draft.materials:
+        _validate_material_selection(material, draft.project_id, allowed)
+        label = material.path.casefold()
+        if label in labels:
+            raise OperationError("Duplicate material or output labels.")
+        labels.add(label)
+
+
+def _material_blockers(material: MaterialRef, slot: InputSlot) -> set[str]:
+    if (material.format != slot.format
+            or (material.size_bytes is not None and material.size_bytes > slot.max_bytes)):
+        raise OperationError("Invalid material type or size for the fixed operation slot.")
     blockers = set()
     if material.sha256 is None or material.size_bytes is None:
         blockers.add("input_version_unknown")
@@ -216,23 +258,15 @@ def _material_blockers(material: MaterialRef, slot: InputSlot, project: str, all
     return blockers
 
 
-def _materials(draft: OperationDraft, contract: OperationContract, allowed: set[str]) -> set[str]:
-    if (type(draft.materials) is not tuple or len(draft.materials) > sum(slot.maximum for slot in contract.inputs)
-            or not all(type(material) is MaterialRef and type(material.role) is str for material in draft.materials)):
-        raise OperationError("Invalid input collection.")
+def _materials(draft: OperationDraft, contract: OperationContract) -> set[str]:
     slots = {slot.role: slot for slot in contract.inputs}
     counts = dict.fromkeys(slots, 0)
-    labels = {draft.output.path.casefold()}
     blockers = set()
     for material in draft.materials:
         slot = slots.get(material.role)
         if slot is None:
             raise OperationError("Unsupported material input role.")
-        blockers.update(_material_blockers(material, slot, draft.project_id, allowed))
-        label = material.path.casefold()
-        if label in labels:
-            raise OperationError("Duplicate material or output labels.")
-        labels.add(label)
+        blockers.update(_material_blockers(material, slot))
         counts[slot.role] += 1
     if any(not slot.minimum <= counts[slot.role] <= slot.maximum for slot in contract.inputs):
         raise OperationError("Material count does not meet the versioned operation contract.")
@@ -246,15 +280,13 @@ def describe_operation(draft: OperationDraft, *, selected_project: str, allowed_
     authorization. No current input or provider is accessed; the graph's
     dependencies will be evaluated separately by the existing graph ordering.
     """
-    if (type(draft) is not OperationDraft or not is_task_id(selected_project)
-            or not is_task_id(draft.project_id) or draft.project_id != selected_project):
-        raise OperationError("Operation belongs to a different or unsupported project.")
+    validate_declarations(draft, selected_project=selected_project, allowed_paths=allowed_paths)
     contract = operation_contract(draft.operation, draft.version)
-    allowed = _scope(allowed_paths, maximum=_MAX_DECLARED_SCOPE)
-    _validate_task(draft, allowed)
-    _validate_output(draft.output, draft.project_id, contract, allowed)
-    _validate_git(draft, contract)
-    blockers = _materials(draft, contract, allowed)
+    if draft.output.format != contract.output_format or draft.output.max_bytes > contract.output_max_bytes:
+        raise OperationError("Invalid artifact type or limit for the fixed operation.")
+    if contract.requires_git != (draft.git is not None):
+        raise OperationError("Operation requires a matching declared Git comparison mode.")
+    blockers = _materials(draft, contract)
     # The existing plan inspector keeps any unknown task input unresolved,
     # not just Git-specific keys. Retain the same evidence gap in all modes.
     if any(version is None for _, version in draft.task.inputs):
