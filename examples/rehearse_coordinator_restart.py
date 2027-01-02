@@ -311,7 +311,7 @@ def _receiver_evidence(db, ticket, generation):
         return {}, "receipt_missing", True
     if revisions != [(ticket.revision,)]:
         return {}, "contradictory_receipts", False
-    evidence = {}
+    evidence: dict[str, str | None] = {}
     for event_id, revision, phase, digest in rows:
         if (revision != ticket.revision or phase not in _PHASES or event_id != _receipt_id(phase, generation)
                 or (phase == "result_received" and (not isinstance(digest, str) or not _SHA256.fullmatch(digest)))
