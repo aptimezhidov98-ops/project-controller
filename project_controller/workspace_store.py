@@ -118,6 +118,19 @@ class Draft:
 
 
 @dataclass(frozen=True)
+class ProjectMessage:
+    """One stored draft and its exact parent conversation (not execution)."""
+
+    draft: Draft
+    conversation: Conversation
+
+    def __post_init__(self) -> None:
+        if (self.draft.project_id, self.draft.conversation_id) != (
+                self.conversation.project_id, self.conversation.id):
+            raise _bad_record()
+
+
+@dataclass(frozen=True)
 class Page(Generic[_T]):
     items: tuple[_T, ...]
     next_before: int | None
@@ -469,19 +482,33 @@ def _project_row(seq: int, project_id: str, path: str, device: str, inode: str,
     return project
 
 
+def _project_message_row(*values) -> ProjectMessage:
+    # LEFT JOIN deliberately retains a missing or foreign parent as an error,
+    # including the lookahead record that establishes the next page.
+    return ProjectMessage(Draft(*values[:6]), Conversation(*values[6:]))
+
+
 class WorkspaceStore:
     """One local SQLite database. Each operation owns its bounded transaction."""
 
-    def __init__(self, directory: Path, *, create: bool = True) -> None:
+    def __init__(self, directory: Path, *, create: bool = True, _expected: _DatabaseLocation | None = None) -> None:
         # Preview-only callers open an existing registry without creation or writes.
         self._create = create
         self.directory = _absolute(str(directory))
         self.path = self.directory / "workspace.sqlite3"
+        if create and _expected is not None:
+            raise WorkspaceError("Переданная привязка требует открытия только для чтения.")
         try:
             directory_info = _directory_info(self.directory, create=create)
             _private(directory_info)
+            # Keep the original directory identity for future read-only views;
+            # existing writer transactions retain their established contract.
+            self._opening_stamp = directory_info.st_dev, directory_info.st_ino
             self._readonly_stamp = None if create else _directory_stamp(directory_info)
             existing = _optional_file_identity(self.path)
+            if _expected is not None and (create or _expected.path != self.path or
+                    _expected.identity != existing or _expected.directory_stamp != self._readonly_stamp):
+                raise WorkspaceError("Файл или папка хранилища заменены.")
             if existing is None:
                 if not create:
                     raise WorkspaceError("Локальное хранилище не найдено.")
@@ -654,6 +681,20 @@ class WorkspaceStore:
             raise WorkspaceError("Проект не найден.")
         return _project_row(*row)
 
+    def read_only_view(self) -> WorkspaceStore:
+        """Open the exact existing registry read-only, never adopt a replacement."""
+        try:
+            if not self._create:
+                self._verify_storage(_DatabaseLocation(self.path, self._file, self._readonly_stamp))
+                return self
+            location = _DatabaseLocation(self.path, self._file, self._opening_stamp)
+            self._verify_storage(location)
+            reader = WorkspaceStore(self.directory, create=False, _expected=location)
+            self._verify_storage(location)
+            return reader
+        except OSError as error:
+            raise WorkspaceError("Локальное хранилище недоступно.") from error
+
     def get_project(self, project_id: str) -> Project:
         """Look up one exact registered project, without creating or changing it."""
         with self._transaction() as db:
@@ -693,6 +734,23 @@ class WorkspaceStore:
                 (project_id, conversation_id, _upper(before), limit + 1),
             ).fetchall()
         return _page(rows, limit, Draft)
+
+    def project_messages(self, project_id: str, *, before: int | None = None, limit: int = 20,
+                         expected_project: Project | None = None) -> Page[ProjectMessage]:
+        """One bounded page across conversations, in saved sequence order."""
+        _bounds(before, limit)
+        with self.read_only_view()._transaction() as db:
+            project = self._project(db, project_id)
+            if expected_project is not None and project != expected_project:
+                raise WorkspaceError("Выбранная запись проекта изменилась.")
+            rows = db.execute(
+                "SELECT m.seq,m.id,m.project_id,m.conversation_id,m.body,m.saved_at,"
+                "c.seq,c.id,c.project_id,c.title,c.created_at FROM messages AS m "
+                "LEFT JOIN conversations AS c ON c.id=m.conversation_id "
+                "WHERE m.project_id=? AND m.seq<=? ORDER BY m.seq DESC LIMIT ?",
+                (project_id, _upper(before), limit + 1),
+            ).fetchall()
+        return _page(rows, limit, _project_message_row)
 
     def save_draft(self, project_id: str, conversation_id: str, message_id: str, body: str,
                    *, new_conversation: bool) -> Draft:

@@ -383,6 +383,15 @@ def _run_automation_preview(argv):
     return automation_preview_command(argv)
 
 
+def _run_project_history(argv: list[str]) -> int:
+    try:
+        from .project_history import project_history_command
+    except ImportError:
+        print("project-controller: Local project history requires Python SQLite support.", file=sys.stderr)
+        return 1
+    return project_history_command(argv)
+
+
 _LOCAL_COMMANDS = {
     "activity": activity_command,
     "automation-preview": _run_automation_preview,
@@ -401,6 +410,7 @@ _LOCAL_COMMANDS = {
     "log-brief": log_brief_command,
     "observe-added-python": observe_added_python_command,
     "plan": plan_command,
+    "project-history": _run_project_history,
     "quality": quality_command,
     "recommend": recommend_command,
     "recovery-view": recovery_view_command,
