@@ -15,13 +15,7 @@ from project_controller import python_function_inventory
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for local change comparison")
-class DiffComplexityTests(unittest.TestCase):
-    def setUp(self):
-        fixture = inventory.DiffCoverageTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.repo = fixture
-
+class DiffComplexityTests(inventory.LazyDiffRepository, unittest.TestCase):
     def compare(self, base, result, *flags, code=0):
         response = self.repo.call(base, result, "--compare-complexity", *flags)
         self.assertEqual((response.returncode, response.stderr), (code, b""))
@@ -105,11 +99,12 @@ class DiffComplexityTests(unittest.TestCase):
 
     def test_advisory_measurements_do_not_override_blocked_assessment(self):
         fixture = assessment.DiffAssessmentTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         result = fixture.change_two(second=gate.FORBIDDEN)
         flags = fixture.pin(fixture.evidence(result, assessment.SECOND, gate.FORBIDDEN, approved=False))
         self.repo = fixture.repo
+        self.addCleanup(self.__dict__.pop, "repo", None)
         compared = self.compare(fixture.base, result, "--assess-change", *flags, code=3)
         ordinary = fixture.assess(result, 3, *flags)
         self.assertEqual(compared.pop("complexity")["status"], "measured")
@@ -122,8 +117,8 @@ class DiffComplexityTests(unittest.TestCase):
 
     def assert_optional_reader_failure(self, status, expected_code):
         fixture = assessment.DiffAssessmentTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         result = fixture.change_two(second=gate.FORBIDDEN if status == "blocked" else gate.CLEAR)
         if status == "blocked":
             pins = fixture.pin(fixture.evidence(result, assessment.SECOND, gate.FORBIDDEN, approved=False))
@@ -175,8 +170,8 @@ class DiffComplexityTests(unittest.TestCase):
 
     def test_mandatory_reader_start_failure_cannot_create_an_assessment(self):
         fixture = assessment.DiffAssessmentTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         result = fixture.change_two()
         pins = fixture.pin(*(fixture.evidence(result, path, gate.CLEAR) for path in (FILE, assessment.SECOND)))
         args = ("diff-coverage", "--repository", fixture.repo.root, "--base", fixture.base,

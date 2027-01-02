@@ -27,13 +27,7 @@ def module_bytes(size):
     return b"#" + b"p" * (size-len(body)-2) + b"\n" + body
 
 
-class LargeModuleTests(unittest.TestCase):
-    def setUp(self):
-        self.fixture = maps.DependencyMapTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
-        self.repo = self.fixture.repo
-
+class LargeModuleTests(maps.LazyDependencyMapFixture, unittest.TestCase):
     def files(self, report):
         return {row["path"]: row for row in json.loads(self.fixture.index(report)[0].read_bytes())["files"]}
 

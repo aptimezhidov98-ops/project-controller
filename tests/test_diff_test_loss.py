@@ -11,13 +11,7 @@ FILE = "tests/test_work.py"
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for local test comparison")
-class DiffTestLossTests(unittest.TestCase):
-    def setUp(self):
-        fixture = inventory.DiffCoverageTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.repo = fixture
-
+class DiffTestLossTests(inventory.LazyDiffRepository, unittest.TestCase):
     def compare(self, base, result, *flags):
         return self.repo.report(base, result, "--compare-tests", *flags)
 
@@ -69,8 +63,8 @@ class DiffTestLossTests(unittest.TestCase):
 
     def test_test_advisory_leaves_blocked_assessment_unchanged(self):
         fixture = assessment.DiffAssessmentTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         result = fixture.change_two(second=gate.FORBIDDEN)
         flags = fixture.pin(fixture.evidence(result, assessment.SECOND, gate.FORBIDDEN, approved=False))
         ordinary = fixture.repo.call(fixture.base, result, "--assess-change", *flags)

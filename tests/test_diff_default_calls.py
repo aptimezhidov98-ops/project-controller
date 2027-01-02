@@ -13,12 +13,7 @@ FLAG = "--compare-default-calls"
 
 
 @unittest.skipUnless(inventory.GIT, "Git is required for local default comparison")
-class DiffDefaultCallTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = inventory.DiffCoverageTests()
-        self.repo.setUp()
-        self.addCleanup(self.repo.doCleanups)
-
+class DiffDefaultCallTests(inventory.LazyDiffRepository, unittest.TestCase):
     def test_pins_roles_alignment_and_private_arguments(self):
         self.repo.put(PATH, b'def banner(head, /, keep, label=None): pass\n')
         base = self.repo.commit()
@@ -104,8 +99,8 @@ if flag:
 
     def test_only_advisory_changes_when_used_with_a_verified_assessment(self):
         fixture = assessment.DiffAssessmentTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         candidate = gate.ORIGINAL + b"\ndef greet(label=make_label()): pass\n"
         fixture.repo.put(FILE, candidate)
         result = fixture.repo.commit()
