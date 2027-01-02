@@ -292,7 +292,7 @@ class RepairLineageCLITests(unittest.TestCase):
         self.m.output = original_output
         return expected
 
-    def receive(self, declared, sources, *, verdict):
+    def receive(self, declared, sources, *, verdict, name="received.json"):
         self.f.change(sources)
         self.f.plan = deepcopy(declared)
         self.f.a = self.f.plan["tasks"][0]
@@ -304,13 +304,13 @@ class RepairLineageCLITests(unittest.TestCase):
         ci.write_bytes(raw(self.f.ci))
         self.m.flags[self.m.flags.index("--required-quality-sha256") + 1] = sha(manifest.read_bytes())
         self.m.flags[self.m.flags.index("--reviewed-ci-sha256") + 1] = sha(ci.read_bytes())
-        received = self.f.evidence_dir / "received.json"
+        received = self.f.evidence_dir / name
         flags = self.m.result_flags(self.m.output, received)
         preview = self.call(*flags, "--result-preview")
         self.call(*flags, "--confirm-result", preview["manual_result"]["confirmation_sha256"])
         expected = deepcopy(declared)
         expected["tasks"][0]["result"] = result
-        expected["tasks"][0].pop("review")
+        expected["tasks"][0].pop("review", None)
         self.assertEqual(json.loads(received.read_bytes()), expected)
         self.assertEqual(json.loads(self.m.output.read_bytes()), declared)
         return received
@@ -349,3 +349,213 @@ class RepairLineageCLITests(unittest.TestCase):
         before = received.read_bytes()
         self.checkpoint(self.m.preview(4), received, ["mandatory_quality_rejected", "mandatory_ci_failed"], 1, 1)
         self.assertEqual(received.read_bytes(), before)
+
+    def roundtrip(self, *, limit=2, omitted=False):
+        # Two actual manual declarations and receipts, three distinct commits.
+        original = (gate.CLEAR, gate.FORBIDDEN * (33 if omitted else 1), gate.CLEAR)
+        if omitted:
+            self.f.change(original)
+        self.f.entry["selected_files"] = changes.FILES[:]
+        self.limit(limit)
+        first = self.f.a["result"].copy()
+        original_source = self.m.source
+        self.m.declare()
+        declared = json.loads(self.m.output.read_bytes())
+        middle = self.receive(declared, (gate.FORBIDDEN, gate.CLEAR, gate.CLEAR), verdict="failure")
+        middle_report = self.call(*self.m.options(middle, "--assess-result"), code=3)
+        self.m.flags = self.m.options(middle, "--declare-repair")
+        self.m.output = self.f.evidence_dir / "repair-2.json"
+        self.m.declare()
+        declared = json.loads(self.m.output.read_bytes())
+        returned = self.receive(declared, original, verdict="failure", name="returned.json")
+        last = json.loads(returned.read_bytes())["tasks"][0]["result"]
+        self.assertEqual(last["tree"], first["tree"])
+        self.assertNotEqual(last["artifact_sha256"], first["artifact_sha256"])
+        self.assertNotEqual(last["input_revision"], first["input_revision"])
+        self.assertNotEqual(last["assignment_id"], first["assignment_id"])
+        self.assertNotEqual(middle_report["tree"], first["tree"])
+        self.assertEqual(self.f.repo.git("rev-parse", self.f.result + "^{tree}"), first["tree"])
+        self.assertNotEqual(original_source, returned)
+        return returned, middle_report
+
+    def assert_recurrence(self, progress):
+        self.assertEqual(progress, {
+            "status": "declared_tree_recurrence", "current_evidence": "mandatory_quality_rejected",
+            "matching_entries": [1], "prior_evidence": "declared_lineage_only",
+            "comparable_cause": "not_established", "model_quality": "not_evaluated",
+            "progress": "not_established", "advice": "review_cause_before_repeating",
+        })
+
+    def test_returned_rejected_tree_is_declared_recurrence_not_proof_of_repeated_cause(self):
+        returned, middle_report = self.roundtrip()
+        progress = middle_report["repair_progress"]
+        self.assertEqual((progress["status"], progress["matching_entries"], progress["progress"]),
+                         ("no_matching_declared_tree", [], "not_established"))
+        before = {p.name: p.read_bytes() for p in self.f.evidence_dir.iterdir()}
+        options = self.m.options(returned, "--assess-result")
+        observed = self.call(*options, code=3)
+        self.assert_recurrence(observed["repair_progress"])
+        self.assertEqual(observed["repair_budget"], budget(2, 2))
+        reopened = subprocess.run([sys.executable, "-B", "-m", "project_controller", *map(str, options)],
+                                  capture_output=True, timeout=30, check=False)
+        self.assertEqual((reopened.returncode, reopened.stderr), (3, b""))
+        self.assertEqual(json.loads(reopened.stdout), observed)
+        self.m.flags = self.m.options(returned, "--declare-repair")
+        self.m.output = self.f.evidence_dir / "repair-3.json"
+        stop = self.m.preview(4)
+        self.assert_recurrence(stop["previous_result"]["repair_progress"])
+        self.checkpoint(stop, returned, ["mandatory_quality_rejected", "mandatory_ci_failed"], 2, 2)
+        self.assertEqual({p.name: p.read_bytes() for p in self.f.evidence_dir.iterdir()}, before)
+
+    def test_recurrence_requires_exact_current_complete_local_negative(self):
+        returned, _ = self.roundtrip()
+        source = json.loads(returned.read_bytes())
+        self.f.plan = deepcopy(source)
+        self.f.a = self.f.plan["tasks"][0]
+        self.f.a["goal"] = "Reword without changing the saved result"
+        stale = self.f.report(code=3)
+        self.assertEqual(stale["repair_progress"]["status"], "not_comparable")
+        self.assertEqual(stale["repair_progress"]["matching_entries"], [])
+        self.f.plan = deepcopy(source)
+        self.f.a = self.f.plan["tasks"][0]
+        self.f.entry["selected_files"] = changes.FILES[:2]
+        partial = self.f.report(code=3)
+        self.assertEqual(partial["repair_progress"]["status"], "not_comparable")
+        self.assertEqual(partial["repair_progress"]["advice"], "not_evaluated")
+        self.f.entry["selected_files"] = changes.FILES[:]
+        self.f.entry["result_commit"] = "f" * 40
+        missing = self.f.report(code=4)
+        self.assertEqual(missing["repair_progress"]["status"], "not_comparable")
+        self.f.entry["result_commit"] = self.f.result
+        self.f.manifest["project"] = "foreign"
+        foreign = self.f.report(code=4)
+        self.assertNotIn("repair_progress", foreign)
+        self.f.manifest["project"] = "demo"
+        self.f.plan["project"] = "foreign"
+        # A foreign plan cannot claim the exact same lineage IDs.
+        flags = list(self.m.options(returned, "--assess-result"))
+        altered = self.f.evidence_dir / "foreign.json"
+        altered.write_bytes(raw(self.f.plan))
+        flags[flags.index("--file") + 1] = altered
+        flags[flags.index("--reviewed-plan-sha256") + 1] = sha(altered.read_bytes())
+        self.assertNotIn("repair_progress", self.call(*flags, code=4))
+        self.f.plan = deepcopy(source)
+        self.f.plan["tasks"][0]["assignment_id"] = "foreign-assignment"
+        altered.write_bytes(raw(self.f.plan))
+        flags[flags.index("--reviewed-plan-sha256") + 1] = sha(altered.read_bytes())
+        self.assertNotIn("repair_progress", self.call(*flags, code=4))
+
+    def test_changed_policy_or_input_never_proves_old_cause_and_ci_only_is_not_code_failure(self):
+        returned, _ = self.roundtrip()
+        self.f.plan = json.loads(returned.read_bytes())
+        self.f.a = self.f.plan["tasks"][0]
+        # A new current, applicable result may share tree after a definition change.
+        self.f.a["inputs"]["extra_input"] = "new-version"
+        changed_policy = deepcopy(changes.POLICY)
+        changed_policy["rule"]["id"] = "different-policy"
+        content = raw(changed_policy)
+        self.f.policy.write_bytes(content)
+        self.f.a["inputs"]["quality_policy"] = sha(content)
+        self.f.bind(verdict="failure")
+        self.f.a.pop("review")
+        report = self.f.report(code=3)
+        self.assert_recurrence(report["repair_progress"])
+        self.assertEqual(report["repair_budget"], budget(2, 2))
+        # Same tree, different current rule: no local source violation. CI failure
+        # or pending/unavailable CI cannot be classified as a repeated code error.
+        changed_policy["rule"]["module"] = "other.module"
+        content = raw(changed_policy)
+        self.f.policy.write_bytes(content)
+        self.f.a["inputs"]["quality_policy"] = sha(content)
+        for verdict in ("failure", "pending"):
+            with self.subTest(verdict=verdict):
+                self.f.bind(verdict=verdict)
+                self.f.a.pop("review")
+                view = self.f.report(code=3 if verdict == "failure" else 4)
+                progress = view["repair_progress"]
+                self.assertEqual(progress["status"], "no_proven_current_violation")
+                self.assertEqual(progress["matching_entries"], [])
+                self.assertEqual(progress["model_quality"], "not_evaluated")
+                self.assertEqual(progress["advice"], "not_evaluated")
+        self.f.ci = None
+        self.assertEqual(self.f.report(code=4)["repair_progress"]["advice"], "not_evaluated")
+
+    def test_final_source_replacement_does_not_report_current_recurrence(self):
+        returned, _ = self.roundtrip()
+        self.m.flags = self.m.options(returned, "--declare-repair")
+        self.m.output = self.f.evidence_dir / "repair-3.json"
+        original = manual_repair._negative
+
+        def changed(checks, task_id, previous):
+            value = original(checks, task_id, previous)
+            replacement = returned.with_name("replacement.json")
+            replacement.write_bytes(returned.read_bytes())
+            replacement.replace(returned)
+            return value
+
+        with patch.object(manual_repair, "_negative", side_effect=changed):
+            view = self.m.preview(4)
+        self.assertEqual(view["manual_repair"]["reason"], "repair_context_unconfirmed")
+        self.assertNotIn("repair_progress", view["previous_result"])
+        self.assertNotIn("repair_checkpoint", view)
+
+    def test_recurrence_does_not_change_remaining_manual_declaration_and_reopen(self):
+        returned, _ = self.roundtrip(limit=3)
+        self.m.flags = self.m.options(returned, "--declare-repair")
+        self.m.output = self.f.evidence_dir / "repair-3.json"
+        old = returned.read_bytes()
+        preview = self.m.preview()
+        self.assert_recurrence(preview["previous_result"]["repair_progress"])
+        self.assertEqual(preview["repair_budget"], budget(3, 2))
+        token = preview["manual_repair"]["confirmation_sha256"]
+        result = self.m.confirm(token)
+        self.assertEqual(result["dispatch"], "not_observed")
+        current = json.loads(self.m.output.read_bytes())
+        self.assertEqual(current, expected_declaration(json.loads(old)))
+        self.assertEqual(returned.read_bytes(), old)
+        reopened = self.call(*self.m.options(self.m.output, "--repair-handoff"))
+        self.assert_recurrence(reopened["previous_result"]["repair_progress"])
+        self.assertEqual(reopened["previous_context"], "reconstructed")
+        self.assertEqual(reopened["repair_budget"], budget(3, 3))
+        self.assertEqual(reopened["handoff"], result["handoff"])
+        self.assertNotIn("repair_progress", reopened["handoff"]["draft"])
+
+    def test_omitted_findings_and_failed_reads_do_not_establish_recurrence(self):
+        returned, _ = self.roundtrip(omitted=True)
+        self.f.plan = json.loads(returned.read_bytes())
+        self.f.a = self.f.plan["tasks"][0]
+        result = self.f.report(code=3)
+        self.assertGreater(result["files"][1]["omitted"], 0)
+        self.assertEqual(result["repair_progress"]["status"], "not_comparable")
+        self.assertEqual(result["repair_progress"]["matching_entries"], [])
+        # Missing policy is an actual missing input; access denial is a targeted
+        # local boundary simulation. Neither is evidence about an executor.
+        policy = self.f.policy.read_bytes()
+        self.f.policy.unlink()
+        report = self.f.report(code=4)
+        self.assertEqual(report["repair_progress"]["advice"], "not_evaluated")
+        self.f.policy.write_bytes(policy)
+        with patch.object(changes.LocalGit, "blob", side_effect=PermissionError("synthetic denied read")):
+            report = self.f.report(code=3)  # independently known CI failure remains
+        self.assertTrue(all(item["verdict"] == "unverified" for item in report["files"]))
+        self.assertEqual(report["repair_progress"]["status"], "not_comparable")
+        self.assertEqual(report["repair_progress"]["model_quality"], "not_evaluated")
+
+    @unittest.skipUnless(sys.implementation.name == "cpython", "Exact compiler is required")
+    def test_compiler_mismatch_retains_import_rejection_but_not_recurrence_advice(self):
+        from test_compiled_change_set import COMPILED_MODE, OTHER_TARGET, TARGET
+
+        self.f.a["inputs"].update(quality_mode=COMPILED_MODE, quality_python=TARGET)
+        returned, _ = self.roundtrip()
+        self.f.plan = json.loads(returned.read_bytes())
+        self.f.a = self.f.plan["tasks"][0]
+        exact = self.f.report(code=3)
+        self.assert_recurrence(exact["repair_progress"])
+        self.f.a["inputs"]["quality_python"] = OTHER_TARGET
+        self.f.bind(verdict="failure")
+        self.f.a.pop("review")
+        mismatch = self.f.report(code=3)
+        self.assertEqual(mismatch["files"][1]["import_verdict"], "rejected")
+        self.assertEqual(mismatch["files"][1]["compilation"]["status"], "unverified")
+        self.assertEqual(mismatch["repair_progress"]["status"], "not_comparable")
+        self.assertEqual(mismatch["repair_progress"]["advice"], "not_evaluated")

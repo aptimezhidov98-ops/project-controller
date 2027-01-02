@@ -408,6 +408,26 @@ def repair_budget_lines(result: dict[str, object]) -> list[str]:
             "Глобальное число попыток не оценено."]
 
 
+def _repair_progress_lines(result: dict[str, object]) -> list[str]:
+    report = result.get("repair_progress")
+    if not isinstance(report, dict):
+        return []
+    status = report.get("status")
+    if status == "declared_tree_recurrence":
+        entries = report.get("matching_entries")
+        labels = (", ".join(str(index) for index in entries) if isinstance(entries, list)
+                  and all(type(index) is int and 1 <= index <= 8 for index in entries) else "не подтверждены")
+        return ["Текущее отклонённое дерево вновь встречается в заявленной цепочке исправлений. "
+                "Текущее нарушение подтверждено локально. Совпадающие записи: " + labels + ".",
+                "Причина прежнего отказа и сопоставимость не установлены. Качество модели не оценено.",
+                "Перед повтором вручную разберите причину; выбор более подходящей роли — отдельное решение."]
+    if status == "no_matching_declared_tree":
+        return ["Отклонённое дерево не совпало с прежними в заявленной цепочке; улучшение не подтверждено."]
+    if status == "not_comparable":
+        return ["Ход исправлений не сопоставлен: текущий результат или полная локальная проверка не подтверждены."]
+    return []
+
+
 _CRITERIA_OBSERVATION = {
     "not_received": "Актуальное заключение не получено либо не подтверждено для текущего результата; актуальных отметок нет.",
     "response_observed": "Полученный ответ наблюдался; это ещё не записанное ревью.",
@@ -466,6 +486,7 @@ def result_observation_lines(result: dict[str, object], *, detailed: bool) -> li
              _REVIEW.get(str(result["review_status"]), "Ревью не подтверждено")]
     parts.extend(_criteria_lines(result))
     parts.extend(repair_budget_lines(result))
+    parts.extend(_repair_progress_lines(result))
     ci = result["ci"]
     if isinstance(ci, dict):
         parts.append("CI: " + _CI.get(ci["status"], "не подтверждено"))

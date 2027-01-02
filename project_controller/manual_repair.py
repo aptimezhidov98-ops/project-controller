@@ -260,6 +260,7 @@ def _observe(target: RepairTarget, *, resume: bool, io: RepairIO | None) -> tupl
         report["previous_result"] = previous
         report["previous_context"] = "reconstructed" if resume else "selected_source"
         if negative is None:
+            previous.pop("repair_progress", None)
             return report, "confirmed_old_failure_required", None
         # The selected old result is deliberately NOT the prework gate. The
         # canonical evaluator still checks selected base/policy/scope and every
@@ -269,6 +270,7 @@ def _observe(target: RepairTarget, *, resume: bool, io: RepairIO | None) -> tupl
             None if looks_sensitive(finding["task"]) else finding["task"]} for finding in admission["findings"]]}
         if (admission["status"] != "no_local_veto" or checks.ci_document_issue is not None
                 or deferred is None or deferred.get("kind") != checks.tasks[target.task]["inputs"].get("quality_mode")):
+            previous.pop("repair_progress", None)
             return report, "repair_prerequisites_unconfirmed", None
         if not resume and selected.budget is not None and selected.budget["remaining"] == 0:
             _confirm_observation(target, io, source, repository, reader)
@@ -282,6 +284,9 @@ def _observe(target: RepairTarget, *, resume: bool, io: RepairIO | None) -> tupl
         _confirm_observation(target, io, source, repository, reader)
         return report, "fresh_repair_observation", _Prepared(source, repository, reader, data, handoff)
     except (OSError, ValueError):
+        old_view = report.get("previous_result")
+        if isinstance(old_view, dict):
+            old_view.pop("repair_progress", None)
         return report, "repair_context_unconfirmed", None
 
 
