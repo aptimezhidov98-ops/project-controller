@@ -266,8 +266,8 @@ def _confirm_directory(path: Path, expected: tuple[int, int]) -> None:
 
 
 @contextmanager
-def _initialization_parent(directory: Path, stamp: tuple[int, int]) -> Iterator[int | None]:
-    """Pin the selected same-parent directory for the new-file transition only."""
+def _bound_workspace_parent(directory: Path, stamp: tuple[int, int]) -> Iterator[int | None]:
+    """Pin the confirmed local directory for a bounded file operation."""
     if os.name == "nt":
         with lock_directory_path(directory):
             _confirm_directory(directory, stamp)
@@ -344,6 +344,38 @@ class _DatabaseLocation:
     path: Path
     identity: tuple[int, int]
     directory_stamp: tuple[int, int] | None = None
+
+
+def _confirm_readonly_header(location: _DatabaseLocation) -> None:
+    """Reject non-rollback journal formats before SQLite can create sidecars.
+
+    SQLite mode=ro can still create WAL shared-memory and log files. Only a
+    bounded prefix is needed here; ordinary schema/integrity checks follow.
+    """
+    stamp = location.directory_stamp
+    if stamp is None:
+        raise WorkspaceError("Не подтверждена папка локального хранилища.")
+    path = location.path
+    with _bound_workspace_parent(path.parent, stamp) as parent:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path if parent is None else path.name, flags, dir_fd=parent)
+        try:
+            before = os.fstat(fd)
+            if _regular_identity(before) != location.identity or _entry_identity(path, parent) != location.identity:
+                raise WorkspaceError("Файл хранилища заменён.")
+            header = os.read(fd, 100)
+            after = os.fstat(fd)
+            if (_regular_identity(after) != location.identity or
+                    (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                raise WorkspaceError("Файл хранилища изменился при проверке.")
+            _confirm_directory(path.parent, stamp)
+            if _entry_identity(path, parent) != location.identity or _file_identity(path) != location.identity:
+                raise WorkspaceError("Файл хранилища заменён.")
+        finally:
+            os.close(fd)
+    if len(header) != 100 or header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
+        raise WorkspaceError("Не подтверждён формат SQLite с обычным журналом; данные не изменены.")
 
 
 def _verify_new_file(location: _DatabaseLocation, parent: int | None) -> None:
@@ -440,18 +472,23 @@ def _project_row(seq: int, project_id: str, path: str, device: str, inode: str,
 class WorkspaceStore:
     """One local SQLite database. Each operation owns its bounded transaction."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, create: bool = True) -> None:
+        # Preview-only callers open an existing registry without creation or writes.
+        self._create = create
         self.directory = _absolute(str(directory))
         self.path = self.directory / "workspace.sqlite3"
         try:
-            directory_info = _directory_info(self.directory, create=True)
+            directory_info = _directory_info(self.directory, create=create)
             _private(directory_info)
+            self._readonly_stamp = None if create else _directory_stamp(directory_info)
             existing = _optional_file_identity(self.path)
             if existing is None:
+                if not create:
+                    raise WorkspaceError("Локальное хранилище не найдено.")
                 self._file = self._initialize_new(_directory_stamp(directory_info))
             else:
                 self._file = existing
-                self._validate_database(_DatabaseLocation(self.path, existing))
+                self._validate_database(_DatabaseLocation(self.path, existing, self._readonly_stamp))
         except (OSError, sqlite3.Error) as error:
             raise WorkspaceError("Не удалось открыть локальное хранилище.") from error
 
@@ -491,7 +528,7 @@ class WorkspaceStore:
         return published.identity
 
     def _initialize_new(self, stamp: tuple[int, int]) -> tuple[int, int]:
-        with _initialization_parent(self.directory, stamp) as parent:
+        with _bound_workspace_parent(self.directory, stamp) as parent:
             existing = _optional_file_identity(self.path)
             if existing is None:
                 _require_no_sidecars(self.path, parent)
@@ -529,12 +566,20 @@ class WorkspaceStore:
     @contextmanager
     def _transaction(self, *, write: bool = False, initializing: bool = False,
                      location: _DatabaseLocation | None = None) -> Iterator[sqlite3.Connection]:
+        if write and not self._create:
+            raise WorkspaceError("Локальное хранилище открыто только для чтения.")
         db: sqlite3.Connection | None = None
-        location = location if location is not None else _DatabaseLocation(self.path, self._file)
+        location = location if location is not None else _DatabaseLocation(self.path, self._file, self._readonly_stamp)
         try:
             self._verify_storage(location)
-            db = sqlite3.connect(location.path.as_uri() + "?mode=rw", uri=True, timeout=0.25, isolation_level=None)
+            if not self._create:
+                _confirm_readonly_header(location)
+                self._verify_storage(location)
+            mode = "rw" if self._create else "ro"
+            db = sqlite3.connect(location.path.as_uri() + "?mode=" + mode, uri=True, timeout=0.25, isolation_level=None)
             self._verify_storage(location)
+            if not self._create:
+                _confirm_readonly_header(location)
             deadline = monotonic() + 2
             db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
             db.execute("PRAGMA trusted_schema = OFF")
@@ -608,6 +653,11 @@ class WorkspaceStore:
         if not row:
             raise WorkspaceError("Проект не найден.")
         return _project_row(*row)
+
+    def get_project(self, project_id: str) -> Project:
+        """Look up one exact registered project, without creating or changing it."""
+        with self._transaction() as db:
+            return self._project(db, project_id)
 
     def conversations(self, project_id: str, *, before: int | None = None,
                       limit: int = 30) -> Page[Conversation]:

@@ -13,13 +13,19 @@ from .automation_draft import (
     AutomationError,
     decode_bytes,
     decode_document,
+    decode_draft,
     draft_document,
     encode_document,
 )
 from .lesson_git_scope import confirm_state_ancestry
 from .lessons import _private_access, _read_private
 from .project_plan_save import publish_plan_bytes
-from .project_plan_view import FileStamp, confirm_bound_file, require_project_available
+from .project_plan_view import (
+    FileStamp,
+    confirm_bound_file,
+    read_bound_file,
+    require_project_available,
+)
 from .task_plan import is_input_revision, is_task_id
 from .workspace_store import DirectoryBinding, Project, bind_local_directory
 
@@ -35,6 +41,20 @@ class DraftObservation:
     stamp: FileStamp
     draft: AutomationDraft
     pin_status: Literal["observed_only", "matched_expected"]
+
+
+@dataclass(frozen=True)
+class ImportedDraftObservation:
+    project: Project
+    workspace: DirectoryBinding
+    path: str
+    digest: str
+    stamp: FileStamp
+    draft: AutomationDraft
+    pin_status: Literal["observed_only"] = "observed_only"
+
+
+DraftSource = DraftObservation | ImportedDraftObservation
 
 
 def _cancelled(cancel: Event | None) -> None:
@@ -147,8 +167,28 @@ class AutomationStore:
             raise AutomationError("The preceding draft was replaced or changed.")
         return observed
 
+    def import_file(self, path: str) -> ImportedDraftObservation:
+        """Read only the explicitly selected bound project description, not its materials."""
+        self._confirm()
+        observed = read_bound_file(self.project, path, MAX_DRAFT_BYTES)
+        draft = decode_draft(observed.data, selected_project=self.project.id, allowed_paths=self.allowed_paths)
+        confirm_bound_file(self.project, path, observed.stamp)
+        self._confirm()
+        return ImportedDraftObservation(self.project, self.workspace, path, observed.digest, observed.stamp, draft)
+
+    def reopen_source(self, source: DraftSource) -> DraftSource:
+        if type(source) is DraftObservation:
+            return self.reopen(source)
+        if (type(source) is not ImportedDraftObservation or source.project != self.project
+                or source.workspace != self.workspace):
+            raise AutomationError("The preceding draft belongs to another selected project or private store.")
+        observed = self.import_file(source.path)
+        if observed != source:
+            raise AutomationError("The imported draft was replaced or changed.")
+        return observed
+
     def save(
-        self, draft: AutomationDraft, *, source: DraftObservation | None = None, cancel: Event | None = None
+        self, draft: AutomationDraft, *, source: DraftSource | None = None, cancel: Event | None = None
     ) -> DraftObservation:
         """Save one new, private copy; never change a plan or existing draft."""
         _cancelled(cancel)
@@ -161,7 +201,7 @@ class AutomationStore:
             _cancelled(cancel)
             self._confirm()
             if source is not None:
-                self.reopen(source)
+                self.reopen_source(source)
 
         # The existing consuming no-replace helper verifies staged bytes,
         # checks the exact new inode on reopen, and preserves uncertain output.
