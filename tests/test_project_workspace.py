@@ -344,6 +344,102 @@ class WorkspaceViewTests(unittest.TestCase):
         self.assertIn("Отдельная оценка ревью не включена", panel.details.content)
         self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
 
+    def test_declared_resource_profile_manual_and_paired_match_cli_without_effects(self):
+        from test_declared_model_policy import declared_document
+
+        panel, policy, directory, check = self.select_resource_fixture()
+        self.seed_resource_journal(directory, beta=True)
+        policy.write_bytes(raw(declared_document()))
+        before = {path.name: path.read_bytes() for path in directory.iterdir()}
+        policy_before = policy.read_bytes()
+        registry_before = {path.name: path.read_bytes() for path in self.data.iterdir()}
+        panel.fields["policy_profile"].set("Заявленные пары (v2)")
+        panel.fields["model"].set("UnknownPrice")
+        panel.fields["effort"].set("Max")
+        panel.controls["effort"][0].configure.assert_called_with(state="normal")
+        check()
+        self.drain()
+        options = ("recommend", "development", "--policy", policy, "--declared-policy", "--all-budgets", "--spent", "0")
+        code, out, err = run_cli(*options, "--check-pair", "UnknownPrice", "Max", "--reservation-snapshot",
+                                 directory, "beta", "B", "dec")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertEqual(panel.observation.report["reason_code"], "unknown_estimate")
+        self.assertEqual(panel.observation.report["reservation_snapshot"]["reason"], "unknown_estimate")
+        self.assertIn("UnknownPrice / Max", panel.details.content)
+        self.assertIn("неизвестно", panel.details.content)
+        old, generation = panel.observation, panel._generation
+        panel.fields["data_class"].set("public")
+        panel.fields["placement"].set("Допустить облачные для открытых данных")
+        panel.fields["mode"].set("Работа + независимое ревью (оценка)")
+        panel._finished(generation, old)
+        self.assertIsNone(panel.observation)
+        with patch("project_controller.project_resources.observe_snapshot") as read:
+            check()
+            self.drain()
+        read.assert_not_called()
+        code, out, err = run_cli(*options, "--review-minimum-effort", "high", "--data-class", "public", "--allow-cloud")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertEqual(panel.observation.report["worker"]["model"], "Cloud")
+        self.assertEqual(panel.observation.report["reviewer"]["model"], "Cloud")
+        panel.fields["data_class"].set("private")
+        self.assertIsNone(panel.observation)
+        check()
+        self.drain()
+        code, out, err = run_cli(*options, "--review-minimum-effort", "high", "--data-class", "private", "--allow-cloud")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertEqual(panel.observation.report["allowed_locations"], ["local"])
+        self.assertEqual(panel.observation.report["worker"]["model"], "Worker")
+        self.assertIn("Доступность провайдера не оценена", panel.details.content)
+        self.assertEqual(before, {path.name: path.read_bytes() for path in directory.iterdir()})
+        self.assertEqual(policy.read_bytes(), policy_before)
+        self.assertEqual({path.name: path.read_bytes() for path in self.data.iterdir()}, registry_before)
+        self.assertEqual(self.store.conversations(self.view.project.id).items, ())
+        self.add(self.second)
+        self.assertIsNone(panel.observation)
+        self.assertEqual(panel.fields["policy_profile"].get(), "Обычная (v1)")
+        self.assertEqual(panel.fields["data_class"].get(), "unknown")
+        self.assertEqual(panel.fields["placement"].get(), "Только локальные")
+
+    def test_declared_resource_panel_shows_overspent_scope_and_separate_unknown_pair_fact(self):
+        from test_declared_model_policy import declared_document
+
+        panel, policy, directory, check = self.select_resource_fixture(ledger=False)
+        doc = declared_document()
+        doc["pairs"][0]["cost"] = 0
+        doc["pairs"][1]["cost"] = 0
+        doc["project_budget"]["spent"] = 71
+        doc["period_budget"]["spent"] = None
+        policy.write_bytes(raw(doc))
+        panel.fields["policy_profile"].set("Заявленные пары (v2)")
+        panel.fields["model"].set("UnknownPrice")
+        panel.fields["effort"].set("Max")
+        options = ("recommend", "development", "--policy", policy, "--declared-policy", "--all-budgets", "--spent", "0")
+        check()
+        self.drain()
+        code, out, err = run_cli(*options, "--check-pair", "UnknownPrice", "Max")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertIn("Заявленный расход превышает лимит: Проект", panel.details.content)
+        self.assertIn("Условная оценка пары неизвестна", panel.details.content)
+        panel.fields["mode"].set("Работа + независимое ревью (оценка)")
+        check()
+        self.drain()
+        code, out, err = run_cli(*options, "--review-minimum-effort", "high")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertEqual(panel.observation.report["minimum_combined_estimated_cost"], 0)
+        self.assertIn("Заявленный расход превышает лимит: Проект", panel.details.content)
+        doc["pairs"][0].update(cost=5, available=None)
+        doc["project_budget"]["spent"] = 70
+        policy.write_bytes(raw(doc))
+        panel.fields["mode"].set("Одна модель (ручной выбор)")
+        panel.fields["model"].set("Worker")
+        check()
+        self.drain()
+        code, out, err = run_cli(*options, "--check-pair", "Worker", "Max")
+        self.assertEqual((code, err, panel.observation.report), (0, "", json.loads(out)))
+        self.assertIn("Известная нехватка по заявленным остаткам: Проект", panel.details.content)
+        self.assertIn("Заявленная доступность пары неизвестна", panel.details.content)
+        self.assertFalse(directory.exists())
+
     def test_resource_panel_paired_insufficiency_unknown_and_missing_reviewer_no_partial(self):
         panel, policy, directory, check = self.select_paired_resource_fixture(ledger=False)
         document = json.loads(policy.read_bytes())

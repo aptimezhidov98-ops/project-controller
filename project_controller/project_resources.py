@@ -9,6 +9,12 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .declared_model_policy import (
+    DATA_CLASSES,
+    VERSION_FIELD,
+    DeclaredChoice,
+    DeclaredPolicySelection,
+)
 from .model_policy import (
     ModelPolicyLoadError,
     PolicyLimits,
@@ -35,6 +41,11 @@ _PAIRED_BOUNDARY = ("Все суммы — условные оценки из к
                     "Разрешение на исполнение не оценено; ничего не резервируется и не запускается.")
 _MANUAL_MODE = "Одна модель (ручной выбор)"
 _PAIRED_MODE = "Работа + независимое ревью (оценка)"
+_LEGACY_PROFILE = "Обычная (v1)"
+_DECLARED_PROFILE = "Заявленные пары (v2)"
+_LOCAL_ONLY = "Только локальные"
+_ALLOW_CLOUD = "Допустить облачные для открытых данных"
+_DECLARED_FIELDS = frozenset(("data_class", "placement"))
 _MANUAL_FIELDS = frozenset(("model", "effort", "journal_project", "journal_task", "journal_period"))
 _SCOPES = {"task": "Задача", "project": "Проект", "period": "Период"}
 _PAIRED_REASON = {
@@ -62,6 +73,26 @@ _POLICY_REASON = {
     "The requested pair is unavailable in this policy.": "Пара отмечена в политике как недоступная.",
     "The requested pair is below the minimum effort.": "Уровень ниже минимального для этого типа задачи.",
     "The requested pair's estimated cost exceeds the remaining budget.": "Оценка превышает расчётный остаток.",
+}
+_DECLARED_REASON = {
+    "not_listed": "Такого точного сочетания модели и уровня в политике нет.",
+    "unavailable": "Пара отмечена в политике как недоступная.",
+    "availability_unknown": "Заявленная доступность пары неизвестна.",
+    "below_declared_level": "Заявленный уровень пары ниже требуемого порога.",
+    "capability_not_declared": "Для пары не заявлена возможность работы с таким типом задачи.",
+    "role_not_declared": "Для пары не заявлена нужная роль.",
+    "location_unknown": "Заявленное место работы пары неизвестно.",
+    "location_disallowed": "Место работы пары вне выбранной области оценки.",
+    "data_not_declared": "Выбранный класс данных не заявлен для пары.",
+    "data_unknown": "Возможность работы с неизвестным классом данных не заявлена.",
+    "unknown_estimate": "Условная оценка пары неизвестна.",
+    "outside_budget": "Условная оценка не укладывается хотя бы в один заявленный остаток.",
+    "budget_unknown": "Не все заявленные остатки подтверждены; расчётная оценка недостаточна.",
+    "budget_overspent": "Указанный расход превышает заявленный лимит.",
+    "compatible": "Точное сочетание соответствует заявленным ограничениям и указанному бюджету.",
+    "no_worker": "Нет подходящей заявленной пары для работы с известной оценкой.",
+    "no_reviewer": "Нет подходящей заявленной пары для ревью с известной оценкой.",
+    "suggested": "Минимальная известная условная оценка подходящих заявленных пар.",
 }
 _LEDGER_STATUS = {"enough_at_snapshot": "На момент снимка условных единиц хватает",
                   "insufficient_at_snapshot": "Подтверждена условная нехватка",
@@ -94,6 +125,9 @@ _POLICY_LOAD_RU = {
 _FIELDS = (
     ("mode", "Режим оценки", _MANUAL_MODE, (_MANUAL_MODE, _PAIRED_MODE)),
     ("risk", "Тип задачи", "development", tuple(TASK_MINIMUM)),
+    ("policy_profile", "Профиль политики", _LEGACY_PROFILE, (_LEGACY_PROFILE, _DECLARED_PROFILE)),
+    ("data_class", "Класс данных v2 (public / private / unknown)", "unknown", DATA_CLASSES),
+    ("placement", "Место работы v2", _LOCAL_ONLY, (_LOCAL_ONLY, _ALLOW_CLOUD)),
     ("policy_limits", "Предел политики (байты, глубина)", _STANDARD_POLICY_LIMITS, ()),
     ("review_minimum_effort", "Минимальный уровень ревью", "high", tuple(EFFORT_ORDER)),
     ("model", "Имя модели из политики", "", ()),
@@ -110,11 +144,12 @@ class ResourceRequest:
     project: Project
     policy_path: str
     task_type: str
-    choice: ManualChoice | None
+    choice: ManualChoice | DeclaredChoice | None
     spent: int | None
     snapshot: SnapshotSelection | None
     review_minimum_effort: str | None = None
     limits: PolicyLimits = PolicyLimits()
+    declared_selection: DeclaredPolicySelection | None = None
 
 
 @dataclass(frozen=True)
@@ -140,10 +175,14 @@ def observe_resources(request: ResourceRequest) -> ResourceObservation:
         raise ValueError("Expected a known task type.")
     snapshot = request.snapshot
     minimum = request.review_minimum_effort
+    selection = request.declared_selection
+    if selection is not None and not isinstance(selection, DeclaredPolicySelection):
+        raise ValueError("Invalid declared policy resource selection.")
+    choice_type = DeclaredChoice if selection is not None else ManualChoice
     if minimum is not None:
         if not isinstance(minimum, str) or minimum not in EFFORT_ORDER or request.choice is not None or snapshot is not None:
             raise ValueError("Invalid paired resource selection.")
-    elif not isinstance(request.choice, ManualChoice):
+    elif not isinstance(request.choice, choice_type):
         raise ValueError("Expected a manual model choice.")
     if snapshot is not None and (not Path(snapshot.directory).is_absolute()
                                  or not all(map(is_task_id, (snapshot.project, snapshot.task, snapshot.period)))):
@@ -151,7 +190,7 @@ def observe_resources(request: ResourceRequest) -> ResourceObservation:
     policy = load_model_policy(path, limits=request.limits, gui=True)
     try:
         checked = evaluate_policy(request.task_type, policy, spent=request.spent, all_budgets=True,
-                                  check_pair=request.choice, review_minimum_effort=minimum)
+                                  check_pair=request.choice, review_minimum_effort=minimum, declared_selection=selection)
     except ValueError as error:
         raise ModelPolicyLoadError("schema") from error
     except MemoryError as error:
@@ -179,6 +218,8 @@ def _amount(value: object) -> str:
 def _policy_text(report: dict[str, object]) -> str:
     status = _POLICY_STATUS[str(report["status"])]
     reason = str(report["reason"])
+    if report.get(VERSION_FIELD) == 2:
+        reason = _DECLARED_REASON.get(str(report.get("reason_code")), reason)
     return (f"Проверка политики · {status}\n"
             f"{report['model']} / {report['effort']} · минимум {report['minimum_effort']}\n"
             f"Оценка пары: {_amount(report['cost'])}\n"
@@ -211,6 +252,8 @@ def _paired_text(report: dict[str, object]) -> str:
     else:
         text += "Пары не предложены.\n"
     reason = str(report["reason"])
+    if report.get(VERSION_FIELD) == 2:
+        reason = _DECLARED_REASON.get(str(report.get("reason_code")), reason)
     for original, translated in _PAIRED_REASON.items():
         reason = reason.replace(original, translated)
     for key, label in _SCOPES.items():
@@ -231,8 +274,36 @@ def _ledger_text(report: dict[str, object]) -> str:
             f"{reason}\n{balances}")
 
 
+def _declared_context(report: dict[str, object]) -> str:
+    if report.get(VERSION_FIELD) != 2:
+        return ""
+    locations = report["allowed_locations"]
+    assert isinstance(locations, list)
+    scope = ", ".join({"local": "локальные", "cloud": "облачные"}[item] for item in locations)
+    text = (f"Заявленные пары v2 · класс данных: {report['data_class']}; область оценки: {scope}.\n"
+            "Фактические расходы и качество возможностей не оценены.\n")
+    pairs = (("Работа", report.get("worker")), ("Ревью", report.get("reviewer"))) if (
+        report.get("mode") == "work_and_review") else (("Пара", report.get("declared_pair")),)
+    for role, pair in pairs:
+        if isinstance(pair, dict):
+            text += f"{role}: заявленный уровень {pair['declared_level']}, место {pair['location']}.\n"
+    shortfalls = report.get("reported_shortfall_scopes")
+    if isinstance(shortfalls, list) and shortfalls:
+        text += "Известная нехватка по заявленным остаткам: " + ", ".join(_SCOPES[key] for key in shortfalls) + ".\n"
+    overspent = report.get("reported_overspent_scopes")
+    if isinstance(overspent, list) and overspent:
+        text += "Заявленный расход превышает лимит: " + ", ".join(_SCOPES[key] for key in overspent) + ".\n"
+    compatibility = report.get("compatibility_reason_code")
+    if compatibility is not None and compatibility != report.get("reason_code"):
+        reason = _DECLARED_REASON.get(str(compatibility), str(report.get("compatibility_reason")))
+        text += "Дополнительное ограничение пары: " + reason + "\n"
+    if report.get("mode") == "manual_pair_check":
+        text += "Доступность провайдера не оценена.\n"
+    return text + "\n"
+
+
 def resource_text(value: ResourceObservation) -> str:
-    header = f"Снимок на {value.observed_at}; изменения не отслеживаются.\n\n"
+    header = f"Снимок на {value.observed_at}; изменения не отслеживаются.\n\n" + _declared_context(value.report)
     if value.request.review_minimum_effort is not None:
         return (header + _paired_text(value.report) + "\nЖурнал не используется в этом режиме; "
                 "показаны только заявленные остатки.\n\n" + _PAIRED_BOUNDARY)
@@ -270,7 +341,8 @@ class ProjectResourcePanel:
                     "с необязательным журналом или работа вместе с ревью по заявленным остаткам. "
                     "Стандартный предел политики: 1 МиБ и глубина 128. Для расширенного режима введите два "
                     "целых числа через пробел (байты и глубина), например 2097152 256. "
-                    "Неизвестный расход не равен нулю. Реальные тарифы и разрешение на запуск не оцениваются.").grid(
+                    "Неизвестный расход не равен нулю. Для v2 выбираются заявленные пары, класс данных и место; "
+                    "имя уровня можно ввести точно как в политике. Реальные тарифы и разрешение на запуск не оцениваются.").grid(
             row=0, column=1, sticky="e")
         ttk.Label(frame, text="Это условные единицы, не деньги и не фактический остаток тарифа.",
                   wraplength=480, justify="left", style="ProjectPaper.TLabel").grid(row=1, sticky="ew")
@@ -342,8 +414,12 @@ class ProjectResourcePanel:
         self._ready = ready and self.project is not None
         enabled = self._ready and not self._picking
         paired = self._paired()
+        declared = self.fields["policy_profile"].get() == _DECLARED_PROFILE
         for key, (control, readonly) in self.controls.items():
-            allowed = enabled and (key not in _MANUAL_FIELDS if paired else key != "review_minimum_effort")
+            allowed = (enabled and (key not in _MANUAL_FIELDS if paired else key != "review_minimum_effort")
+                       and (declared or key not in _DECLARED_FIELDS))
+            if key == "effort" and declared:
+                readonly = False  # Exact labels need not be low/medium/high.
             control.configure(state=("readonly" if readonly else "normal") if allowed else "disabled")
         ledger_enabled = enabled and not paired
         for button, allowed in ((self.policy_button, enabled), (self.ledger_button, ledger_enabled),
@@ -420,21 +496,35 @@ class ProjectResourcePanel:
             self.ledger_label.set("Журнал не выбран")
             self._edited()
 
+    @staticmethod
+    def _declared_selection(values: dict[str, str]) -> DeclaredPolicySelection | None:
+        profile = values["policy_profile"]
+        if profile == _LEGACY_PROFILE:
+            return None
+        placement = values["placement"]
+        if profile != _DECLARED_PROFILE or placement not in (_LOCAL_ONLY, _ALLOW_CLOUD):
+            raise ValueError("Invalid model policy profile or advisory location.")
+        return DeclaredPolicySelection(values["data_class"], placement == _ALLOW_CLOUD)
+
     def _request(self, project: Project) -> ResourceRequest:
         values = {key: field.get().strip() for key, field in self.fields.items()}
+        declared = self._declared_selection(values)
         selected = values["policy_limits"]
         limits = PolicyLimits() if selected in ("", _STANDARD_POLICY_LIMITS) else parse_policy_limits(selected.split())
         if values["mode"] == _PAIRED_MODE:
             minimum = values["review_minimum_effort"]
             if minimum not in EFFORT_ORDER:
                 raise ValueError("Invalid review minimum effort.")
-            return ResourceRequest(project, self.policy_path, values["risk"], None, _spent(values["spent"]), None, minimum, limits)
+            return ResourceRequest(project, self.policy_path, values["risk"], None, _spent(values["spent"]), None,
+                                   minimum, limits, declared)
         if values["mode"] != _MANUAL_MODE:
             raise ValueError("Invalid resource mode.")
         snapshot = SnapshotSelection(self.ledger_path, values["journal_project"], values["journal_task"],
                                      values["journal_period"]) if self.ledger_path else None
-        return ResourceRequest(project, self.policy_path, values["risk"], ManualChoice(values["model"], values["effort"]),
-                               _spent(values["spent"]), snapshot, limits=limits)
+        choice = (DeclaredChoice(self.fields["model"].get(), self.fields["effort"].get())
+                  if declared is not None else ManualChoice(values["model"], values["effort"]))
+        return ResourceRequest(project, self.policy_path, values["risk"], choice, _spent(values["spent"]),
+                               snapshot, limits=limits, declared_selection=declared)
 
     def check(self) -> None:
         if not self._ready or self._picking or self.project is None or not self.policy_path:

@@ -3,8 +3,16 @@
 from dataclasses import dataclass
 from typing import Literal, TypedDict, TypeGuard
 
-EFFORT_ORDER = {"low": 0, "medium": 1, "high": 2}
-TASK_MINIMUM = {"routine": "low", "development": "medium", "high-risk": "high"}
+from .declared_model_policy import (
+    EFFORT_ORDER,
+    TASK_MINIMUM,
+    VERSION_FIELD,
+    DeclaredChoice,
+    DeclaredPolicySelection,
+    declared_report,
+    read_declared_policy,
+)
+
 _SPENT_UNSET = object()
 _UNKNOWN_BALANCE = "Reported spending is unknown; the remaining budget cannot be determined."
 
@@ -62,6 +70,20 @@ class BudgetAssessment:
 
     def covers(self, cost: int) -> bool:
         return not self.reason and self.remaining is not None and cost <= self.remaining
+
+    def shortfall_scopes(self, cost: int) -> list[str]:
+        budgets = self.details["budgets"]
+        assert isinstance(budgets, dict)  # Separate-scope advice requires all three balances.
+        return [name for name, scope in budgets.items()
+                if scope["remaining_budget"] is not None and cost > scope["remaining_budget"]]
+
+    def overspent_scopes(self) -> list[str]:
+        budgets = self.details["budgets"]
+        assert isinstance(budgets, dict)
+        # The calculated remaining balance is clamped at zero. Overspend is
+        # an independent fact about the raw reported amount, even for zero cost.
+        return [name for name, scope in budgets.items()
+                if scope["spent"] is not None and scope["spent"] > scope["budget"]]
 
 
 def _balance(budget: int, spent: int | None) -> BudgetBalance:
@@ -146,6 +168,8 @@ def _read_model(pair: object, index: int) -> ModelPair:
 def _validate_policy(policy: object) -> tuple[dict[str, object], int, list[ModelPair]]:
     if not isinstance(policy, dict):
         raise ValueError("policy must be an object")  # noqa: TRY004 - invalid policy uses the public ValueError contract.
+    if VERSION_FIELD in policy:
+        raise ValueError("Versioned model policy requires explicit declared-policy selection.")
     budget = policy.get("budget")
     if type(budget) is not int or budget < 0:
         raise ValueError("budget must be a non-negative integer")
@@ -170,13 +194,6 @@ def _select_model(pairs: list[ModelPair], minimum_effort: str) -> ModelPair | No
     return min(eligible, key=ModelPair.order_key, default=None)
 
 
-def _shortfall_scopes(assessment: BudgetAssessment, cost: int) -> list[str]:
-    budgets = assessment.details["budgets"]
-    assert isinstance(budgets, dict)  # paired advice requires all three balances
-    return [name for name, scope in budgets.items()
-            if scope["remaining_budget"] is not None and cost > scope["remaining_budget"]]
-
-
 def _pair_estimate(pair: ModelPair | None) -> dict[str, object] | None:
     if pair is None:
         return None
@@ -196,7 +213,7 @@ def _paired_recommendation(task: str, minimum: str, requested: str, assessment: 
     if reviewer is None:
         reasons.append("No declared available review pair meets the minimum effort.")
     if combined is not None:
-        exceeded = _shortfall_scopes(assessment, combined)
+        exceeded = assessment.shortfall_scopes(combined)
         if exceeded:
             reasons.append(f"The combined configured estimate exceeds the remaining budget for: {', '.join(exceeded)}.")
     reason = " ".join(reasons) if reasons else (
@@ -266,10 +283,31 @@ class PolicyEvaluation:
     declared_limits: tuple[int, int, int] | None
 
 
+def _evaluate_declared(task: str, policy: object, minimum: str | None, spent: object, all_budgets: bool,
+                       choice: ManualChoice | DeclaredChoice | None, review: str | None,
+                       selection: DeclaredPolicySelection) -> PolicyEvaluation:
+    if (not isinstance(selection, DeclaredPolicySelection) or all_budgets is not True
+            or (choice is not None and not isinstance(choice, DeclaredChoice))
+            or (review is not None and (not _valid_effort(review) or choice is not None))):
+        raise ValueError("Invalid explicit declared policy advisory selection.")
+    if task not in TASK_MINIMUM or (minimum is not None and not _valid_effort(minimum)):
+        raise ValueError("Invalid task or minimum declared threshold.")
+    floor = TASK_MINIMUM[task]
+    required = max(floor, minimum or floor, key=EFFORT_ORDER.__getitem__)
+    document, budget, pairs = read_declared_policy(policy)
+    assessment = _assess_budget(document, budget, spent, all_budgets)
+    report, estimate = declared_report(pairs, task, required, assessment, selection, choice, review)
+    return PolicyEvaluation(report, estimate, assessment.declared_limits)
+
+
 def evaluate_policy(task: str, policy: object, minimum_effort: str | None = None, *,
                     spent: object = _SPENT_UNSET, all_budgets: bool = False,
-                    check_pair: ManualChoice | None = None, review_minimum_effort: str | None = None) -> PolicyEvaluation:
+                    check_pair: ManualChoice | DeclaredChoice | None = None, review_minimum_effort: str | None = None,
+                    declared_selection: DeclaredPolicySelection | None = None) -> PolicyEvaluation:
     """Evaluate validated policy and reported spending without calling a provider."""
+    if declared_selection is not None:
+        return _evaluate_declared(task, policy, minimum_effort, spent, all_budgets, check_pair,
+                                  review_minimum_effort, declared_selection)
     task_minimum = TASK_MINIMUM[task]
     required_effort = max(task_minimum, minimum_effort or task_minimum, key=EFFORT_ORDER.__getitem__)
     policy_data, budget, pairs = _validate_policy(policy)
@@ -292,6 +330,8 @@ def evaluate_policy(task: str, policy: object, minimum_effort: str | None = None
 
 def recommend(task: str, policy: object, minimum_effort: str | None = None, *,
               spent: object = _SPENT_UNSET, all_budgets: bool = False,
-              check_pair: ManualChoice | None = None, review_minimum_effort: str | None = None) -> dict[str, object]:
+              check_pair: ManualChoice | DeclaredChoice | None = None, review_minimum_effort: str | None = None,
+              declared_selection: DeclaredPolicySelection | None = None) -> dict[str, object]:
     return evaluate_policy(task, policy, minimum_effort, spent=spent, all_budgets=all_budgets,
-                           check_pair=check_pair, review_minimum_effort=review_minimum_effort).report
+                           check_pair=check_pair, review_minimum_effort=review_minimum_effort,
+                           declared_selection=declared_selection).report
