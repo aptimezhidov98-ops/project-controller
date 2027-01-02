@@ -13,18 +13,13 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from project_controller.local_checks import (
+    CURRENT_REQUIRED_PROPERTIES,
     REQUIRED_PROPERTIES,
     TERMINAL,
     Event,
     LocalRun,
 )
 from project_controller.local_file import validate_local_path
-
-# The current developer/CI gate has additional cases. The public v1 report
-# still describes precisely its original four named properties.
-CURRENT_REQUIRED_PROPERTIES = REQUIRED_PROPERTIES | frozenset(
-    "test_protocol_traces_properties.ProtocolTraceProperties." + name for name in (
-        "test_budgeted_restart_trace", "test_reassigned_late_receipt_trace", "test_claim_bound_credit_trace"))
 
 
 class PropertyResult(unittest.TextTestResult):
