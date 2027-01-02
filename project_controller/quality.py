@@ -303,19 +303,41 @@ def _property_test_command(argv: list[str]) -> int:
 
 
 def _local_checks_command(argv: list[str]) -> int:
-    from .local_checks import PROFILE, inspect_local_checks
+    from .local_checks import (
+        PROFILE,
+        STRICT_PROFILE,
+        LocalQualityBinding,
+        inspect_local_checks,
+        inspect_strict_quality,
+    )
 
-    parser = _FileEvidenceParser("quality", "Describe the controller suite or inspect a pinned local report.")
+    parser = _FileEvidenceParser("quality", "Describe the fixed controller checks or inspect a pinned local report.")
     parser.add_argument("--local-checks", action="count", required=True)
-    parser.add_argument("--profile", action="append", required=True, choices=[PROFILE])
+    parser.add_argument("--profile", action="append", required=True, choices=[PROFILE, STRICT_PROFILE])
     parser.add_argument("--report", action="append", default=[])
     parser.add_argument("--report-sha256", action="append", default=[])
+    for key in LocalQualityBinding.__annotations__:
+        parser.add_argument("--" + key.replace("_", "-"), action="append", default=[])
     args = parser.parse_args(argv)
     if (args.local_checks != 1 or len(args.profile) != 1 or len(args.report) != len(args.report_sha256)
             or len(args.report) > 1 or (args.report and not is_input_revision(args.report_sha256[0]))):
         parser.error("ambiguous or incomplete report selection")
     path, pin = (args.report[0], args.report_sha256[0]) if args.report else (None, None)
-    report, code = inspect_local_checks(path, pin)
+    values = {key: getattr(args, key) for key in LocalQualityBinding.__annotations__}
+    if args.profile[0] == PROFILE:
+        if any(values.values()):
+            parser.error("binding requires the explicit strict profile")
+        report, code = inspect_local_checks(path, pin)
+    else:
+        binding = None
+        if path is not None or any(values.values()):
+            if any(len(value) != 1 for value in values.values()):
+                parser.error("incomplete or ambiguous expected binding")
+            try:
+                binding = LocalQualityBinding(**{key: value[0] for key, value in values.items()})
+            except ValueError:
+                parser.error("invalid expected binding")
+        report, code = inspect_strict_quality(path, pin, binding)
     print(json.dumps(report, separators=(",", ":"), sort_keys=True))
     return code
 
