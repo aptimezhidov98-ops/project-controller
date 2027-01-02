@@ -12,6 +12,7 @@ from threading import Event, Thread
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
+from .automation_editor_window import AutomationEditorWindow
 from .dependency_links import OPERATION, DependencyLinksRequest, run_operation
 from .project_map_panel import ProjectMapPanel
 from .project_plan_view import PlanObservation
@@ -198,6 +199,7 @@ class ProjectWorkspace:
         self.choose_task_file = choose_task_file
         self.choose_dependency_links = choose_dependency_links or self._pick_dependency_links
         self.store: WorkspaceStore | None = None
+        self.automation_editor: AutomationEditorWindow | None = None
         self.project: Project | None = None
         self.available = False
         self.conversation_id: str | None = None
@@ -429,7 +431,10 @@ class ProjectWorkspace:
         self.work_plan = ttk.Button(card, text="Создать или открыть план", style="ProjectPrimary.TButton",
                                     command=partial(self.open_section, "plan"))
         self.work_plan.grid(row=2, column=0, sticky="w")
-        self.feature_planning_buttons = [self.work_plan]
+        self.work_automation = ttk.Button(card, text="Визуальная схема (черновик)",
+                                          command=partial(self.open_automation, tk, ttk))
+        self.work_automation.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.feature_planning_buttons = [self.work_plan, self.work_automation]
         message.bind("<Configure>", lambda event: message.configure(wraplength=max(1, event.width)))
         self.feature_grid = ttk.Frame(frame, style="ProjectPaper.TFrame")
         self.feature_grid.grid(row=2, column=0, sticky="ew")
@@ -457,6 +462,26 @@ class ProjectWorkspace:
                 self.feature_planning_buttons.append(button)
             self.feature_cards.append(panel)
         self._layout_features()
+
+    def _automation_closed(self) -> None:
+        self.automation_editor = None
+
+    def open_automation(self, tk, ttk) -> None:
+        project, store = self.project, self.store
+        if project is None or store is None or not self.available or self._busy or self.tasks.editor is not None:
+            return
+        if self.automation_editor is not None:
+            self.automation_editor.focus()
+            return
+        self.automation_editor = AutomationEditorWindow(
+            tk, ttk, self.root, project, store.directory, start=self._start,
+            current=lambda: self.project == project and self.store is store and self.available,
+            ready=lambda: not self._busy and self.tasks.editor is None,
+            changed=self._refresh, closed=self._automation_closed,
+        )
+
+    def _allow_automation_leave(self) -> bool:
+        return self.automation_editor is None or self.automation_editor.can_leave()
 
     def _layout_route_cards(self, event) -> None:
         self._layout_features(event)
@@ -871,6 +896,10 @@ class ProjectWorkspace:
         if self.tasks.editor is not None:
             self.tasks.editor.request_close(close)
             return False
+        if not self._allow_automation_leave():
+            return False
+        if self.automation_editor is not None:
+            self.automation_editor.invalidate()
         if not self._body() and self.pending is None:
             return True
         self._guard(close)
@@ -893,7 +922,7 @@ class ProjectWorkspace:
 
     def _add_folder(self, value: str) -> None:
         store = self.store
-        if store is None:
+        if store is None or not self._allow_automation_leave():
             return
 
         def add() -> tuple[Page[Project], ProjectSelection]:
@@ -1023,10 +1052,12 @@ class ProjectWorkspace:
                 self._guard(partial(self._load_conversation, conversation))
 
     def _load_project(self, project: Project) -> None:
-        if self.store is not None:
+        if self.store is not None and self._allow_automation_leave():
             self._start(partial(_select, self.store, project), self._project_loaded)
 
     def _project_loaded(self, selection: ProjectSelection) -> None:
+        if self.automation_editor is not None and (selection.project != self.project or not selection.available):
+            self.automation_editor.invalidate()
         self.project, self.available = selection.project, selection.available
         self.tasks.bind_project(selection.project)
         self.resources.bind_project(selection.project)
@@ -1243,3 +1274,5 @@ class ProjectWorkspace:
             self.chat_links_next.grid_remove()
         self.map_panel.refresh(ready)
         self._update_dashboard()
+        if self.automation_editor is not None:
+            self.automation_editor.refresh()

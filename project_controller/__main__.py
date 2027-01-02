@@ -374,8 +374,18 @@ def _run_budget_checkpoint(argv: list[str]) -> int:
     return budget_checkpoint_command(argv)
 
 
+def _run_automation_preview(argv):
+    try:
+        from .automation_editor import automation_preview_command
+    except ImportError:
+        print("project-controller: Local draft preview requires Python SQLite support.", file=sys.stderr)
+        return 1
+    return automation_preview_command(argv)
+
+
 _LOCAL_COMMANDS = {
     "activity": activity_command,
+    "automation-preview": _run_automation_preview,
     "budget-checkpoint": _run_budget_checkpoint,
     "budget-reserve": _run_budget_reserve,
     "claim": claim_command,
